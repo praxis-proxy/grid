@@ -77,6 +77,8 @@ type ServingCandidatePair = (String, String);
 type ServingCandidatePairsResult = Result<BTreeSet<ServingCandidatePair>, Box<dyn std::error::Error>>;
 /// Process-wide request counter so separate routing samples never reuse a session identifier.
 static SITE_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Short-lived token for the run-owned Gateway metrics scraper ServiceAccount.
+static GATEWAY_METRICS_BEARER_TOKEN: OnceLock<String> = OnceLock::new();
 
 /// One exact node attachment to the run-owned cross-cluster Docker network.
 struct NetworkAttachment {
@@ -522,7 +524,8 @@ fn run(
         &format!("{GRID_SERVING_GATEWAY}-metrics"),
         GRID_SERVING_METRICS_PORT,
     )?;
-    let (operator_metrics_port, _operator_metrics_forward) =
+    initialize_gateway_metrics_token(&local_context)?;
+    let (mut operator_metrics_port, mut operator_metrics_forward) =
         start_ready_port_forward(&local_context, "grid-operator-metrics", OPERATOR_METRICS_PORT)?;
     let peer_context = kind_context("pool-b");
     let (peer_operator_metrics_port, _peer_operator_metrics_forward) =
@@ -587,6 +590,15 @@ fn run(
         Duration::from_secs(120),
     )
     .map(|distribution| record(observations, format!("lower-pressure baseline: {distribution}")))?;
+    prove_operator_restart_preserves_candidates(
+        &local_context,
+        gateway_http_port,
+        gateway_metrics_port,
+        &mut operator_metrics_port,
+        &mut operator_metrics_forward,
+        observations,
+        attribution,
+    )?;
     let gateway_uid = gateway_pod_uid(&local_context)?;
     let gateway_reloads_before_shift = applied_gateway_reload_count(gateway_metrics_port)?;
 
@@ -1848,6 +1860,140 @@ fn serving_candidate_pairs(context: &str) -> ServingCandidatePairsResult {
         pairs.insert((site.to_owned(), cluster.to_owned()));
     }
     Ok(pairs)
+}
+
+/// Restart the task-owned receiver operator and require its same two-provider signal view back.
+fn prove_operator_restart_preserves_candidates(
+    context: &str,
+    gateway_http_port: u16,
+    gateway_metrics_port: u16,
+    operator_metrics_port: &mut u16,
+    operator_metrics_forward: &mut PortForwardGuard,
+    observations: &mut Vec<String>,
+    attribution: &mut RoutingAttributionDiagnostics,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = BTreeSet::from([
+        ("pool-a".to_owned(), POOL_A_PROVIDER.to_owned()),
+        ("pool-b".to_owned(), "llmd-pool-b-provider".to_owned()),
+    ]);
+    let before = serving_candidate_pairs(context)?;
+    if before != expected {
+        return Err(
+            format!("restart precondition candidate set differs from the two task providers: {before:?}").into(),
+        );
+    }
+    let previous_uid = operator_pod_uid(GRID_SERVING_SITE)?;
+    restart_operator(GRID_SERVING_SITE)?;
+    let restarted_uid = wait_for_operator_replacement(GRID_SERVING_SITE, &previous_uid, Duration::from_secs(90))?;
+
+    operator_metrics_forward.stop();
+    let (port, forward) = start_ready_port_forward(context, "grid-operator-metrics", OPERATOR_METRICS_PORT)?;
+    *operator_metrics_port = port;
+    *operator_metrics_forward = forward;
+    let catalog_pair = wait_for_source_ranked_catalog_pair(port, "pool-b", Duration::from_secs(120))?;
+    wait_for_relay_samples(port, Duration::from_secs(120))?;
+    wait_for_grid_serving_snapshot(Duration::from_secs(120))?;
+    let after = serving_candidate_pairs(context)?;
+    if after != before {
+        return Err(
+            format!("operator restart changed the serving candidate set: before={before:?}, after={after:?}").into(),
+        );
+    }
+    let distribution = verify_weighted_site_distribution(
+        gateway_http_port,
+        gateway_metrics_port,
+        "pool-a",
+        false,
+        "operator-restart-same-provider-set",
+        attribution,
+        Duration::from_secs(120),
+    )?;
+    record(
+        observations,
+        format!(
+            "receiver operator restart {previous_uid}->{restarted_uid} reported source-ranked catalog stage and promotion after a matching signals digest ({catalog_pair}); relayed samples returned; the current serving config still lists the same candidates {after:?}; attributed traffic: {distribution}; no new serving-config revision is claimed because the semantic candidate set was unchanged"
+        ),
+    );
+    Ok(())
+}
+
+/// One current Grid operator pod UID at a task-owned site.
+fn operator_pod_uid(site: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let pods = super::capture_pod_snapshots(site, "app.kubernetes.io/name=grid-operator");
+    match pods.as_slice() {
+        [pod] => Ok(pod.uid.clone()),
+        _ => Err(format!("{site} has {} Grid operator pods, expected one", pods.len()).into()),
+    }
+}
+
+/// Wait until the task-owned operator Deployment has replaced the captured pod.
+fn wait_for_operator_replacement(
+    site: &str,
+    previous_uid: &str,
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = String::from("operator pod unavailable");
+    while Instant::now() < deadline {
+        match operator_pod_uid(site) {
+            Ok(uid) if uid != previous_uid => return Ok(uid),
+            Ok(uid) => last = uid,
+            Err(error) => last = error.to_string(),
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Err(format!("Grid operator pod did not change from {previous_uid} within {timeout:?}; last state: {last}").into())
+}
+
+/// Source-ranked catalogs must be staged and then promoted after a matching signal digest.
+fn source_ranked_catalog_pair_counts(metrics: &str, peer: &str) -> Option<(f64, f64)> {
+    let staged = metric_counter(
+        metrics,
+        "grid_peer_catalog_total",
+        &[("peer", peer), ("outcome", "staged")],
+    );
+    let replaced = metric_counter(
+        metrics,
+        "grid_peer_catalog_total",
+        &[("peer", peer), ("outcome", "replaced")],
+    );
+    (staged >= 1.0 && replaced >= 1.0).then_some((staged, replaced))
+}
+
+/// Require a source-ranked catalog stage and promotion in the restarted poller process.
+fn wait_for_source_ranked_catalog_pair(
+    port: u16,
+    peer: &str,
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = String::from("operator metrics unavailable");
+    while Instant::now() < deadline {
+        match read_operator_metrics(port) {
+            Ok(metrics) => {
+                let staged_before = metric_counter(
+                    &metrics,
+                    "grid_peer_catalog_total",
+                    &[("peer", peer), ("outcome", "staged")],
+                );
+                let promoted_before = metric_counter(
+                    &metrics,
+                    "grid_peer_catalog_total",
+                    &[("peer", peer), ("outcome", "replaced")],
+                );
+                last = format!("staged={staged_before}, replaced={promoted_before}");
+                if let Some((staged_total, promoted_total)) = source_ranked_catalog_pair_counts(&metrics, peer) {
+                    return Ok(format!("staged={staged_total}, promoted={promoted_total}"));
+                }
+            },
+            Err(error) => last = error.to_string(),
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Err(format!(
+        "restarted poller did not stage and promote {peer}'s source-ranked catalog after a matching signals digest within {timeout:?}; last counts: {last}"
+    )
+    .into())
 }
 
 /// Require the deployed Gateway to expose the metrics produced by an active EPP reading.
@@ -3119,8 +3265,9 @@ pub(super) fn metric_counter(text: &str, name: &str, labels: &[(&str, &str)]) ->
 #[cfg(test)]
 mod serving_peer_tests {
     use super::{
-        MEASURED_SITE_GAUGES, POOL_A_PROVIDER, applied_gateway_reload_count_from_text, is_expected_local_operator_peer,
-        measured_site_gauges_are_cleared, require_active_signal_gauges, reused_gateway_config_count_from_text,
+        MEASURED_SITE_GAUGES, POOL_A_PROVIDER, applied_gateway_reload_count_from_text, curl_bearer_config,
+        is_expected_local_operator_peer, measured_site_gauges_are_cleared, require_active_signal_gauges,
+        reused_gateway_config_count_from_text, source_ranked_catalog_pair_counts,
     };
 
     #[test]
@@ -3186,6 +3333,36 @@ mod serving_peer_tests {
         assert!((applied_gateway_reload_count_from_text(metrics) - 2.0).abs() < f64::EPSILON);
         assert!((reused_gateway_config_count_from_text(metrics) - 3.0).abs() < f64::EPSILON);
         assert!(reused_gateway_config_count_from_text("").abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn gateway_metrics_bearer_config_uses_a_validated_header() {
+        assert_eq!(
+            curl_bearer_config("header.payload-signature_123"),
+            Ok("header = \"Authorization: Bearer header.payload-signature_123\"\n".to_owned())
+        );
+        assert_eq!(
+            curl_bearer_config("header\ninjected"),
+            Err("metrics scrape token has an unsupported character")
+        );
+        assert_eq!(
+            curl_bearer_config("header\"injected"),
+            Err("metrics scrape token has an unsupported character")
+        );
+    }
+
+    #[test]
+    fn restart_requires_source_ranked_catalog_staging_and_matching_promotion() {
+        let only_replaced = "grid_peer_catalog_total{peer=\"pool-b\",outcome=\"replaced\"} 1\n";
+        assert_eq!(source_ranked_catalog_pair_counts(only_replaced, "pool-b"), None);
+
+        let only_staged = "grid_peer_catalog_total{peer=\"pool-b\",outcome=\"staged\"} 1\n";
+        assert_eq!(source_ranked_catalog_pair_counts(only_staged, "pool-b"), None);
+
+        let matched = "grid_peer_catalog_total{peer=\"pool-b\",outcome=\"staged\"} 2\n\
+                       grid_peer_catalog_total{peer=\"pool-b\",outcome=\"replaced\"} 1\n";
+        assert_eq!(source_ranked_catalog_pair_counts(matched, "pool-b"), Some((2.0, 1.0)));
+        assert_eq!(source_ranked_catalog_pair_counts(matched, "another-peer"), None);
     }
 
     #[test]
