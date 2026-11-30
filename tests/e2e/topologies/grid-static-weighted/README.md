@@ -93,13 +93,16 @@ The triggered GitHub qualification uses the published
 `ghcr.io/praxis-proxy/ai:0.7.0` image, pinned by its OCI index digest in the
 workflow. The local source-validation instructions below deliberately build a
 Praxis AI image from the companion checkout and pass it as an explicit image
-override.
+override. Set `GRID_XTASK_SESSION_AFFINITY_STORE=local` for that build; the
+checked-in AI 0.7.0 image uses the topology's earlier affinity configuration.
+For another image with the earlier syntax, set this variable to `omit`. The
+xtask stops before creating clusters when an image override has no selection.
 
 For source validation, build the Grid operator from this checkout and build a
 Praxis AI gateway image that supports empty versioned routing snapshots from
-its repository. The checked-in topology defaults to the released AI 0.6.0
+its repository. The checked-in topology defaults to the released AI 0.7.0
 image; triggered CI pins it to
-`sha256:45e7f510ad40ffc41b7dadfa0feabd0d201ce43e75f8bd1ebee6c2f020f7f3e3`:
+`sha256:550661eea7e392a9f4415b836e0b2393299f26856bc02cbbc8d3301d49b759f3`:
 
 ```console
 # From the Grid repository root.
@@ -128,6 +131,7 @@ docker tag ghcr.io/llm-d/llm-d-inference-sim@sha256:7f3a1f72875c5dd5d00299ad358d
 
 export GRID_XTASK_OPERATOR_IMAGE="grid-operator:${IMAGE_TAG}"
 export GRID_XTASK_GATEWAY_IMAGE="praxis-ai:${IMAGE_TAG}"
+export GRID_XTASK_SESSION_AFFINITY_STORE=local
 export GRID_XTASK_OVERLAY_SYNC_IMAGE="grid-overlay-sync:${IMAGE_TAG}"
 export GRID_XTASK_SIM_IMAGE=ghcr.io/llm-d/llm-d-inference-sim:v0.10.2
 export GRID_XTASK_IMAGE_PULL_POLICY=Never

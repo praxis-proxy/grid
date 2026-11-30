@@ -2,6 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read as _,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -700,6 +701,89 @@ fn run_persistent_curl_probe(context: &str, curl_args: &[&str]) -> Result<std::p
         .output()
 }
 
+/// Bound the parent `kubectl exec` process as well as the remote curl request.
+fn run_persistent_curl_probe_bounded(
+    context: &str,
+    curl_args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, std::io::Error> {
+    let mut command = Command::new("kubectl");
+    command.args([
+        "--context",
+        context,
+        "-n",
+        GRID_SYSTEM_NS,
+        "exec",
+        STATIC_CLIENT_POD,
+        "--",
+    ]);
+    command.args(curl_args);
+    run_command_bounded(command, timeout)
+}
+
+/// Drain both pipes while enforcing a deadline on a child process.
+fn run_command_bounded(mut command: Command, timeout: Duration) -> Result<std::process::Output, std::io::Error> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("bounded command has no stdout pipe"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("bounded command has no stderr pipe"))?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout_pipe.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr_pipe.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                timed_out = true;
+                drop(child.kill());
+                break child.wait();
+            },
+            Ok(None) => std::thread::park_timeout(Duration::from_millis(100)),
+            Err(error) => {
+                drop(child.kill());
+                drop(child.wait());
+                break Err(error);
+            },
+        }
+    };
+    let stdout_result = stdout_reader.join();
+    let stderr_result = stderr_reader.join();
+    let stdout_bytes =
+        stdout_result.map_err(|_panic| std::io::Error::other("bounded command stdout reader panicked"))??;
+    let stderr_bytes =
+        stderr_result.map_err(|_panic| std::io::Error::other("bounded command stderr reader panicked"))??;
+    let status = status?;
+    if timed_out {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "weighted overlay route command exceeded {timeout:?}: stdout={}, stderr={}",
+                safe_truncate_str(String::from_utf8_lossy(&stdout_bytes).trim(), 300),
+                safe_truncate_str(String::from_utf8_lossy(&stderr_bytes).trim(), 300)
+            ),
+        ));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
 /// Return one HTTP response header from curl output, case-insensitively.
 fn response_header(output: &[u8], name: &str) -> Option<String> {
     let expected = name.to_ascii_lowercase();
@@ -741,6 +825,14 @@ fn static_weighted_curl_args() -> [&'static str; 12] {
     ]
 }
 
+/// Add a transfer deadline without changing the sessionless route request.
+fn bounded_static_weighted_curl_args(max_time: &str) -> Vec<&str> {
+    let mut args = static_weighted_curl_args().to_vec();
+    args.insert(1, "--max-time");
+    args.insert(2, max_time);
+    args
+}
+
 /// Classify whether a curl result may be retried.
 fn retry_reason(output: &std::process::Output) -> Option<&'static str> {
     if response_status(&output.stdout).is_some() || response_status(&output.stderr).is_some() {
@@ -780,10 +872,18 @@ fn wait_for_weighted_overlay_route(
     }
     ensure_client_pod(context)?;
     let deadline = Instant::now() + TIMEOUT;
-    let curl_args = static_weighted_curl_args();
     let mut last = serde_json::json!({"reason": "no probe attempted"});
     loop {
-        match run_persistent_curl_probe(context, &curl_args) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "consumer gateway did not route through its accepted weighted overlay within {TIMEOUT:?}: {last}"
+            )
+            .into());
+        }
+        let max_time = format!("{:.3}", remaining.as_secs_f64().max(0.001));
+        let curl_args = bounded_static_weighted_curl_args(&max_time);
+        match run_persistent_curl_probe_bounded(context, &curl_args, remaining) {
             Ok(output) => {
                 let status = response_status(&output.stdout).or_else(|| response_status(&output.stderr));
                 let provider = response_header(&output.stdout, "x-grid-static-weighted-provider-gateway")
@@ -808,8 +908,30 @@ fn wait_for_weighted_overlay_route(
             )
             .into());
         }
-        std::thread::park_timeout(POLL);
+        std::thread::park_timeout(POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
+}
+
+/// Confirm that a successful route still belongs to the published revision.
+fn verify_weighted_route_revision_after_probe(cluster: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let logs = consumer_gateway_logs()?;
+    let accepted = latest_log_field(&logs, "accepted_revision");
+    let serving = latest_log_field(&logs, "serving_revision");
+    if accepted.as_deref() != Some(revision) || serving.as_deref() != Some(revision) {
+        return Err(format!(
+            "weighted route probe crossed a gateway revision change: expected {revision}, accepted={accepted:?}, serving={serving:?}"
+        )
+        .into());
+    }
+    let current = read_cluster_overlay(cluster)?;
+    if current.semantic_revision != revision {
+        return Err(format!(
+            "weighted route probe crossed an overlay publication change: expected {revision}, observed {}",
+            current.semantic_revision
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Calculate observed provider fractions in canonical site order.
@@ -1301,13 +1423,18 @@ fn assert_overlay_acceptance() -> AssertionResult {
         // asynchronous boundaries. Probe only after Praxis acknowledges the
         // exact published revision, then wait for that accepted route to work.
         let current_overlay = read_cluster_overlay(cluster)?;
-        let revision_accepted = current_overlay.semantic_revision != "unknown"
-            && wait_for_consumer_gateway_revision(&current_overlay.semantic_revision).is_ok();
-        let route_result = if revision_accepted {
-            wait_for_weighted_overlay_route(&context, &overlay_provider_sites(&current_overlay))
+        let revision_result = if current_overlay.semantic_revision == "unknown" {
+            Err("published weighted overlay has no semantic revision".into())
         } else {
-            Err("gateway did not accept the published overlay revision".into())
+            wait_for_consumer_gateway_revision(&current_overlay.semantic_revision)
         };
+        let revision_accepted = revision_result.is_ok();
+        let route_result = revision_result.and_then(|()| {
+            let probe = wait_for_weighted_overlay_route(&context, &overlay_provider_sites(&current_overlay))?;
+            verify_weighted_route_revision_after_probe(cluster, &current_overlay.semantic_revision)
+                .map_err(|error| format!("{error}; route probe={probe}"))?;
+            Ok(probe)
+        });
         let routing_ok = route_result.is_ok();
         let overlay_accepted = overlay_exists && has_data && gateway_ready && revision_accepted && routing_ok;
         if !overlay_accepted {
@@ -2511,7 +2638,65 @@ fn apply_image_overrides(config: &mut serde_yaml::Value) -> Result<(), Box<dyn s
         vcr: crate::env::image_overrides::sim_image(),
         pull_policy: std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "Never".to_owned()),
     };
+    let affinity_store = match std::env::var("GRID_XTASK_SESSION_AFFINITY_STORE") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(format!("invalid GRID_XTASK_SESSION_AFFINITY_STORE: {error}").into()),
+    };
+    set_weighted_session_affinity_store(config, &images.gateway, affinity_store.as_deref())?;
     crate::env::forge_config::apply_image_values(config, &images)
+}
+
+/// Select the affinity syntax by explicit image contract, retaining topology defaults.
+fn set_weighted_session_affinity_store(
+    config: &mut serde_yaml::Value,
+    gateway_image: &str,
+    store_override: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let configured_clusters = config
+        .get("spec")
+        .and_then(|spec| spec.get("clusters"))
+        .and_then(serde_yaml::Value::as_sequence)
+        .ok_or("static-weighted Forge config must contain spec.clusters")?;
+    let store_line = match store_override {
+        Some("local") => "store: local",
+        Some("omit") => "",
+        Some(other) => {
+            return Err(format!("GRID_XTASK_SESSION_AFFINITY_STORE must be local or omit, got {other:?}").into());
+        },
+        None if configured_clusters.iter().all(|cluster| {
+            cluster
+                .get("properties")
+                .and_then(|properties| properties.get("gatewayImage"))
+                .and_then(serde_yaml::Value::as_str)
+                == Some(gateway_image)
+        }) =>
+        {
+            ""
+        },
+        None => {
+            return Err(format!(
+                "Praxis image {gateway_image:?} differs from the static-weighted topology default; set GRID_XTASK_SESSION_AFFINITY_STORE=local or omit before creating clusters"
+            )
+            .into());
+        },
+    };
+    let clusters = config
+        .get_mut("spec")
+        .and_then(|spec| spec.get_mut("clusters"))
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .ok_or("static-weighted Forge config must contain spec.clusters")?;
+    for cluster in clusters {
+        let properties = cluster
+            .get_mut("properties")
+            .and_then(serde_yaml::Value::as_mapping_mut)
+            .ok_or("static-weighted Forge cluster must contain properties")?;
+        properties.insert(
+            serde_yaml::Value::String("sessionAffinityStoreLine".to_owned()),
+            serde_yaml::Value::String(store_line.to_owned()),
+        );
+    }
+    Ok(())
 }
 
 /// Parse image reference into (repo, tag) components.
@@ -3504,6 +3689,22 @@ fn send_weighted_lifecycle_request(session_id: Option<&str>) -> Result<serde_jso
     let args = weighted_lifecycle_curl_args(session_id);
     let references: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = run_persistent_curl_probe(&cluster_context(CONSUMER_SITE), &references)?;
+    weighted_lifecycle_response(session_id, &output)
+}
+
+/// Accept an HTTP result only when curl completed the entire transfer.
+fn weighted_lifecycle_response(
+    session_id: Option<&str>,
+    output: &std::process::Output,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    if !output.status.success() {
+        return Err(format!(
+            "weighted lifecycle curl did not complete (exit {:?}): {}",
+            output.status.code(),
+            safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 300)
+        )
+        .into());
+    }
     let status = response_status(&output.stdout)
         .or_else(|| response_status(&output.stderr))
         .ok_or_else(|| {
@@ -3699,11 +3900,30 @@ fn set_weighted_regional_policy_geography(
 fn restore_weighted_regional_policy_geography(
     original: &[WeightedRegionalSiteState],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for site in original {
+    restore_weighted_regional_policy_geography_with(original, |site| {
         patch_weighted_regional_grid_site_region(
             &site.resource,
             site.region.as_ref().unwrap_or(&serde_json::Value::Null),
-        )?;
+        )
+    })
+}
+
+/// Attempt every saved region restoration and retain all failures.
+fn restore_weighted_regional_policy_geography_with<F>(
+    original: &[WeightedRegionalSiteState],
+    mut patch: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnMut(&WeightedRegionalSiteState) -> Result<(), Box<dyn std::error::Error>>,
+{
+    let mut errors = Vec::new();
+    for site in original {
+        if let Err(error) = patch(site) {
+            errors.push(format!("{}: {error}", site.site_id));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("regional-policy geography restoration failed: {}", errors.join("; ")).into());
     }
     Ok(())
 }
@@ -5668,6 +5888,48 @@ mod tests {
     }
 
     #[test]
+    fn consumer_affinity_store_matches_selected_praxis_image() -> Result<(), Box<dyn std::error::Error>> {
+        let topology = crate::workspace_root().join("tests/e2e/topologies/grid-static-weighted");
+        let source: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(topology.join("forge.yaml"))?)?;
+        let template = fs::read_to_string(topology.join("configs/consumer/praxis.yaml"))?;
+        let placeholder = "{{ cluster.properties.sessionAffinityStoreLine }}";
+        for (image, store_override, expected) in [
+            ("ghcr.io/praxis-proxy/ai:0.7.0", None, ""),
+            ("ghcr.io/praxis-proxy/ai:0.6.0", Some("omit"), ""),
+            ("praxis-ai:regional-policy-e2e", Some("local"), "store: local"),
+        ] {
+            let mut config = source.clone();
+            set_weighted_session_affinity_store(&mut config, image, store_override)?;
+            let clusters = config
+                .get("spec")
+                .and_then(|spec| spec.get("clusters"))
+                .and_then(serde_yaml::Value::as_sequence)
+                .ok_or("static-weighted test topology has no clusters")?;
+            for cluster in clusters {
+                let line = cluster
+                    .get("properties")
+                    .and_then(|properties| properties.get("sessionAffinityStoreLine"))
+                    .and_then(serde_yaml::Value::as_str)
+                    .ok_or("static-weighted cluster has no affinity-store property")?;
+                assert_eq!(line, expected);
+                let rendered = template.replace(placeholder, line);
+                assert!(!rendered.contains(placeholder));
+                assert_eq!(rendered.contains("store: local"), !expected.is_empty());
+            }
+        }
+        let mut config = source;
+        let Err(error) = set_weighted_session_affinity_store(&mut config, "praxis-ai:regional-policy-e2e", None) else {
+            std::process::abort();
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("GRID_XTASK_SESSION_AFFINITY_STORE=local or omit")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn statistical_bounds_and_revision_decisions_are_deterministic() {
         assert!(accepts_proportion([50, 30, 20], [30, 18, 12]));
         assert!(accepts_proportion([1, 1, 1], [20, 21, 19]));
@@ -5734,6 +5996,95 @@ mod tests {
         assert!(weighted_overlay_route_succeeded(&success, &eligible));
         assert!(!weighted_overlay_route_succeeded(&untrusted, &eligible));
         assert!(!weighted_overlay_route_succeeded(&unavailable, &eligible));
+    }
+
+    #[test]
+    fn bounded_route_probe_keeps_a_transfer_deadline() {
+        let args = bounded_static_weighted_curl_args("1.250");
+        assert_eq!(args.get(1), Some(&"--max-time"));
+        assert_eq!(args.get(2), Some(&"1.250"));
+        assert_eq!(args.last(), static_weighted_curl_args().last());
+    }
+
+    #[test]
+    fn bounded_probe_drains_both_large_output_pipes() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2"]);
+        let output = run_command_bounded(command, Duration::from_secs(10)).unwrap_or_else(|_| std::process::abort());
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 131_072);
+        assert_eq!(output.stderr.len(), 131_072);
+    }
+
+    #[test]
+    fn bounded_probe_timeout_preserves_partial_diagnostics() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r"printf 'HTTP/1.1 200 OK\n'; printf 'partial stderr' >&2; exec sleep 5",
+        ]);
+        let started = Instant::now();
+        let Err(error) = run_command_bounded(command, Duration::from_millis(200)) else {
+            std::process::abort();
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("HTTP/1.1 200 OK"));
+        assert!(error.to_string().contains("partial stderr"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn lifecycle_probe_rejects_incomplete_http_transfers() {
+        let completed = std::process::Output {
+            status: Command::new("true")
+                .output()
+                .unwrap_or_else(|_| std::process::abort())
+                .status,
+            stdout: b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            weighted_lifecycle_response(None, &completed)
+                .unwrap_or_else(|_| std::process::abort())
+                .get("http_status")
+                .and_then(serde_json::Value::as_u64),
+            Some(404)
+        );
+        let incomplete = std::process::Output {
+            status: Command::new("false")
+                .output()
+                .unwrap_or_else(|_| std::process::abort())
+                .status,
+            stdout: b"HTTP/1.1 200 OK\r\nx-grid-provider-gateway: provider-a\r\n".to_vec(),
+            stderr: b"curl: (28) Operation timed out".to_vec(),
+        };
+        let Err(error) = weighted_lifecycle_response(None, &incomplete) else {
+            std::process::abort();
+        };
+        assert!(error.to_string().contains("did not complete"));
+    }
+
+    #[test]
+    fn geography_restoration_attempts_all_sites_after_a_failure() {
+        let saved = ["provider-a", "provider-b", "provider-c"].map(|site| WeightedRegionalSiteState {
+            site_id: site.to_owned(),
+            resource: site.to_owned(),
+            region: None,
+        });
+        let mut attempted = Vec::new();
+        let result = restore_weighted_regional_policy_geography_with(&saved, |site| {
+            attempted.push(site.site_id.clone());
+            if site.site_id == "provider-a" {
+                Err("first restoration failed".into())
+            } else {
+                Ok(())
+            }
+        });
+        let Err(error) = result else {
+            std::process::abort();
+        };
+        assert_eq!(attempted, ["provider-a", "provider-b", "provider-c"]);
+        assert!(error.to_string().contains("provider-a: first restoration failed"));
     }
 
     #[test]
