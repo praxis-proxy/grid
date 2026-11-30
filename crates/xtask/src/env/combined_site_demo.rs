@@ -27,6 +27,7 @@ use std::{
 };
 
 use serde::Serialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
     DemoMode, GlbDemoOptions, Membership, certs,
@@ -1638,6 +1639,18 @@ fn accepted_provider_sites(overlay: &OverlayData) -> BTreeSet<String> {
         .collect()
 }
 
+/// Return the admitted provider sites serving one model in an accepted overlay.
+fn accepted_provider_sites_for_model(overlay: &OverlayData, model: &str) -> BTreeSet<String> {
+    overlay
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.kind == "inference_model" && candidate.name == model && !candidate.site.is_empty()
+        })
+        .map(|candidate| candidate.site.clone())
+        .collect()
+}
+
 /// Check that a sequence is a repeating round-robin cycle, allowing any
 /// provider order and initial picker position but requiring every value to be
 /// an accepted candidate.
@@ -2565,11 +2578,7 @@ fn regional_policy_counter(
             .is_some_and(|suffix| suffix.starts_with('{') || suffix.starts_with(' '))
             && required_label.is_none_or(|label| line.contains(label))
     }) {
-        let value = line
-            .split_whitespace()
-            .last()
-            .ok_or_else(|| format!("malformed {name} counter sample"))?
-            .parse::<u64>()?;
+        let value = prometheus_counter_value(line, name)?;
         total = Some(
             total
                 .unwrap_or(0_u64)
@@ -2578,6 +2587,49 @@ fn regional_policy_counter(
         );
     }
     total.ok_or_else(|| format!("metrics did not expose {name} with the required labels").into())
+}
+
+/// Parse one non-negative integral Prometheus sample value, ignoring its optional timestamp.
+fn prometheus_counter_value(line: &str, name: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let suffix = line
+        .strip_prefix(name)
+        .ok_or_else(|| format!("{name} counter sample has the wrong metric name"))?;
+    let fields = if suffix.starts_with('{') {
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut closing_brace = None;
+        for (index, character) in suffix.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if quoted && character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = !quoted;
+            } else if character == '}' && !quoted {
+                closing_brace = Some(index + character.len_utf8());
+                break;
+            }
+        }
+        let closing_brace = closing_brace.ok_or_else(|| format!("malformed {name} counter labels"))?;
+        suffix
+            .get(closing_brace..)
+            .ok_or_else(|| format!("malformed {name} counter sample"))?
+    } else {
+        suffix
+    };
+    let raw = fields
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("malformed {name} counter sample"))?;
+    let value = raw
+        .parse::<f64>()
+        .map_err(|error| format!("invalid {name} counter value {raw:?}: {error}"))?;
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
+        return Err(format!("invalid {name} counter value {raw:?}: expected a finite non-negative integer").into());
+    }
+    format!("{value:.0}")
+        .parse::<u64>()
+        .map_err(|error| format!("invalid {name} counter value {raw:?}: {error}").into())
 }
 
 /// Snapshot all provider gateways and the backends still live beyond the lock.
@@ -2664,24 +2716,38 @@ fn embedded_regional_policy_request(
 ///
 /// A serving-config receipt proves that the process loaded a revision. It does
 /// not make its TCP health state and first poll snapshot ready at the same
-/// instant. Each retry uses a new session so a previous fallback cannot become
-/// evidence for a recovered new-session route.
+/// instant. Non-success responses may therefore be retried with fresh sessions,
+/// but a successful response from an excluded site is a terminal policy failure.
 fn wait_for_embedded_regional_policy_route(
     client: &StableCurlClient,
     session_prefix: &str,
     allowed_sites: &BTreeSet<String>,
 ) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>> {
     let mut attempts = 0_u64;
-    wait_for_combined_site_data_plane("embedded regional-policy routed request", || {
+    let deadline = Instant::now() + COMBINED_SITE_DATA_PLANE_WAIT;
+    loop {
         attempts = attempts.saturating_add(1);
         let session = format!("{session_prefix}-{attempts}");
-        let response = embedded_regional_policy_request(client, &session)?;
-        if regional_policy_response_matches_sites(&response, allowed_sites) {
-            Ok(response)
-        } else {
-            Err(format!("expected HTTP 200 attributed to {allowed_sites:?}, got {response:?}").into())
+        let last_observation = match embedded_regional_policy_request(client, &session) {
+            Ok(response) if regional_policy_response_matches_sites(&response, allowed_sites) => return Ok(response),
+            Ok(response) if response.status == 200 => {
+                return Err(format!(
+                    "embedded policy selected an excluded site; expected {allowed_sites:?}, got {response:?}"
+                )
+                .into());
+            },
+            Ok(response) => format!("response={response:?}"),
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "embedded regional-policy route did not become ready within {COMBINED_SITE_DATA_PLANE_WAIT:?}: \
+                 {last_observation}"
+            )
+            .into());
         }
-    })
+        std::thread::park_timeout(COMBINED_SITE_DATA_PLANE_INTERVAL);
+    }
 }
 
 /// Establish a binding through the embedded consumer with one reusable session ID.
@@ -3052,7 +3118,12 @@ fn read_combined_embedded_serving() -> Result<EmbeddedServingSnapshot, Box<dyn s
         .get("candidates")
         .and_then(serde_json::Value::as_array)
         .ok_or("embedded serving config has no candidates")?;
-    let sites = embedded_serving_site_groups(candidates)?;
+    let primary_candidates = candidates
+        .iter()
+        .filter(|candidate| candidate.get("name").and_then(serde_json::Value::as_str) == Some(PRIMARY_MODEL))
+        .cloned()
+        .collect::<Vec<_>>();
+    let sites = embedded_serving_site_groups(&primary_candidates)?;
     Ok(EmbeddedServingSnapshot {
         digest,
         sites: sites.sites,
@@ -3102,8 +3173,12 @@ fn wait_for_combined_embedded_serving(
     expected_sites: &BTreeSet<String>,
     expected_selection_groups: &BTreeMap<String, u64>,
     previous_digest: Option<&str>,
+    phase_started: OffsetDateTime,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let context = combined_kubectl_context("central");
+    let since_time = phase_started
+        .format(&Rfc3339)
+        .map_err(|error| format!("could not format embedded serving phase timestamp: {error}"))?;
     wait_for_combined_site_data_plane("embedded regional-policy serving revision", || {
         let snapshot = read_combined_embedded_serving()?;
         if snapshot.sites != *expected_sites
@@ -3126,16 +3201,17 @@ fn wait_for_combined_embedded_serving(
                 "logs",
                 &format!("deployment/{GRID_SERVING_GATEWAY}"),
                 "--all-containers=true",
+                "--since-time",
+                &since_time,
                 "--tail=200",
             ])
             .output()?;
-        let logs = strip_ansi_csi(&String::from_utf8_lossy(&output.stdout));
-        let digest_seen = logs.contains(&snapshot.digest);
-        let candidate_count_seen = logs.contains(&format!("candidate_count={}", snapshot.candidate_count));
-        if !output.status.success() || !digest_seen || !candidate_count_seen {
+        let logs = String::from_utf8_lossy(&output.stdout);
+        let receipt_seen = embedded_serving_receipt_seen(&logs, &snapshot.digest, snapshot.candidate_count);
+        if !output.status.success() || !receipt_seen {
             return Err(format!(
                 "embedded gateway serving receipt missing for digest {}: \\
-                 digest_seen={digest_seen}, candidate_count_seen={candidate_count_seen}",
+                 exact_fresh_receipt_seen={receipt_seen}, since_time={since_time}",
                 snapshot.digest,
             )
             .into());
@@ -3144,13 +3220,25 @@ fn wait_for_combined_embedded_serving(
     })
 }
 
+/// Whether one fresh serving event carries both exact receipt fields.
+fn embedded_serving_receipt_seen(logs: &str, digest: &str, candidate_count: u64) -> bool {
+    logs.lines().any(|line| {
+        line.contains("grid_serving_revision_serving")
+            && ai_revision_from_logs(line, "revision").as_deref() == Some(digest)
+            && ai_revision_from_logs(line, "candidate_count").and_then(|value| value.parse::<u64>().ok())
+                == Some(candidate_count)
+    })
+}
+
 /// Deploy the project-owned embedded consumer and prove it serves the baseline revision.
 fn activate_combined_embedded_gateway() -> AssertionResult {
     let started = Instant::now();
+    let deployment_started = OffsetDateTime::now_utc();
     let image =
         std::env::var("GRID_XTASK_GRID_GATEWAY_IMAGE").unwrap_or_else(|_| DEFAULT_GRID_GATEWAY_IMAGE.to_owned());
-    require_local_image(&image)?;
-    if std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "Never".to_owned()) == "Never" {
+    let pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "Never".to_owned());
+    if pull_policy == "Never" {
+        require_local_image(&image)?;
         crate::env::image_overrides::load_docker_image_into_kind(&image, "grid-combined-central")?;
     }
     let endpoints = combined_embedded_endpoints()?;
@@ -3173,7 +3261,7 @@ fn activate_combined_embedded_gateway() -> AssertionResult {
         "--timeout",
         "180s",
     ]);
-    for value in embedded_gateway_helm_values(&repository, &tag) {
+    for value in embedded_gateway_helm_values(&repository, &tag, &pull_policy) {
         command.args(["--set-string", &value]);
     }
     command.args([
@@ -3193,14 +3281,19 @@ fn activate_combined_embedded_gateway() -> AssertionResult {
     wait_for_deployment(GRID_SERVING_GATEWAY, GRID_SYSTEM_NS, &context)?;
     let expected = BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()]);
     let expected_groups = regional_policy_selection_groups(&[("central", 0), ("east", 0), ("west", 0)]);
-    let digest = wait_for_combined_embedded_serving(&expected, &expected_groups, None)?;
+    let digest = wait_for_combined_embedded_serving(&expected, &expected_groups, None, deployment_started)?;
     let client = StableCurlClient::create(&context, "embedded-regional-policy-client")?;
     let response = wait_for_embedded_regional_policy_route(&client, "embedded-regional-policy-baseline", &expected)?;
+    let runtime_image =
+        super::provider_traffic_qualification::deployment_runtime_image_evidence(&context, GRID_SERVING_GATEWAY)?;
     Ok(proof_success(
         "embedded grid_site_route consumer served an operator-published revision and routed attributed traffic",
         BTreeMap::from([
             ("serving_digest".to_owned(), serde_json::json!(digest)),
             ("baseline_request".to_owned(), serde_json::json!(response)),
+            ("gateway_image_reference".to_owned(), serde_json::json!(image)),
+            ("gateway_image_pull_policy".to_owned(), serde_json::json!(pull_policy)),
+            ("gateway_runtime_image_ids".to_owned(), serde_json::json!(runtime_image)),
         ]),
         started.elapsed(),
     ))
@@ -3211,13 +3304,13 @@ fn activate_combined_embedded_gateway() -> AssertionResult {
 /// The routing endpoints belong only in the `GridNetwork` gateway reference:
 /// setting any `praxisConfig.render.*` value here would make the chart reject
 /// its `operator` config source.
-fn embedded_gateway_helm_values(repository: &str, tag: &str) -> Vec<String> {
+fn embedded_gateway_helm_values(repository: &str, tag: &str, pull_policy: &str) -> Vec<String> {
     vec![
         format!("fullnameOverride={GRID_SERVING_GATEWAY}"),
         format!("image.repository={repository}"),
         format!("image.tag={tag}"),
         "image.flavor=grid-gateway".to_owned(),
-        "image.pullPolicy=Never".to_owned(),
+        format!("image.pullPolicy={pull_policy}"),
         "praxisConfig.source=operator".to_owned(),
         format!("praxisConfig.operator.configMapName={GRID_SERVING_CONSUMER_CONFIGMAP}"),
         "service.type=ClusterIP".to_owned(),
@@ -3249,7 +3342,7 @@ fn wait_for_central_policy_overlay(
 ) -> Result<OverlayData, Box<dyn std::error::Error>> {
     wait_for_combined_site_data_plane("central regional-policy overlay", || {
         let overlay = read_cluster_overlay("central")?;
-        let sites = accepted_provider_sites(&overlay);
+        let sites = accepted_provider_sites_for_model(&overlay, PRIMARY_MODEL);
         if overlay.semantic_revision == previous_revision || sites != *expected_sites {
             return Err(format!(
                 "expected new revision with sites {expected_sites:?}, got revision={} sites={sites:?}",
@@ -3262,13 +3355,9 @@ fn wait_for_central_policy_overlay(
 }
 
 /// Wait until the central AI gateway reports that it serves `revision`.
-fn wait_for_central_policy_serving(
-    client: &StableCurlClient,
-    revision: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+fn wait_for_central_policy_serving(revision: &str) -> Result<String, Box<dyn std::error::Error>> {
     let context = combined_kubectl_context("central");
     wait_for_combined_site_data_plane("central regional-policy serving revision", || {
-        let _response = regional_policy_request(client, "regional-policy-serving-barrier")?;
         let logs = Command::new("timeout")
             .args([
                 "20s",
@@ -3358,11 +3447,16 @@ fn assert_combined_site_regional_policy() -> AssertionResult {
     let mut central_drained = false;
 
     let body = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let affinity_started = OffsetDateTime::now_utc();
         prior_policy = Some(replace_central_regional_policy(Some(&affinity))?);
         let affinity_overlay = wait_for_central_policy_overlay(&all_sites, &baseline.semantic_revision)?;
-        let affinity_serving = wait_for_central_policy_serving(&client, &affinity_overlay.semantic_revision)?;
-        let affinity_embedded =
-            wait_for_combined_embedded_serving(&all_sites, &affinity_groups, Some(&embedded_baseline_digest))?;
+        let affinity_serving = wait_for_central_policy_serving(&affinity_overlay.semantic_revision)?;
+        let affinity_embedded = wait_for_combined_embedded_serving(
+            &all_sites,
+            &affinity_groups,
+            Some(&embedded_baseline_digest),
+            affinity_started,
+        )?;
         let affinity_request = regional_policy_request(&client, "regional-policy-affinity")?;
         let embedded_affinity_request =
             wait_for_embedded_regional_policy_route(&client, "embedded-regional-policy-affinity", &central_only)?;
@@ -3395,13 +3489,18 @@ fn assert_combined_site_regional_policy() -> AssertionResult {
             serde_json::json!(embedded_affinity_request),
         );
 
+        let fallback_started = OffsetDateTime::now_utc();
         scale_central_provider(0)?;
         central_drained = true;
         wait_for_site_model_absent_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
         let fallback_overlay = wait_for_central_policy_overlay(&fallback_sites, &affinity_overlay.semantic_revision)?;
-        let fallback_serving = wait_for_central_policy_serving(&client, &fallback_overlay.semantic_revision)?;
-        let fallback_embedded =
-            wait_for_combined_embedded_serving(&fallback_sites, &fallback_groups, Some(&affinity_embedded))?;
+        let fallback_serving = wait_for_central_policy_serving(&fallback_overlay.semantic_revision)?;
+        let fallback_embedded = wait_for_combined_embedded_serving(
+            &fallback_sites,
+            &fallback_groups,
+            Some(&affinity_embedded),
+            fallback_started,
+        )?;
         let fallback_request = regional_policy_request(&client, "regional-policy-affinity-fallback")?;
         let embedded_fallback_request = wait_for_embedded_regional_policy_route(
             &client,
@@ -3445,13 +3544,18 @@ fn assert_combined_site_regional_policy() -> AssertionResult {
             serde_json::json!(embedded_fallback_request),
         );
 
+        let recovery_started = OffsetDateTime::now_utc();
         scale_central_provider(1)?;
         central_drained = false;
         wait_for_site_model_on_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
         let recovered_overlay = wait_for_central_policy_overlay(&all_sites, &fallback_overlay.semantic_revision)?;
-        let recovered_serving = wait_for_central_policy_serving(&client, &recovered_overlay.semantic_revision)?;
-        let recovered_embedded =
-            wait_for_combined_embedded_serving(&all_sites, &affinity_groups, Some(&fallback_embedded))?;
+        let recovered_serving = wait_for_central_policy_serving(&recovered_overlay.semantic_revision)?;
+        let recovered_embedded = wait_for_combined_embedded_serving(
+            &all_sites,
+            &affinity_groups,
+            Some(&fallback_embedded),
+            recovery_started,
+        )?;
         let recovered_request = regional_policy_request(&client, "regional-policy-affinity-recovery")?;
         let embedded_recovered_request = wait_for_embedded_regional_policy_route(
             &client,
@@ -3488,11 +3592,16 @@ fn assert_combined_site_regional_policy() -> AssertionResult {
             serde_json::json!(embedded_recovered_request),
         );
 
+        let locked_started = OffsetDateTime::now_utc();
         let locked_previous = replace_central_regional_policy(Some(&locked))?;
         let locked_overlay = wait_for_central_policy_overlay(&central_only, &recovered_overlay.semantic_revision)?;
-        let locked_serving = wait_for_central_policy_serving(&client, &locked_overlay.semantic_revision)?;
-        let locked_embedded =
-            wait_for_combined_embedded_serving(&central_only, &central_groups, Some(&recovered_embedded))?;
+        let locked_serving = wait_for_central_policy_serving(&locked_overlay.semantic_revision)?;
+        let locked_embedded = wait_for_combined_embedded_serving(
+            &central_only,
+            &central_groups,
+            Some(&recovered_embedded),
+            locked_started,
+        )?;
         let locked_session = "regional-policy-locked-session";
         let embedded_locked_session = "embedded-regional-policy-locked-session";
         let locked_request = regional_policy_request(&client, locked_session)?;
@@ -3528,12 +3637,14 @@ fn assert_combined_site_regional_policy() -> AssertionResult {
             }),
         );
 
+        let empty_started = OffsetDateTime::now_utc();
         scale_central_provider(0)?;
         central_drained = true;
         wait_for_site_model_absent_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
         let empty_overlay = wait_for_central_policy_overlay(&no_sites, &locked_overlay.semantic_revision)?;
-        let empty_serving = wait_for_central_policy_serving(&client, &empty_overlay.semantic_revision)?;
-        let empty_embedded = wait_for_combined_embedded_serving(&no_sites, &no_groups, Some(&locked_embedded))?;
+        let empty_serving = wait_for_central_policy_serving(&empty_overlay.semantic_revision)?;
+        let empty_embedded =
+            wait_for_combined_embedded_serving(&no_sites, &no_groups, Some(&locked_embedded), empty_started)?;
         let activity_before = read_regional_policy_activity(&fallback_sites)?;
         let empty_request = regional_policy_request(&client, locked_session)?;
         let embedded_empty_request = embedded_regional_policy_request(&client, embedded_locked_session)?;
@@ -3811,45 +3922,55 @@ fn deployment_scaled_to_zero(replica_state: &str) -> bool {
 /// This function assumes central provider is still up when called.
 /// The caller (run_full_scenarios) must call this BEFORE drain,
 /// then call assert_existing_session_after_drain and assert_new_session_after_drain.
-fn assert_session_establishment(client: &StableCurlClient) -> AssertionResult {
+fn assert_session_establishment(client: &StableCurlClient, selected_session: &mut Option<String>) -> AssertionResult {
     let start = Instant::now();
     let mut observed_facts = BTreeMap::new();
-
-    let session_id = "pre-drain-session";
-    let (status, provider_site) = lifecycle_request(client, session_id, "pre-drain-context")?;
-    let established = status == 200;
+    let mut attempt = 0_u64;
+    let (session_id, provider_site) = wait_for_combined_site_data_plane("central pre-drain session binding", || {
+        attempt = attempt.saturating_add(1);
+        let session_id = format!("pre-drain-session-{attempt}");
+        let (status, provider_site) = lifecycle_request(client, &session_id, "pre-drain-context")?;
+        if status == 200 && provider_site == "central" {
+            Ok((session_id, provider_site))
+        } else {
+            Err(
+                format!("fresh pre-drain session was not bound to central: status={status}, provider={provider_site}")
+                    .into(),
+            )
+        }
+    })?;
+    *selected_session = Some(session_id.clone());
 
     observed_facts.insert(
         "session_established_before_drain".to_owned(),
-        serde_json::Value::Bool(established),
+        serde_json::Value::Bool(true),
     );
+    observed_facts.insert("session_id".to_owned(), serde_json::Value::String(session_id));
     observed_facts.insert(
         "initial_provider_site".to_owned(),
         serde_json::Value::String(provider_site),
     );
 
-    if established {
-        Ok(proof_success(
-            "Session established before drain with an accepted provider candidate",
-            observed_facts,
-            start.elapsed(),
-        ))
-    } else {
-        Ok(proof_failure(
-            "Failed to establish session before drain",
-            observed_facts,
-            start.elapsed(),
-        ))
-    }
+    Ok(proof_success(
+        "Fresh session was bound to the central provider before drain",
+        observed_facts,
+        start.elapsed(),
+    ))
 }
 
 /// Assert the pre-drain session survives after central provider is drained.
 /// Must be called AFTER assert_central_drain_fallback.
-fn assert_existing_session_after_drain(client: &StableCurlClient) -> AssertionResult {
+fn assert_existing_session_after_drain(client: &StableCurlClient, session_id: Option<&str>) -> AssertionResult {
     let start = Instant::now();
     let mut observed_facts = BTreeMap::new();
 
-    let session_id = "pre-drain-session";
+    let Some(session_id) = session_id else {
+        return Ok(proof_failure(
+            "No central-bound pre-drain session was available for the withdrawal proof",
+            observed_facts,
+            start.elapsed(),
+        ));
+    };
     let remote_provider = wait_for_remote_session(client, session_id, "after-drain");
     let followup_successful = remote_provider.is_ok();
     let remote_provider = remote_provider.unwrap_or_else(|_| "unknown".to_owned());
@@ -5592,43 +5713,6 @@ fn require_kind_network_policy_support() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-/// Refuse a locally cached image override when Kind would try to pull it from a registry.
-///
-/// Kind nodes cannot see the host's Docker image cache. An overridden image that is
-/// present locally therefore needs `GRID_XTASK_IMAGE_PULL_POLICY=Never` so
-/// [`load_images_into_clusters`] imports it into each node before a Helm stack
-/// creates a Deployment.
-fn reject_unloaded_local_image_overrides() -> Result<(), Box<dyn std::error::Error>> {
-    let pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "IfNotPresent".to_owned());
-    if pull_policy == "Never" {
-        return Ok(());
-    }
-
-    for variable in [
-        "GRID_XTASK_GATEWAY_IMAGE",
-        "GRID_XTASK_OPERATOR_IMAGE",
-        "GRID_XTASK_OVERLAY_SYNC_IMAGE",
-    ] {
-        let Ok(image) = std::env::var(variable) else { continue };
-        let local = Command::new("docker")
-            .args(["image", "inspect", &image])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if local {
-            return Err(format!(
-                "{variable}={image} exists only in the host image cache, but \\
-                 GRID_XTASK_IMAGE_PULL_POLICY={pull_policy}; Kind cannot pull that local override. \\
-                 Set GRID_XTASK_IMAGE_PULL_POLICY=Never to load the complete image set into Kind, \\
-                 or unset {variable} to use the registry image."
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
 /// Load local container images into all Kind clusters.
 ///
 /// Reads image references from the `GRID_XTASK_*_IMAGE` environment variables
@@ -7124,7 +7208,6 @@ fn deploy_setup(context: &CombinedSiteContext) -> Result<OverlayState, Box<dyn s
         )
         .into());
     }
-    reject_unloaded_local_image_overrides()?;
     eprintln!("  [OK] Forge config resolved to {}", context.resolved_config.display());
 
     eprintln!();
@@ -7521,12 +7604,13 @@ fn run_full_scenarios(
     eprintln!("[SCENARIO {}] Establish session before drain", scenario());
     match lifecycle_client {
         Ok(client) => {
+            let mut pre_drain_session = None;
             run_and_insert_with(&mut results, "session_establishment", || {
-                assert_session_establishment(&client)
+                assert_session_establishment(&client, &mut pre_drain_session)
             });
 
             // Steps 2-5 are wrapped so restoration is guaranteed even if intermediate steps fail.
-            run_drain_session_restore_sequence(&mut results, &mut scenario, &client);
+            run_drain_session_restore_sequence(&mut results, &mut scenario, &client, pre_drain_session.as_deref());
         },
         Err(error) => {
             results.insert(
@@ -7632,6 +7716,7 @@ fn run_drain_session_restore_sequence(
     results: &mut BTreeMap<String, ProofResult>,
     scenario: &mut dyn FnMut() -> usize,
     client: &StableCurlClient,
+    pre_drain_session: Option<&str>,
 ) {
     // Step 2: Drain
     eprintln!();
@@ -7644,7 +7729,7 @@ fn run_drain_session_restore_sequence(
     eprintln!();
     eprintln!("[SCENARIO {}] Existing session survives drain", scenario());
     run_and_insert_with(results, "existing_session_after_drain", || {
-        assert_existing_session_after_drain(client)
+        assert_existing_session_after_drain(client, pre_drain_session)
     });
 
     // Step 4: New session after drain
@@ -9668,10 +9753,9 @@ pub(crate) fn run(
                     run_error = Some(format!("environment setup failed: {e}"));
 
                     // A partial deployment can still provide useful image evidence.
-                    image_evidence = Some(record_image_evidence_collection(
+                    image_evidence = Some(record_partial_image_evidence_collection(
                         collect_image_evidence(),
                         &mut image_evidence_errors,
-                        &mut run_error,
                     ));
 
                     if options.teardown && !options.keep_on_failure {
@@ -9765,6 +9849,15 @@ fn record_image_evidence_collection(
         image_evidence_errors.extend(collection.errors);
         append_run_error(run_error, failure);
     }
+    collection.images
+}
+
+/// Preserve available images after setup already failed without obscuring its root cause.
+fn record_partial_image_evidence_collection(
+    collection: ImageEvidenceCollection,
+    image_evidence_errors: &mut Vec<String>,
+) -> BTreeMap<String, String> {
+    image_evidence_errors.extend(collection.errors);
     collection.images
 }
 
@@ -9912,7 +10005,8 @@ mod tests {
 
         assert_eq!(
             gateway.get("name").and_then(serde_json::Value::as_str),
-            Some(GRID_SERVING_GATEWAY)
+            Some(GRID_SERVING_GATEWAY),
+            "the embedded gateway reference must target the deployed Grid Gateway"
         );
         assert_eq!(
             gateway
@@ -9954,7 +10048,7 @@ mod tests {
 
     #[test]
     fn embedded_gateway_operator_chart_values_never_set_render_backends() {
-        let values = embedded_gateway_helm_values("grid-gateway", "regional-policy-e2e");
+        let values = embedded_gateway_helm_values("grid-gateway", "regional-policy-e2e", "Never");
 
         assert!(
             values.iter().any(|value| value == "praxisConfig.source=operator"),
@@ -9969,6 +10063,18 @@ mod tests {
                 .iter()
                 .any(|value| value == "praxisConfig.operator.configMapName=grid-serving-gateway-config"),
             "the embedded gateway must mount its own generated config map"
+        );
+        assert!(
+            values.iter().any(|value| value == "image.pullPolicy=Never"),
+            "the embedded gateway deployment must use the preflight image policy"
+        );
+        let registry_values =
+            embedded_gateway_helm_values("ghcr.io/praxis-proxy/grid-gateway", "v0.3.0", "IfNotPresent");
+        assert!(
+            registry_values
+                .iter()
+                .any(|value| value == "image.pullPolicy=IfNotPresent"),
+            "a registry image must retain the selected pull policy in its Helm deployment"
         );
     }
 
@@ -10005,12 +10111,17 @@ mod tests {
 
     #[test]
     fn kind_version_parser_accepts_stable_release_output() {
-        assert_eq!(parse_kind_version("kind v0.32.0 go1.24.0 linux/amd64"), Ok((0, 32, 0)));
+        assert_eq!(
+            parse_kind_version("kind v0.32.0 go1.24.0 linux/amd64"),
+            Ok((0, 32, 0)),
+            "a stable Kind release must parse into its semantic version"
+        );
         assert!(
             parse_kind_version("kind v0.24.0-rc.1 go1.22.0 linux/amd64")
                 .as_ref()
                 .err()
-                .is_some_and(|error| error.contains("stable numeric release"))
+                .is_some_and(|error| error.contains("stable numeric release")),
+            "a prerelease Kind version must not satisfy the stable NetworkPolicy floor"
         );
     }
 
@@ -10018,11 +10129,13 @@ mod tests {
     fn kind_network_policy_requirement_rejects_legacy_kind() {
         assert!(
             parse_kind_version("kind v0.20.0 go1.20.4 linux/amd64")
-                .is_ok_and(|version| version < MIN_KIND_NETWORK_POLICY_VERSION)
+                .is_ok_and(|version| version < MIN_KIND_NETWORK_POLICY_VERSION),
+            "Kind v0.20.0 must remain below the NetworkPolicy enforcement floor"
         );
         assert!(
             parse_kind_version("kind v0.24.0 go1.22.0 linux/amd64")
-                .is_ok_and(|version| version >= MIN_KIND_NETWORK_POLICY_VERSION)
+                .is_ok_and(|version| version >= MIN_KIND_NETWORK_POLICY_VERSION),
+            "Kind v0.24.0 must satisfy the NetworkPolicy enforcement floor"
         );
     }
 
@@ -10459,23 +10572,56 @@ mod tests {
         let overlay = test_overlay(&["west", "central", "east", "west"]);
         assert_eq!(
             accepted_provider_sites(&overlay),
-            BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()])
+            BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()]),
+            "accepted provider sites must be deduplicated from overlay candidates"
+        );
+    }
+
+    #[test]
+    fn primary_model_site_inventory_excludes_optional_external_models() {
+        let overlay = OverlayData {
+            resource_version: "1".to_owned(),
+            semantic_revision: "revision".to_owned(),
+            stable_ids: BTreeMap::new(),
+            candidates: vec![
+                OverlayCandidate {
+                    kind: "inference_model".to_owned(),
+                    name: PRIMARY_MODEL.to_owned(),
+                    site: "east".to_owned(),
+                    cluster: "primary-east".to_owned(),
+                    stable_id: "primary".to_owned(),
+                },
+                OverlayCandidate {
+                    kind: "inference_model".to_owned(),
+                    name: "gpt-4o-mini".to_owned(),
+                    site: "central".to_owned(),
+                    cluster: "external-central".to_owned(),
+                    stable_id: "external".to_owned(),
+                },
+            ],
+        };
+
+        assert_eq!(
+            accepted_provider_sites_for_model(&overlay, PRIMARY_MODEL),
+            BTreeSet::from(["east".to_owned()]),
+            "the primary-model empty-lock barrier must ignore an optional external model"
         );
     }
 
     #[test]
     fn discovered_site_geography_matches_the_combined_site_topology() {
-        assert!(discovered_site_has_combined_geography(
-            "grid-combined-site-east",
-            "east",
-            "east-1"
-        ));
-        assert!(!discovered_site_has_combined_geography(
-            "grid-combined-site-east",
-            "central",
-            "east-1"
-        ));
-        assert!(!discovered_site_has_combined_geography("unrelated", "east", "east-1"));
+        assert!(
+            discovered_site_has_combined_geography("grid-combined-site-east", "east", "east-1"),
+            "the east GridSite must carry its expected region and zone"
+        );
+        assert!(
+            !discovered_site_has_combined_geography("grid-combined-site-east", "central", "east-1"),
+            "a GridSite with the wrong region must be rejected"
+        );
+        assert!(
+            !discovered_site_has_combined_geography("unrelated", "east", "east-1"),
+            "an unrelated GridSite name must be rejected"
+        );
     }
 
     #[test]
@@ -10680,6 +10826,28 @@ mod tests {
     }
 
     #[test]
+    fn setup_failure_image_evidence_remains_diagnostic_only() {
+        let collection = ImageEvidenceCollection {
+            images: BTreeMap::from([("west_operator".to_owned(), "grid-operator:test".to_owned())]),
+            errors: vec!["central/consumer-gateway: deployment not found".to_owned()],
+        };
+        let mut image_evidence_errors = Vec::new();
+
+        let images = record_partial_image_evidence_collection(collection, &mut image_evidence_errors);
+
+        assert_eq!(
+            images.get("west_operator").map(String::as_str),
+            Some("grid-operator:test"),
+            "available deployment images must survive partial setup"
+        );
+        assert_eq!(
+            image_evidence_errors,
+            ["central/consumer-gateway: deployment not found"],
+            "missing deployments must remain visible without replacing the setup failure"
+        );
+    }
+
+    #[test]
     fn provider_attribution_requires_two_matching_trusted_headers() {
         let output =
             b"HTTP/1.1 200 OK\r\nx-grid-combined-provider-gateway: central\r\nx-ai-demo-provider-gateway: central\r\n";
@@ -10874,51 +11042,57 @@ spec:
     }
 
     #[test]
-    fn source_forge_yaml_not_modified() {
+    fn source_forge_yaml_not_modified() -> Result<(), Box<dyn std::error::Error>> {
         let ext = test_openai_descriptor();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let source = dir.path().join("forge.yaml");
-        fs::write(&source, minimal_forge_yaml()).unwrap();
-        let before = fs::read_to_string(&source).unwrap();
-        drop(materialize_config(&source, Some(&ext), Some("west"), DemoMode::Quick, "test-source").unwrap());
-        let after = fs::read_to_string(&source).unwrap();
-        assert_eq!(before, after);
+        fs::write(&source, minimal_forge_yaml())?;
+        let before = fs::read_to_string(&source)?;
+        drop(materialize_config(
+            &source,
+            Some(&ext),
+            Some("west"),
+            DemoMode::Quick,
+            "test-source",
+        )?);
+        let after = fs::read_to_string(&source)?;
+        assert_eq!(before, after, "materialization must not modify the source Forge config");
+        Ok(())
     }
 
     #[test]
     #[expect(clippy::indexing_slicing, reason = "test assertions on known YAML structure")]
-    fn repeated_materialization_no_duplicate_credentials() {
+    fn repeated_materialization_no_duplicate_credentials() -> Result<(), Box<dyn std::error::Error>> {
         let ext = test_openai_descriptor();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let source = dir.path().join("forge.yaml");
-        fs::write(&source, minimal_forge_yaml()).unwrap();
-        drop(
-            materialize_config(
-                &source,
-                Some(&ext),
-                Some("west"),
-                DemoMode::Quick,
-                "repeat-materialization",
-            )
-            .unwrap(),
-        );
-        drop(
-            materialize_config(
-                &source,
-                Some(&ext),
-                Some("west"),
-                DemoMode::Quick,
-                "repeat-materialization",
-            )
-            .unwrap(),
-        );
+        fs::write(&source, minimal_forge_yaml())?;
+        drop(materialize_config(
+            &source,
+            Some(&ext),
+            Some("west"),
+            DemoMode::Quick,
+            "repeat-materialization",
+        )?);
+        drop(materialize_config(
+            &source,
+            Some(&ext),
+            Some("west"),
+            DemoMode::Quick,
+            "repeat-materialization",
+        )?);
         let resolved = dir.path().join(".forge.resolved-repeat-materialization.yaml");
-        let content = fs::read_to_string(&resolved).unwrap();
-        let config: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
+        let content = fs::read_to_string(&resolved)?;
+        let config: serde_yaml::Value = serde_yaml::from_str(&content)?;
         let creds = config["spec"]["stacks"][EXTERNAL_STACK_NAME]["steps"][0]["values"]["providerCredentials"]
             .as_sequence()
-            .unwrap();
-        assert_eq!(creds.len(), 2);
+            .ok_or("resolved Forge config has no providerCredentials sequence")?;
+        assert_eq!(
+            creds.len(),
+            2,
+            "repeated materialization must not duplicate credentials"
+        );
+        Ok(())
     }
 
     #[test]
@@ -11086,25 +11260,43 @@ overlay reloaded accepted_revision="new" serving_revision="new" previous_serving
     #[test]
     fn regional_policy_activity_sums_only_the_requested_counter_samples() {
         let gateway = "praxis_http_requests_total{method=\"GET\"} 8\n\
-            praxis_http_requests_total{method=\"POST\",status=\"200\"} 3\n\
-            praxis_http_requests_total{method=\"POST\",status=\"404\"} 2\n\
+            praxis_http_requests_total{method=\"POST\",status=\"200\"} 3.0\n\
+            praxis_http_requests_total{method=\"POST\",status=\"404\"} 2 1700000000000\n\
             praxis_http_requests_total_created{method=\"POST\"} 99\n";
         let backend = "vllm:request_success_total{model=\"a\"} 4\n\
             vllm:request_success_total{model=\"b\"} 6\n";
         assert_eq!(
             regional_policy_counter(gateway, "praxis_http_requests_total", Some("method=\"POST\"")).ok(),
             Some(5),
+            "decimal counters and samples with timestamps must sum by their value field"
         );
         assert_eq!(
             regional_policy_counter(backend, "vllm:request_success_total", None).ok(),
-            Some(10)
+            Some(10),
+            "every matching labeled backend counter must be included"
         );
         assert_eq!(
             regional_policy_counter(gateway, "vllm:request_success_total", None)
                 .err()
                 .map(|error| error.to_string()),
             Some("metrics did not expose vllm:request_success_total with the required labels".to_owned()),
+            "an absent required counter must not be accepted as zero"
         );
+    }
+
+    #[test]
+    fn regional_policy_counter_rejects_non_integral_or_negative_samples() {
+        for invalid in [
+            "requests_total{method=\"POST\"} 1.5",
+            "requests_total{method=\"POST\"} -1",
+            "requests_total{method=\"POST\"} NaN",
+            "requests_total{method=\"POST\"} 18446744073709551616",
+        ] {
+            assert!(
+                regional_policy_counter(invalid, "requests_total", Some("method=\"POST\"")).is_err(),
+                "counter sample {invalid:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -11114,17 +11306,25 @@ overlay reloaded accepted_revision="new" serving_revision="new" previous_serving
     }
 
     #[test]
-    fn embedded_serving_receipt_normalizes_colored_tracing_fields() {
+    fn embedded_serving_receipt_requires_exact_fields_on_one_event() {
         let digest = "899ee2de20a86b1530903b69c16ed6fb2b804de525381a1e9565827157b053d7";
         let raw = format!(
             "\x1b[2mINFO\x1b[0m grid_serving_revision_serving \
              \x1b[3mrevision\x1b[0m=\x1b[0m{digest} \
              \x1b[3mcandidate_count\x1b[0m=\x1b[0m3"
         );
-        let receipt = strip_ansi_csi(&raw);
-
-        assert!(receipt.contains(digest));
-        assert!(receipt.contains("candidate_count=3"));
+        assert!(
+            embedded_serving_receipt_seen(&raw, digest, 3),
+            "one colored serving event with both exact fields must be accepted"
+        );
+        let split = format!(
+            "grid_serving_revision_serving revision={digest} candidate_count=2\n\
+             grid_serving_revision_serving revision=other candidate_count=3"
+        );
+        assert!(
+            !embedded_serving_receipt_seen(&split, digest, 3),
+            "digest and candidate count from different serving events must not be combined"
+        );
     }
 
     #[test]
@@ -11138,7 +11338,8 @@ overlay reloaded accepted_revision="new" serving_revision="new" previous_serving
 
         assert_eq!(
             groups.sites,
-            BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()])
+            BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()]),
+            "the embedded serving snapshot must retain every primary-model site"
         );
         assert_eq!(
             groups.selection_groups,
@@ -11151,27 +11352,36 @@ overlay reloaded accepted_revision="new" serving_revision="new" previous_serving
     fn embedded_policy_response_requires_attributed_allowed_site() {
         let central = BTreeSet::from(["central".to_owned()]);
 
-        assert!(!regional_policy_response_matches_sites(
-            &RegionalPolicyResponse {
-                status: 503,
-                provider: None,
-            },
-            &central,
-        ));
-        assert!(!regional_policy_response_matches_sites(
-            &RegionalPolicyResponse {
-                status: 200,
-                provider: Some("east".to_owned()),
-            },
-            &central,
-        ));
-        assert!(regional_policy_response_matches_sites(
-            &RegionalPolicyResponse {
-                status: 200,
-                provider: Some("central".to_owned()),
-            },
-            &central,
-        ));
+        assert!(
+            !regional_policy_response_matches_sites(
+                &RegionalPolicyResponse {
+                    status: 503,
+                    provider: None,
+                },
+                &central,
+            ),
+            "a non-success response cannot prove an allowed route"
+        );
+        assert!(
+            !regional_policy_response_matches_sites(
+                &RegionalPolicyResponse {
+                    status: 200,
+                    provider: Some("east".to_owned()),
+                },
+                &central,
+            ),
+            "an attributed success from an excluded site must fail the policy proof"
+        );
+        assert!(
+            regional_policy_response_matches_sites(
+                &RegionalPolicyResponse {
+                    status: 200,
+                    provider: Some("central".to_owned()),
+                },
+                &central,
+            ),
+            "an attributed success from an allowed site must pass the policy proof"
+        );
     }
 
     #[test]
@@ -11248,9 +11458,9 @@ spec:
 
     #[test]
     #[expect(clippy::indexing_slicing, reason = "test assertions on known topology structure")]
-    fn swim_topology_defers_peer_addresses_until_nodeports_exist() {
+    fn swim_topology_defers_peer_addresses_until_nodeports_exist() -> Result<(), Box<dyn std::error::Error>> {
         let source = include_str!("../../../../tests/e2e/topologies/grid-combined-site/forge.yaml");
-        let config: serde_yaml::Value = serde_yaml::from_str(source).unwrap();
+        let config: serde_yaml::Value = serde_yaml::from_str(source)?;
         let stacks = &config["spec"]["stacks"];
         for site in CLUSTERS {
             let step = stacks[format!("{site}-site")]["steps"]
@@ -11262,6 +11472,7 @@ spec:
                 "{site} must not bootstrap from an unroutable MetalLB VIP"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -11276,13 +11487,32 @@ spec:
         let rendered =
             render_consumer_config(template, "central", &endpoints).unwrap_or_else(|_| std::process::abort());
 
-        assert!(rendered.contains("value: \"central\""));
-        assert!(rendered.contains("local_site: \"central\""));
-        for endpoint in endpoints.values() {
-            assert!(rendered.contains(endpoint));
+        assert!(
+            rendered.contains("value: \"central\""),
+            "the rendered consumer config must carry the selected local-site header"
+        );
+        assert!(
+            rendered.contains("local_site: \"central\""),
+            "the rendered consumer config must identify central as its local site"
+        );
+        assert!(
+            rendered.contains("store: local"),
+            "enabled session affinity must explicitly select the supported local store"
+        );
+        for (site, endpoint) in &endpoints {
+            assert!(
+                rendered.contains(endpoint),
+                "the rendered consumer config is missing the {site} provider endpoint {endpoint}"
+            );
         }
-        assert!(!rendered.contains("PLACEHOLDER"));
-        assert!(!rendered.contains("_PROVIDER_ENDPOINT"));
+        assert!(
+            !rendered.contains("PLACEHOLDER"),
+            "the rendered consumer config must not retain a generic placeholder"
+        );
+        assert!(
+            !rendered.contains("_PROVIDER_ENDPOINT"),
+            "the rendered consumer config must replace every provider endpoint token"
+        );
         let _parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap_or_else(|_| std::process::abort());
     }
 

@@ -38,7 +38,10 @@ docker build -f deploy/gateway/Containerfile \
 To use another locally built Grid Gateway image, set
 `GRID_XTASK_GRID_GATEWAY_IMAGE` to its full image reference. The demo checks
 that image locally and, with `GRID_XTASK_IMAGE_PULL_POLICY=Never`, loads it into
-the central Kind cluster.
+the central Kind cluster. A published registry image may instead be selected
+with `GRID_XTASK_GRID_GATEWAY_IMAGE` and
+`GRID_XTASK_IMAGE_PULL_POLICY=IfNotPresent`; in that mode the Kind node pulls
+the image and no host-local Grid Gateway build is required.
 
 ## What this tests
 
