@@ -44,21 +44,35 @@ const CERTS_DIR: &str = "tests/env/certs";
 /// Default published Praxis AI gateway image used by this qualification.
 const DEFAULT_GATEWAY_IMAGE: &str = "ghcr.io/praxis-proxy/ai:0.7.0";
 
+/// Default published Grid operator image compatible with this qualification's CRDs.
+const DEFAULT_OPERATOR_IMAGE: &str = "ghcr.io/praxis-proxy/grid-operator:v0.3.0";
+
+/// Default published overlay-sync image compatible with this qualification's CRDs.
+const DEFAULT_OVERLAY_SYNC_IMAGE: &str = "ghcr.io/praxis-proxy/grid-overlay-sync:v0.3.0";
+
+/// Default project-owned Grid Gateway image used by the full qualification.
+const DEFAULT_GRID_GATEWAY_IMAGE: &str = "grid-gateway:combined-site-demo";
+
 /// Ordered cluster names in the combined-site scenario environment.
 const CLUSTERS: &[&str] = &["west", "central", "east"];
 
 /// The run's membership, set once by [`run`]. The assertions are plain `fn()` and read it here.
 static MEMBERSHIP: OnceLock<Membership> = OnceLock::new();
 
+/// The run's qualification depth, set once by [`run`] before setup rendering.
+static QUALIFICATION_MODE: OnceLock<DemoMode> = OnceLock::new();
+
 /// The run's membership, Swim until [`run`] sets it.
 fn membership() -> Membership {
     MEMBERSHIP.get().copied().unwrap_or_default()
 }
 
-/// Port the operator serves signals and its provider catalog on under Local membership.
-const SIGNALS_PORT: &str = "9091";
+/// Return the active qualification depth, or the non-mutating test default.
+fn qualification_mode() -> DemoMode {
+    QUALIFICATION_MODE.get().copied().unwrap_or(DemoMode::Quick)
+}
 
-/// Signals LoadBalancer Service the operator chart renders under Local membership.
+/// Signals NodePort Service the operator chart renders under Local membership.
 const SIGNALS_SERVICE: &str = "grid-operator-signals";
 
 /// Consumer gateway identity Secret name (matches Helm `gridIdentity.tlsSecretName`).
@@ -73,6 +87,24 @@ const GRID_SYSTEM_NS: &str = "grid-system";
 /// Overlay ConfigMap name created by the Grid operator for consumer gateways.
 const OVERLAY_CONFIGMAP: &str = "grid-overlay-grid-combined-site-consumer-gateway";
 
+/// GridNetwork resource name shared by the combined-site clusters.
+const GRID_NETWORK_NAME: &str = "grid-combined-site";
+
+/// Name of the chart-managed embedded Gateway consumer used in full mode.
+const GRID_SERVING_GATEWAY: &str = "grid-serving-gateway";
+
+/// Serving ConfigMap published for the embedded Gateway consumer.
+const GRID_SERVING_CONFIGMAP: &str = "grid-serving-grid-combined-site-grid-serving-gateway";
+
+/// Operator-generated Praxis ConfigMap for the embedded Gateway consumer.
+///
+/// This must not share the AI consumer's `praxis-consumer-config`, because both
+/// consumers run in `grid-system` and have independently versioned configs.
+const GRID_SERVING_CONSUMER_CONFIGMAP: &str = "grid-serving-gateway-config";
+
+/// Every consumer that must receive a regional policy in the full qualification.
+const REGIONAL_POLICY_GATEWAYS: &[&str] = &["consumer-gateway", GRID_SERVING_GATEWAY];
+
 /// Provider credential Secret name (matches Helm `providerCredentials[0].secretName`).
 const VCR_INFERENCE_CREDENTIAL: &str = "vcr-inference-credential";
 
@@ -84,6 +116,18 @@ const PROVIDER_GATEWAY_SERVICE: &str = "provider-gateway";
 
 /// Provider gateway port advertised via SWIM for cross-site discovery.
 const PROVIDER_GATEWAY_PORT: &str = "8443";
+
+/// Name of the provider gateway Service port exposed between Kind clusters.
+const PROVIDER_GATEWAY_PORT_NAME: &str = "https-mtls";
+
+/// Operator-owned Service that exposes SWIM between Kind clusters.
+const SWIM_SERVICE: &str = "grid-operator-swim";
+
+/// Name of the UDP SWIM Service port.
+const SWIM_PORT_NAME: &str = "swim-udp";
+
+/// First Kind release whose default networking enforces Kubernetes `NetworkPolicy`.
+const MIN_KIND_NETWORK_POLICY_VERSION: (u16, u16, u16) = (0, 24, 0);
 
 /// Provider gateway identity Secret name (matches Helm `gridIdentity.tlsSecretName`).
 const PROVIDER_TLS_SECRET: &str = "provider-gateway-tls";
@@ -1212,6 +1256,11 @@ fn assert_site_auto_discovery() -> AssertionResult {
 
     for cluster in CLUSTERS {
         let context = format!("kind-grid-combined-{cluster}");
+        let expected_remote_addresses = CLUSTERS
+            .iter()
+            .filter(|remote| **remote != *cluster)
+            .map(|remote| read_provider_gateway_endpoint(remote))
+            .collect::<Result<BTreeSet<_>, _>>()?;
 
         let result = poll_until(
             || {
@@ -1221,7 +1270,7 @@ fn assert_site_auto_discovery() -> AssertionResult {
                         "-l", "grid.praxis.fast/auto-discovered=true",
                         "--context", &context,
                         "-n", GRID_SYSTEM_NS,
-                        "-o", "jsonpath={range .items[*]}{.metadata.name}\t{.status.phase}\t{.status.reason}\t{.spec.gatewayEndpoint.address}\t{.spec.gatewayEndpoint.tls.serverName}\t{.spec.trust.canonicalFingerprints}\n{end}",
+                        "-o", "jsonpath={range .items[*]}{.metadata.name}\t{.status.phase}\t{.status.reason}\t{.spec.gatewayEndpoint.address}\t{.spec.gatewayEndpoint.tls.serverName}\t{.spec.trust.canonicalFingerprints}\t{.spec.region}\t{.spec.zone}\n{end}",
                     ])
                     .output()?;
                 if !output.status.success() {
@@ -1229,17 +1278,19 @@ fn assert_site_auto_discovery() -> AssertionResult {
                 }
                 let body = String::from_utf8_lossy(&output.stdout);
                 let mut verified = Vec::new();
-                let port_suffix = format!(":{PROVIDER_GATEWAY_PORT}");
                 for line in body.lines() {
                     let fields: Vec<&str> = line.trim().split('\t').collect();
-                    let [name, phase, reason, addr, server_name, fingerprints, ..] = fields.as_slice() else {
+                    let [name, phase, reason, addr, server_name, fingerprints, region, zone, ..] = fields.as_slice()
+                    else {
                         continue;
                     };
+                    let has_expected_geography = discovered_site_has_combined_geography(name, region, zone);
                     if *phase == "Active"
                         && *reason == "TlsVerified"
-                        && addr.ends_with(&port_suffix)
+                        && expected_remote_addresses.contains(*addr)
                         && !server_name.is_empty()
                         && !fingerprints.is_empty()
+                        && has_expected_geography
                     {
                         verified.push(serde_json::json!({
                             "name": name,
@@ -1248,6 +1299,8 @@ fn assert_site_auto_discovery() -> AssertionResult {
                             "egressAddress": addr,
                             "serverName": server_name,
                             "hasFingerprints": true,
+                            "region": region,
+                            "zone": zone,
                         }));
                     }
                 }
@@ -1279,7 +1332,7 @@ fn assert_site_auto_discovery() -> AssertionResult {
 
     if all_ok {
         Ok(proof_success(
-            "Every cluster has two Active/TlsVerified remote GridSites with :8443 addresses and trust configuration",
+            "Every cluster has two Active/TlsVerified remote GridSites with NodePort addresses, trust, and regional-policy geography",
             observed_facts,
             start.elapsed(),
         ))
@@ -1290,6 +1343,18 @@ fn assert_site_auto_discovery() -> AssertionResult {
             start.elapsed(),
         ))
     }
+}
+
+/// Return whether a discovered Combined-Site peer has the topology's trusted geography.
+///
+/// SWIM supplies a peer identity and endpoint but deliberately does not gossip
+/// regional policy metadata. The qualification writes this topology-owned data
+/// to the discovered stub and proves it before regional-policy traffic starts.
+fn discovered_site_has_combined_geography(name: &str, region: &str, zone: &str) -> bool {
+    let Some(remote) = name.strip_prefix("grid-combined-site-") else {
+        return false;
+    };
+    region == remote && zone == format!("{remote}-1")
 }
 
 /// Assert every site runs Local membership with poll signals and nothing from SWIM.
@@ -1356,13 +1421,14 @@ fn assert_local_declared_peers() -> AssertionResult {
     let start = Instant::now();
     let mut observed_facts = BTreeMap::new();
     let mut all_ok = true;
-    let port_suffix = format!(":{PROVIDER_GATEWAY_PORT}");
-    let signals_suffix = format!(":{SIGNALS_PORT}");
 
     for local in CLUSTERS {
         let context = format!("kind-grid-combined-{local}");
         for remote in CLUSTERS.iter().filter(|remote| *remote != local) {
             let expected_pin = certs::site_certificate_fingerprint(remote)?;
+            let expected_gateway = read_provider_gateway_endpoint(remote)?;
+            let remote_context = combined_kubectl_context(remote);
+            let expected_signals = read_nodeport_endpoint(&remote_context, remote, SIGNALS_SERVICE, "signals")?;
             let output = Command::new("kubectl")
                 .args([
                     "get",
@@ -1379,8 +1445,8 @@ fn assert_local_declared_peers() -> AssertionResult {
             let ok = output.status.success()
                 && matches!(fields.as_slice(), [phase, gateway, signals, pin]
                     if *phase == "Active"
-                        && gateway.ends_with(&port_suffix)
-                        && signals.ends_with(&signals_suffix)
+                        && *gateway == expected_gateway
+                        && *signals == expected_signals
                         && *pin == expected_pin);
             all_ok &= ok;
             observed_facts.insert(
@@ -2428,6 +2494,1154 @@ fn lifecycle_request(
         return Err(format!("lifecycle provider attribution mismatch: {provider} != {trusted_provider}").into());
     }
     Ok((status, provider))
+}
+
+/// A policy probe response, retaining only the routing decision evidence.
+#[derive(Debug, Serialize)]
+struct RegionalPolicyResponse {
+    /// HTTP status returned by the consumer gateway.
+    status: u16,
+    /// Trusted provider-gateway attribution when a provider was contacted.
+    provider: Option<String>,
+}
+
+/// Provider-boundary counters captured around locked no-route requests.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct RegionalPolicyActivity {
+    /// Completed inference POSTs at every provider gateway, including failures.
+    provider_gateway_posts: BTreeMap<String, u64>,
+    /// Successful inferences at the live, regionally excluded backends.
+    live_backend_successes: BTreeMap<String, u64>,
+}
+
+/// Scrape a provider workload through a bounded, run-scoped port-forward.
+fn read_regional_policy_metrics(
+    site: &str,
+    resource: &str,
+    remote_port: u16,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context(site);
+    let local_port = super::verify::find_free_port()?;
+    let mut forward = super::verify::PortForwardGuard::start_resource_with_diagnostics(
+        &context,
+        GRID_SYSTEM_NS,
+        resource,
+        local_port,
+        remote_port,
+    )?;
+    forward.wait_until_ready(local_port)?;
+    let url = format!("http://127.0.0.1:{local_port}/metrics");
+    let output = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "5",
+            &url,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{site}: {resource} metrics request failed: {}",
+            safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 300)
+        )
+        .into());
+    }
+    String::from_utf8(output.stdout).map_err(Into::into)
+}
+
+/// Sum every labeled sample of one counter, refusing absent metrics evidence.
+fn regional_policy_counter(
+    metrics: &str,
+    name: &str,
+    required_label: Option<&str>,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut total = None;
+    for line in metrics.lines().filter(|line| {
+        line.strip_prefix(name)
+            .is_some_and(|suffix| suffix.starts_with('{') || suffix.starts_with(' '))
+            && required_label.is_none_or(|label| line.contains(label))
+    }) {
+        let value = line
+            .split_whitespace()
+            .last()
+            .ok_or_else(|| format!("malformed {name} counter sample"))?
+            .parse::<u64>()?;
+        total = Some(
+            total
+                .unwrap_or(0_u64)
+                .checked_add(value)
+                .ok_or("provider counter overflow")?,
+        );
+    }
+    total.ok_or_else(|| format!("metrics did not expose {name} with the required labels").into())
+}
+
+/// Snapshot all provider gateways and the backends still live beyond the lock.
+fn read_regional_policy_activity(
+    live_backends: &BTreeSet<String>,
+) -> Result<RegionalPolicyActivity, Box<dyn std::error::Error>> {
+    let mut provider_gateway_posts = BTreeMap::new();
+    for site in CLUSTERS {
+        let metrics = read_regional_policy_metrics(site, "deployment/provider-gateway", 9901)?;
+        let count = regional_policy_counter(&metrics, "praxis_http_requests_total", Some("method=\"POST\""))?;
+        provider_gateway_posts.insert((*site).to_owned(), count);
+    }
+    let mut live_backend_successes = BTreeMap::new();
+    for site in live_backends {
+        let resource = format!("service/vcr-inference-{site}");
+        let metrics = read_regional_policy_metrics(site, &resource, 8000)?;
+        let count = regional_policy_counter(&metrics, "vllm:request_success_total", None)?;
+        live_backend_successes.insert(site.clone(), count);
+    }
+    Ok(RegionalPolicyActivity {
+        provider_gateway_posts,
+        live_backend_successes,
+    })
+}
+
+/// Return whether a policy response reached one of the required sites.
+///
+/// A successful HTTP response is not enough for the qualification: the
+/// provider-gateway attribution is the proof that the intended regional
+/// boundary, rather than an un-attributed local response, was selected.
+fn regional_policy_response_matches_sites(response: &RegionalPolicyResponse, allowed_sites: &BTreeSet<String>) -> bool {
+    response.status == 200
+        && response
+            .provider
+            .as_ref()
+            .is_some_and(|site| allowed_sites.contains(site))
+}
+
+/// Send one request through the central consumer without requiring a successful route.
+fn regional_policy_request_to_service(
+    client: &StableCurlClient,
+    session_id: &str,
+    service: &str,
+) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>> {
+    let session_header = format!("X-Session-Id: {session_id}");
+    let output = client.request(&[
+        "--include",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "15",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        &session_header,
+        "-d",
+        &format!(r#"{{"model":"{PRIMARY_MODEL}","messages":[{{"role":"user","content":"regional policy probe"}}]}}"#),
+        &format!("http://{service}.{GRID_SYSTEM_NS}.svc.cluster.local:8080/v1/chat/completions"),
+    ])?;
+    let status = response_status(&output.stdout).ok_or("regional-policy response had no HTTP status")?;
+    Ok(RegionalPolicyResponse {
+        status,
+        provider: response_header(&output.stdout, "x-grid-combined-provider-gateway"),
+    })
+}
+
+/// Send one request through the AI-owned `intelligent_route` consumer.
+fn regional_policy_request(
+    client: &StableCurlClient,
+    session_id: &str,
+) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>> {
+    regional_policy_request_to_service(client, session_id, "consumer-gateway")
+}
+
+/// Send one request through the embedded `grid_site_route` consumer.
+fn embedded_regional_policy_request(
+    client: &StableCurlClient,
+    session_id: &str,
+) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>> {
+    regional_policy_request_to_service(client, session_id, GRID_SERVING_GATEWAY)
+}
+
+/// Wait for the embedded consumer to make an attributed decision within a policy boundary.
+///
+/// A serving-config receipt proves that the process loaded a revision. It does
+/// not make its TCP health state and first poll snapshot ready at the same
+/// instant. Each retry uses a new session so a previous fallback cannot become
+/// evidence for a recovered new-session route.
+fn wait_for_embedded_regional_policy_route(
+    client: &StableCurlClient,
+    session_prefix: &str,
+    allowed_sites: &BTreeSet<String>,
+) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>> {
+    let mut attempts = 0_u64;
+    wait_for_combined_site_data_plane("embedded regional-policy routed request", || {
+        attempts = attempts.saturating_add(1);
+        let session = format!("{session_prefix}-{attempts}");
+        let response = embedded_regional_policy_request(client, &session)?;
+        if regional_policy_response_matches_sites(&response, allowed_sites) {
+            Ok(response)
+        } else {
+            Err(format!("expected HTTP 200 attributed to {allowed_sites:?}, got {response:?}").into())
+        }
+    })
+}
+
+/// Establish a binding through the embedded consumer with one reusable session ID.
+fn wait_for_embedded_regional_policy_bound_route(
+    client: &StableCurlClient,
+    session_id: &str,
+    allowed_sites: &BTreeSet<String>,
+) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>> {
+    wait_for_combined_site_data_plane("embedded regional-policy bound request", || {
+        let response = embedded_regional_policy_request(client, session_id)?;
+        if regional_policy_response_matches_sites(&response, allowed_sites) {
+            Ok(response)
+        } else {
+            Err(format!("expected HTTP 200 attributed to {allowed_sites:?}, got {response:?}").into())
+        }
+    })
+}
+
+/// Replace the central AI consumer's regional policy and return its prior value.
+fn replace_central_regional_policy(
+    policy: Option<&serde_json::Value>,
+) -> Result<BTreeMap<String, Option<serde_json::Value>>, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridnetwork",
+            GRID_NETWORK_NAME,
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not read central GridNetwork: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let network: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or("central GridNetwork has no consumerGateways list")?;
+    let mut previous = BTreeMap::new();
+    for name in REGIONAL_POLICY_GATEWAYS {
+        let gateway = gateways
+            .iter_mut()
+            .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some(*name))
+            .ok_or_else(|| format!("central GridNetwork has no {name} reference"))?;
+        previous.insert((*name).to_owned(), gateway.get("regionalPolicy").cloned());
+        match policy {
+            Some(policy) => gateway["regionalPolicy"] = policy.clone(),
+            None => {
+                gateway
+                    .as_object_mut()
+                    .ok_or_else(|| format!("central {name} reference is not an object"))?
+                    .remove("regionalPolicy");
+            },
+        }
+    }
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    let patched = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "patch",
+            "gridnetwork",
+            GRID_NETWORK_NAME,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ])
+        .output()?;
+    if !patched.status.success() {
+        return Err(format!(
+            "could not patch central regional policy: {}",
+            String::from_utf8_lossy(&patched.stderr).trim()
+        )
+        .into());
+    }
+    Ok(previous)
+}
+
+/// Restore the exact policy value captured for each regional-policy consumer.
+fn restore_central_regional_policies(
+    previous: &BTreeMap<String, Option<serde_json::Value>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridnetwork",
+            GRID_NETWORK_NAME,
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("could not read central GridNetwork while restoring regional policies".into());
+    }
+    let network: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or("central GridNetwork has no consumerGateways while restoring regional policies")?;
+    for (name, policy) in previous {
+        let gateway = gateways
+            .iter_mut()
+            .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str()))
+            .ok_or_else(|| format!("central GridNetwork lost {name} while restoring regional policies"))?;
+        match policy {
+            Some(policy) => gateway["regionalPolicy"] = policy.clone(),
+            None => {
+                gateway
+                    .as_object_mut()
+                    .ok_or_else(|| format!("central {name} reference is not an object"))?
+                    .remove("regionalPolicy");
+            },
+        }
+    }
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    let patched = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "patch",
+            "gridnetwork",
+            GRID_NETWORK_NAME,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ])
+        .output()?;
+    if !patched.status.success() {
+        return Err(format!(
+            "could not restore central regional policies: {}",
+            String::from_utf8_lossy(&patched.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Read provider-hop endpoints from the already deployed central AI consumer.
+fn combined_embedded_endpoints() -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    let config_map = kubectl::get_configmap_yaml(&context, GRID_SYSTEM_NS, "consumer-gateway-config")?;
+    let document: serde_yaml::Value = serde_yaml::from_str(&config_map)?;
+    let config = document
+        .get("data")
+        .and_then(|data| data.get("praxis.yaml"))
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or("central consumer config has no praxis.yaml")?;
+    let config: serde_yaml::Value = serde_yaml::from_str(config)?;
+    let filters = config
+        .get("filter_chains")
+        .and_then(serde_yaml::Value::as_sequence)
+        .and_then(|chains| {
+            chains
+                .iter()
+                .find(|chain| chain.get("name").and_then(serde_yaml::Value::as_str) == Some("main"))
+        })
+        .and_then(|chain| chain.get("filters"))
+        .and_then(serde_yaml::Value::as_sequence)
+        .ok_or("central consumer config has no main filters")?;
+    let clusters = filters
+        .iter()
+        .find(|filter| filter.get("filter").and_then(serde_yaml::Value::as_str) == Some("load_balancer"))
+        .and_then(|filter| filter.get("clusters"))
+        .and_then(serde_yaml::Value::as_sequence)
+        .ok_or("central consumer config has no load_balancer clusters")?;
+    let mut endpoints = Vec::new();
+    for cluster in clusters {
+        let name = cluster
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or("consumer load-balancer cluster has no name")?;
+        let site = name
+            .strip_prefix("vcr-")
+            .and_then(|name| name.strip_suffix("-provider"))
+            .ok_or_else(|| format!("consumer cluster {name} is not a combined-site provider"))?;
+        let address = cluster
+            .get("endpoints")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|items| items.first())
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| format!("consumer cluster {name} has no endpoint"))?;
+        let sni = cluster
+            .get("tls")
+            .and_then(|tls| tls.get("sni"))
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| format!("consumer cluster {name} has no TLS SNI"))?;
+        endpoints.push(serde_json::json!({
+            "cluster": name,
+            "site": site,
+            "address": address,
+            "transport": {"mode": "mutual_tls", "sni": sni},
+        }));
+    }
+    if endpoints.len() != CLUSTERS.len() {
+        return Err(format!(
+            "central consumer has {} provider endpoints, expected {}",
+            endpoints.len(),
+            CLUSTERS.len()
+        )
+        .into());
+    }
+    Ok(endpoints)
+}
+
+/// Add the full-mode embedded Gateway reference with the AI consumer's mTLS hops.
+fn add_combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> Result<(), Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridnetwork",
+            GRID_NETWORK_NAME,
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("could not read central GridNetwork while adding embedded Gateway".into());
+    }
+    let network: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or("central GridNetwork has no consumerGateways list")?;
+    if gateways
+        .iter()
+        .any(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some(GRID_SERVING_GATEWAY))
+    {
+        return Ok(());
+    }
+    gateways.push(combined_embedded_gateway_ref(endpoints));
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    let patched = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "patch",
+            "gridnetwork",
+            GRID_NETWORK_NAME,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ])
+        .output()?;
+    if !patched.status.success() {
+        return Err(format!(
+            "could not add embedded Gateway reference: {}",
+            String::from_utf8_lossy(&patched.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Build the embedded `grid_site_route` reference and its delegated config contract.
+///
+/// `grid_site_route` follows the operator-rendered endpoint inventory rather
+/// than declared provider hops. The delegated chart rolls each revision only
+/// after the operator has staged its generated Praxis config and serving data.
+fn combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> serde_json::Value {
+    let cluster_endpoints: Vec<_> = endpoints
+        .iter()
+        .map(|endpoint| {
+            serde_json::json!({
+                "cluster": endpoint.get("cluster"),
+                "address": endpoint.get("address"),
+                "transport": endpoint.get("transport"),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "name": GRID_SERVING_GATEWAY,
+        "namespace": GRID_SYSTEM_NS,
+        "siteName": "central",
+        "providerHopEndpoints": [],
+        "praxisConfig": {
+            "generate": true,
+            "configMapName": GRID_SERVING_CONSUMER_CONFIGMAP,
+            "clusterEndpoints": cluster_endpoints,
+            "mountReconciliation": {
+                "enabled": true,
+                "deploymentName": GRID_SERVING_GATEWAY,
+            },
+            "siteRouter": "gridSiteRoute",
+        },
+    })
+}
+
+/// Bounded routing state read from the embedded Gateway serving ConfigMap.
+struct EmbeddedServingSnapshot {
+    /// Content-addressed revision that the gateway must acknowledge.
+    digest: String,
+    /// Candidate sites in the serving revision.
+    sites: BTreeSet<String>,
+    /// Regional priority group for each candidate site.
+    selection_groups: BTreeMap<String, u64>,
+    /// Number of candidates for the gateway log receipt.
+    candidate_count: u64,
+}
+
+/// Candidate site state extracted from a serving revision.
+struct EmbeddedServingSites {
+    /// Candidate site names.
+    sites: BTreeSet<String>,
+    /// Regional priority group for each site.
+    selection_groups: BTreeMap<String, u64>,
+}
+
+/// Read the embedded Gateway serving ConfigMap and retain only bounded routing evidence.
+fn read_combined_embedded_serving() -> Result<EmbeddedServingSnapshot, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "configmap",
+            GRID_SERVING_CONFIGMAP,
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("embedded serving ConfigMap has not appeared".into());
+    }
+    let config_map: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let digest = config_map
+        .pointer("/metadata/annotations/grid.praxis.fast~1serving-digest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("embedded serving ConfigMap has no digest")?
+        .to_owned();
+    let config = config_map
+        .pointer("/data/serving-config.json")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("embedded serving ConfigMap has no serving-config.json")?;
+    let config: serde_json::Value = serde_json::from_str(config)?;
+    let candidates = config
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("embedded serving config has no candidates")?;
+    let sites = embedded_serving_site_groups(candidates)?;
+    Ok(EmbeddedServingSnapshot {
+        digest,
+        sites: sites.sites,
+        selection_groups: sites.selection_groups,
+        candidate_count: candidates.len() as u64,
+    })
+}
+
+/// Extract the site inventory and regional priority boundaries from serving candidates.
+///
+/// A missing `selection_group` is the wire default of zero. The topology has
+/// one primary-model candidate per site, so a conflicting group for one site
+/// is rejected rather than silently weakening the proof.
+fn embedded_serving_site_groups(
+    candidates: &[serde_json::Value],
+) -> Result<EmbeddedServingSites, Box<dyn std::error::Error>> {
+    let mut sites = BTreeSet::new();
+    let mut selection_groups = BTreeMap::new();
+    for candidate in candidates {
+        let site = candidate
+            .get("site")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("embedded serving candidate has no site")?;
+        let selection_group = candidate
+            .get("selection_group")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        sites.insert(site.to_owned());
+        match selection_groups.insert(site.to_owned(), selection_group) {
+            Some(previous) if previous != selection_group => {
+                return Err(format!(
+                    "embedded serving candidates disagree on selection group for {site}: {previous} vs {selection_group}"
+                )
+                .into());
+            },
+            Some(_) | None => {},
+        }
+    }
+    Ok(EmbeddedServingSites {
+        sites,
+        selection_groups,
+    })
+}
+
+/// Wait until the embedded Gateway has logged serving a published candidate set.
+fn wait_for_combined_embedded_serving(
+    expected_sites: &BTreeSet<String>,
+    expected_selection_groups: &BTreeMap<String, u64>,
+    previous_digest: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    wait_for_combined_site_data_plane("embedded regional-policy serving revision", || {
+        let snapshot = read_combined_embedded_serving()?;
+        if snapshot.sites != *expected_sites
+            || snapshot.selection_groups != *expected_selection_groups
+            || previous_digest == Some(snapshot.digest.as_str())
+        {
+            return Err(format!(
+                "embedded digest={}, sites={:?}, groups={:?}, \
+                 expected_sites={expected_sites:?}, expected_groups={expected_selection_groups:?}",
+                snapshot.digest, snapshot.sites, snapshot.selection_groups,
+            )
+            .into());
+        }
+        let output = Command::new("kubectl")
+            .args([
+                "--context",
+                &context,
+                "-n",
+                GRID_SYSTEM_NS,
+                "logs",
+                &format!("deployment/{GRID_SERVING_GATEWAY}"),
+                "--all-containers=true",
+                "--tail=200",
+            ])
+            .output()?;
+        let logs = strip_ansi_csi(&String::from_utf8_lossy(&output.stdout));
+        let digest_seen = logs.contains(&snapshot.digest);
+        let candidate_count_seen = logs.contains(&format!("candidate_count={}", snapshot.candidate_count));
+        if !output.status.success() || !digest_seen || !candidate_count_seen {
+            return Err(format!(
+                "embedded gateway serving receipt missing for digest {}: \\
+                 digest_seen={digest_seen}, candidate_count_seen={candidate_count_seen}",
+                snapshot.digest,
+            )
+            .into());
+        }
+        Ok(snapshot.digest)
+    })
+}
+
+/// Deploy the project-owned embedded consumer and prove it serves the baseline revision.
+fn activate_combined_embedded_gateway() -> AssertionResult {
+    let started = Instant::now();
+    let image =
+        std::env::var("GRID_XTASK_GRID_GATEWAY_IMAGE").unwrap_or_else(|_| DEFAULT_GRID_GATEWAY_IMAGE.to_owned());
+    require_local_image(&image)?;
+    if std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "Never".to_owned()) == "Never" {
+        crate::env::image_overrides::load_docker_image_into_kind(&image, "grid-combined-central")?;
+    }
+    let endpoints = combined_embedded_endpoints()?;
+    add_combined_embedded_gateway_ref(&endpoints)?;
+    let (repository, tag) = parse_image_ref(&image);
+    let chart = crate::workspace_root().join("charts/praxis-gateway");
+    let chart = chart.to_str().ok_or("Praxis Gateway chart path is not UTF-8")?;
+    let context = combined_kubectl_context("central");
+    let mut command = Command::new("helm");
+    command.args([
+        "upgrade",
+        "--install",
+        GRID_SERVING_GATEWAY,
+        chart,
+        "--kube-context",
+        &context,
+        "--namespace",
+        GRID_SYSTEM_NS,
+        "--wait",
+        "--timeout",
+        "180s",
+    ]);
+    for value in embedded_gateway_helm_values(&repository, &tag) {
+        command.args(["--set-string", &value]);
+    }
+    command.args([
+        "--set",
+        "mountReconciliation.enabled=true",
+        "--set",
+        "praxisConfig.operator.gridServing.enabled=true",
+    ]);
+    let installed = command.output()?;
+    if !installed.status.success() {
+        return Err(format!(
+            "could not deploy embedded Grid Gateway: {}",
+            String::from_utf8_lossy(&installed.stderr).trim()
+        )
+        .into());
+    }
+    wait_for_deployment(GRID_SERVING_GATEWAY, GRID_SYSTEM_NS, &context)?;
+    let expected = BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()]);
+    let expected_groups = regional_policy_selection_groups(&[("central", 0), ("east", 0), ("west", 0)]);
+    let digest = wait_for_combined_embedded_serving(&expected, &expected_groups, None)?;
+    let client = StableCurlClient::create(&context, "embedded-regional-policy-client")?;
+    let response = wait_for_embedded_regional_policy_route(&client, "embedded-regional-policy-baseline", &expected)?;
+    Ok(proof_success(
+        "embedded grid_site_route consumer served an operator-published revision and routed attributed traffic",
+        BTreeMap::from([
+            ("serving_digest".to_owned(), serde_json::json!(digest)),
+            ("baseline_request".to_owned(), serde_json::json!(response)),
+        ]),
+        started.elapsed(),
+    ))
+}
+
+/// Return the chart values for the operator-owned embedded consumer config.
+///
+/// The routing endpoints belong only in the `GridNetwork` gateway reference:
+/// setting any `praxisConfig.render.*` value here would make the chart reject
+/// its `operator` config source.
+fn embedded_gateway_helm_values(repository: &str, tag: &str) -> Vec<String> {
+    vec![
+        format!("fullnameOverride={GRID_SERVING_GATEWAY}"),
+        format!("image.repository={repository}"),
+        format!("image.tag={tag}"),
+        "image.flavor=grid-gateway".to_owned(),
+        "image.pullPolicy=Never".to_owned(),
+        "praxisConfig.source=operator".to_owned(),
+        format!("praxisConfig.operator.configMapName={GRID_SERVING_CONSUMER_CONFIGMAP}"),
+        "service.type=ClusterIP".to_owned(),
+        "grid.siteName=central".to_owned(),
+        format!("mountReconciliation.network={GRID_NETWORK_NAME}"),
+        format!("mountReconciliation.gatewayRef={GRID_SERVING_GATEWAY}"),
+        "mountReconciliation.operator.serviceAccount=grid-operator".to_owned(),
+        format!("mountReconciliation.operator.namespace={GRID_SYSTEM_NS}"),
+        format!("praxisConfig.operator.gridServing.networkName={GRID_NETWORK_NAME}"),
+        format!("praxisConfig.operator.gridServing.gatewayRefName={GRID_SERVING_GATEWAY}"),
+        format!("praxisConfig.operator.gridServing.configMapName={GRID_SERVING_CONFIGMAP}"),
+        format!("gridIdentity.tlsSecretName={CONSUMER_TLS_SECRET}"),
+        format!("gridIdentity.caSecretName={CONSUMER_TLS_SECRET}"),
+    ]
+}
+
+/// Build the expected `grid_site_route` priority groups for one policy phase.
+fn regional_policy_selection_groups(entries: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    entries
+        .iter()
+        .map(|(site, group)| ((*site).to_owned(), *group))
+        .collect()
+}
+
+/// Wait for the central overlay to publish an expected candidate-site set on a new revision.
+fn wait_for_central_policy_overlay(
+    expected_sites: &BTreeSet<String>,
+    previous_revision: &str,
+) -> Result<OverlayData, Box<dyn std::error::Error>> {
+    wait_for_combined_site_data_plane("central regional-policy overlay", || {
+        let overlay = read_cluster_overlay("central")?;
+        let sites = accepted_provider_sites(&overlay);
+        if overlay.semantic_revision == previous_revision || sites != *expected_sites {
+            return Err(format!(
+                "expected new revision with sites {expected_sites:?}, got revision={} sites={sites:?}",
+                overlay.semantic_revision
+            )
+            .into());
+        }
+        Ok(overlay)
+    })
+}
+
+/// Wait until the central AI gateway reports that it serves `revision`.
+fn wait_for_central_policy_serving(
+    client: &StableCurlClient,
+    revision: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    wait_for_combined_site_data_plane("central regional-policy serving revision", || {
+        let _response = regional_policy_request(client, "regional-policy-serving-barrier")?;
+        let logs = Command::new("timeout")
+            .args([
+                "20s",
+                "kubectl",
+                "--context",
+                &context,
+                "-n",
+                GRID_SYSTEM_NS,
+                "logs",
+                "deployment/consumer-gateway",
+                "-c",
+                "praxis",
+                "--tail=200",
+            ])
+            .output()?;
+        if !logs.status.success() {
+            return Err("could not read central consumer gateway logs".into());
+        }
+        let logs = String::from_utf8_lossy(&logs.stdout);
+        let accepted = ai_revision_from_logs(&logs, "accepted_revision");
+        let serving = ai_revision_from_logs(&logs, "serving_revision");
+        if accepted.as_deref() != Some(revision) || serving.as_deref() != Some(revision) {
+            return Err(
+                format!("central gateway has accepted={accepted:?} serving={serving:?}, expected {revision}").into(),
+            );
+        }
+        Ok(revision.to_owned())
+    })
+}
+
+/// Scale the central provider backend and wait for the requested replica count.
+fn scale_central_provider(replicas: u8) -> Result<(), Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context("central");
+    let replicas = replicas.to_string();
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "scale",
+            "deployment",
+            CENTRAL_PROVIDER_BACKEND,
+            "--replicas",
+            &replicas,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not scale central provider to {replicas}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Prove affinity and lock semantics through the deployed combined-site AI consumer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "policy mutation, serving barriers, provider lifecycle, and unconditional restoration form one proof"
+)]
+fn assert_combined_site_regional_policy() -> AssertionResult {
+    let started = Instant::now();
+    let mut facts = BTreeMap::new();
+    let client = StableCurlClient::create("kind-grid-combined-central", "regional-policy-client")?;
+    let affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": ["central"],
+        "crossRegionFallback": "allow",
+    });
+    let locked = serde_json::json!({
+        "mode": "locked",
+        "allowedRegions": ["central"],
+    });
+    let all_sites = BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()]);
+    let fallback_sites = BTreeSet::from(["east".to_owned(), "west".to_owned()]);
+    let central_only = BTreeSet::from(["central".to_owned()]);
+    let no_sites = BTreeSet::new();
+    let affinity_groups = regional_policy_selection_groups(&[("central", 0), ("east", 1), ("west", 1)]);
+    let fallback_groups = regional_policy_selection_groups(&[("east", 1), ("west", 1)]);
+    let central_groups = regional_policy_selection_groups(&[("central", 0)]);
+    let no_groups = BTreeMap::new();
+    let baseline = read_cluster_overlay("central")?;
+    let embedded_baseline_digest = read_combined_embedded_serving()?.digest;
+    let mut prior_policy = None;
+    let mut central_drained = false;
+
+    let body = (|| -> Result<(), Box<dyn std::error::Error>> {
+        prior_policy = Some(replace_central_regional_policy(Some(&affinity))?);
+        let affinity_overlay = wait_for_central_policy_overlay(&all_sites, &baseline.semantic_revision)?;
+        let affinity_serving = wait_for_central_policy_serving(&client, &affinity_overlay.semantic_revision)?;
+        let affinity_embedded =
+            wait_for_combined_embedded_serving(&all_sites, &affinity_groups, Some(&embedded_baseline_digest))?;
+        let affinity_request = regional_policy_request(&client, "regional-policy-affinity")?;
+        let embedded_affinity_request =
+            wait_for_embedded_regional_policy_route(&client, "embedded-regional-policy-affinity", &central_only)?;
+        if affinity_request.status != 200 || affinity_request.provider.as_deref() != Some("central") {
+            return Err(
+                format!("affinity did not select central while it admitted new work: {affinity_request:?}").into(),
+            );
+        }
+        if embedded_affinity_request.status != 200 || embedded_affinity_request.provider.as_deref() != Some("central") {
+            return Err(format!(
+                "embedded affinity did not select central while it admitted new work: {embedded_affinity_request:?}"
+            )
+            .into());
+        }
+        facts.insert(
+            "affinity_revision".to_owned(),
+            serde_json::json!(affinity_overlay.semantic_revision),
+        );
+        facts.insert(
+            "affinity_serving_revision".to_owned(),
+            serde_json::json!(affinity_serving),
+        );
+        facts.insert(
+            "affinity_embedded_serving_digest".to_owned(),
+            serde_json::json!(affinity_embedded),
+        );
+        facts.insert("affinity_request".to_owned(), serde_json::json!(affinity_request));
+        facts.insert(
+            "embedded_affinity_request".to_owned(),
+            serde_json::json!(embedded_affinity_request),
+        );
+
+        scale_central_provider(0)?;
+        central_drained = true;
+        wait_for_site_model_absent_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
+        let fallback_overlay = wait_for_central_policy_overlay(&fallback_sites, &affinity_overlay.semantic_revision)?;
+        let fallback_serving = wait_for_central_policy_serving(&client, &fallback_overlay.semantic_revision)?;
+        let fallback_embedded =
+            wait_for_combined_embedded_serving(&fallback_sites, &fallback_groups, Some(&affinity_embedded))?;
+        let fallback_request = regional_policy_request(&client, "regional-policy-affinity-fallback")?;
+        let embedded_fallback_request = wait_for_embedded_regional_policy_route(
+            &client,
+            "embedded-regional-policy-affinity-fallback",
+            &fallback_sites,
+        )?;
+        if fallback_request.status != 200
+            || !fallback_request
+                .provider
+                .as_ref()
+                .is_some_and(|site| fallback_sites.contains(site))
+        {
+            return Err(format!("affinity did not fall back only after central drained: {fallback_request:?}").into());
+        }
+        if embedded_fallback_request.status != 200
+            || !embedded_fallback_request
+                .provider
+                .as_ref()
+                .is_some_and(|site| fallback_sites.contains(site))
+        {
+            return Err(format!(
+                "embedded affinity did not fall back only after central drained: {embedded_fallback_request:?}"
+            )
+            .into());
+        }
+        facts.insert(
+            "fallback_revision".to_owned(),
+            serde_json::json!(fallback_overlay.semantic_revision),
+        );
+        facts.insert(
+            "fallback_serving_revision".to_owned(),
+            serde_json::json!(fallback_serving),
+        );
+        facts.insert(
+            "fallback_embedded_serving_digest".to_owned(),
+            serde_json::json!(fallback_embedded),
+        );
+        facts.insert("fallback_request".to_owned(), serde_json::json!(fallback_request));
+        facts.insert(
+            "embedded_fallback_request".to_owned(),
+            serde_json::json!(embedded_fallback_request),
+        );
+
+        scale_central_provider(1)?;
+        central_drained = false;
+        wait_for_site_model_on_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
+        let recovered_overlay = wait_for_central_policy_overlay(&all_sites, &fallback_overlay.semantic_revision)?;
+        let recovered_serving = wait_for_central_policy_serving(&client, &recovered_overlay.semantic_revision)?;
+        let recovered_embedded =
+            wait_for_combined_embedded_serving(&all_sites, &affinity_groups, Some(&fallback_embedded))?;
+        let recovered_request = regional_policy_request(&client, "regional-policy-affinity-recovery")?;
+        let embedded_recovered_request = wait_for_embedded_regional_policy_route(
+            &client,
+            "embedded-regional-policy-affinity-recovery",
+            &central_only,
+        )?;
+        if recovered_request.status != 200 || recovered_request.provider.as_deref() != Some("central") {
+            return Err(
+                format!("affinity recovery did not restore central for new work: {recovered_request:?}").into(),
+            );
+        }
+        if embedded_recovered_request.status != 200 || embedded_recovered_request.provider.as_deref() != Some("central")
+        {
+            return Err(format!(
+                "embedded affinity recovery did not restore central for new work: {embedded_recovered_request:?}"
+            )
+            .into());
+        }
+        facts.insert(
+            "recovery_revision".to_owned(),
+            serde_json::json!(recovered_overlay.semantic_revision),
+        );
+        facts.insert(
+            "recovery_serving_revision".to_owned(),
+            serde_json::json!(recovered_serving),
+        );
+        facts.insert(
+            "recovery_embedded_serving_digest".to_owned(),
+            serde_json::json!(recovered_embedded),
+        );
+        facts.insert("recovery_request".to_owned(), serde_json::json!(recovered_request));
+        facts.insert(
+            "embedded_recovery_request".to_owned(),
+            serde_json::json!(embedded_recovered_request),
+        );
+
+        let locked_previous = replace_central_regional_policy(Some(&locked))?;
+        let locked_overlay = wait_for_central_policy_overlay(&central_only, &recovered_overlay.semantic_revision)?;
+        let locked_serving = wait_for_central_policy_serving(&client, &locked_overlay.semantic_revision)?;
+        let locked_embedded =
+            wait_for_combined_embedded_serving(&central_only, &central_groups, Some(&recovered_embedded))?;
+        let locked_session = "regional-policy-locked-session";
+        let embedded_locked_session = "embedded-regional-policy-locked-session";
+        let locked_request = regional_policy_request(&client, locked_session)?;
+        let embedded_locked_request =
+            wait_for_embedded_regional_policy_bound_route(&client, embedded_locked_session, &central_only)?;
+        if locked_request.status != 200 || locked_request.provider.as_deref() != Some("central") {
+            return Err(format!("locked policy selected a provider outside central: {locked_request:?}").into());
+        }
+        if embedded_locked_request.status != 200 || embedded_locked_request.provider.as_deref() != Some("central") {
+            return Err(
+                format!("embedded lock selected a provider outside central: {embedded_locked_request:?}").into(),
+            );
+        }
+        facts.insert(
+            "locked_revision".to_owned(),
+            serde_json::json!(locked_overlay.semantic_revision),
+        );
+        facts.insert("locked_serving_revision".to_owned(), serde_json::json!(locked_serving));
+        facts.insert(
+            "locked_embedded_serving_digest".to_owned(),
+            serde_json::json!(locked_embedded),
+        );
+        facts.insert("locked_request".to_owned(), serde_json::json!(locked_request));
+        facts.insert(
+            "embedded_locked_request".to_owned(),
+            serde_json::json!(embedded_locked_request),
+        );
+        facts.insert(
+            "locked_session_ids".to_owned(),
+            serde_json::json!({
+                "intelligent_route": locked_session,
+                "grid_site_route": embedded_locked_session,
+            }),
+        );
+
+        scale_central_provider(0)?;
+        central_drained = true;
+        wait_for_site_model_absent_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
+        let empty_overlay = wait_for_central_policy_overlay(&no_sites, &locked_overlay.semantic_revision)?;
+        let empty_serving = wait_for_central_policy_serving(&client, &empty_overlay.semantic_revision)?;
+        let empty_embedded = wait_for_combined_embedded_serving(&no_sites, &no_groups, Some(&locked_embedded))?;
+        let activity_before = read_regional_policy_activity(&fallback_sites)?;
+        let empty_request = regional_policy_request(&client, locked_session)?;
+        let embedded_empty_request = embedded_regional_policy_request(&client, embedded_locked_session)?;
+        let empty_new_request = regional_policy_request(&client, "regional-policy-locked-empty-new")?;
+        let embedded_empty_new_request =
+            embedded_regional_policy_request(&client, "embedded-regional-policy-locked-empty-new")?;
+        if empty_request.status != 404 || empty_request.provider.is_some() {
+            return Err(format!(
+                "locked empty revision contacted a provider or did not fail closed: {empty_request:?}"
+            )
+            .into());
+        }
+        if embedded_empty_request.status != 404 || embedded_empty_request.provider.is_some() {
+            return Err(format!(
+                "embedded locked empty revision contacted a provider or did not fail closed: {embedded_empty_request:?}"
+            )
+            .into());
+        }
+        if empty_new_request.status != 404 || empty_new_request.provider.is_some() {
+            return Err(format!("new session did not fail closed under the empty lock: {empty_new_request:?}").into());
+        }
+        if embedded_empty_new_request.status != 404 || embedded_empty_new_request.provider.is_some() {
+            return Err(format!(
+                "new embedded session did not fail closed under the empty lock: {embedded_empty_new_request:?}"
+            )
+            .into());
+        }
+        let activity_after = read_regional_policy_activity(&fallback_sites)?;
+        if activity_before != activity_after {
+            return Err(format!(
+                "locked no-route requests contacted a provider gateway or live backend: before={activity_before:?}, after={activity_after:?}"
+            )
+            .into());
+        }
+        facts.insert(
+            "locked_empty_revision".to_owned(),
+            serde_json::json!(empty_overlay.semantic_revision),
+        );
+        facts.insert(
+            "locked_empty_serving_revision".to_owned(),
+            serde_json::json!(empty_serving),
+        );
+        facts.insert(
+            "locked_empty_embedded_serving_digest".to_owned(),
+            serde_json::json!(empty_embedded),
+        );
+        facts.insert(
+            "locked_empty_session_request".to_owned(),
+            serde_json::json!(empty_request),
+        );
+        facts.insert(
+            "locked_empty_embedded_session_request".to_owned(),
+            serde_json::json!(embedded_empty_request),
+        );
+        facts.insert(
+            "locked_empty_new_request".to_owned(),
+            serde_json::json!(empty_new_request),
+        );
+        facts.insert(
+            "locked_empty_embedded_new_request".to_owned(),
+            serde_json::json!(embedded_empty_new_request),
+        );
+        facts.insert(
+            "locked_empty_provider_activity_before".to_owned(),
+            serde_json::json!(activity_before),
+        );
+        facts.insert(
+            "locked_empty_provider_activity_after".to_owned(),
+            serde_json::json!(activity_after),
+        );
+
+        restore_central_regional_policies(&locked_previous)?;
+        Ok(())
+    })();
+
+    let mut restoration = None;
+    if central_drained && let Err(error) = scale_central_provider(1) {
+        restoration = Some(format!("central provider restore: {error}"));
+    }
+    if central_drained
+        && let Err(error) = wait_for_site_model_on_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))
+    {
+        restoration.get_or_insert_with(|| format!("central provider readiness: {error}"));
+    }
+    if let Some(policy) = prior_policy.as_ref()
+        && let Err(error) = restore_central_regional_policies(policy)
+    {
+        restoration.get_or_insert_with(|| format!("regional policy restore: {error}"));
+    }
+    facts.insert("restoration_error".to_owned(), serde_json::json!(restoration));
+
+    match (body, restoration) {
+        (Ok(()), None) => Ok(proof_success(
+            "combined-site affinity, fallback, recovery, lock, empty revision, session fail-closed, and backend non-contact passed",
+            facts,
+            started.elapsed(),
+        )),
+        (Err(error), _) => Ok(proof_failure(
+            &format!("combined-site regional-policy proof failed: {error}"),
+            facts,
+            started.elapsed(),
+        )),
+        (Ok(()), Some(error)) => Ok(proof_failure(
+            &format!("combined-site regional-policy proof passed but restoration failed: {error}"),
+            facts,
+            started.elapsed(),
+        )),
+    }
 }
 
 /// Assert central provider withdrawal removes it from the accepted overlay and
@@ -4307,6 +5521,114 @@ fn require_local_image(image: &str) -> Result<(), Box<dyn std::error::Error>> {
     .into())
 }
 
+/// Parse the semantic version emitted by `kind version`.
+fn parse_kind_version(output: &str) -> Result<(u16, u16, u16), String> {
+    let version = output
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix('v'))
+        .find(|candidate| {
+            candidate
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+        })
+        .ok_or_else(|| format!("no v<major>.<minor>.<patch> token in {output:?}"))?;
+    let mut components = version.split('.');
+    let (Some(major), Some(minor), Some(patch)) = (components.next(), components.next(), components.next()) else {
+        return Err(format!("expected three version components in {version:?}"));
+    };
+
+    let parse_component = |component: &str| {
+        if component.is_empty() || !component.chars().all(|character| character.is_ascii_digit()) {
+            return Err(format!(
+                "version component {component:?} is not a stable numeric release component"
+            ));
+        }
+        component
+            .parse::<u16>()
+            .map_err(|error| format!("parse version component {component:?}: {error}"))
+    };
+
+    Ok((
+        parse_component(major)?,
+        parse_component(minor)?,
+        parse_component(patch)?,
+    ))
+}
+
+/// Require a Kind version whose default CNI enforces the backend `NetworkPolicy` proof.
+fn require_kind_network_policy_support() -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new("kind").arg("version").output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not determine Kind version: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+
+    let version_text = String::from_utf8(output.stdout)?;
+    let version =
+        parse_kind_version(&version_text).map_err(|error| format!("could not parse `kind version`: {error}"))?;
+    if version < MIN_KIND_NETWORK_POLICY_VERSION {
+        return Err(format!(
+            "Kind v{}.{}.{} does not enforce NetworkPolicy with its default CNI; \
+             the combined-site qualification requires Kind v{}.{}.{} or newer. \
+             Upgrade Kind, then rerun the qualification.",
+            version.0,
+            version.1,
+            version.2,
+            MIN_KIND_NETWORK_POLICY_VERSION.0,
+            MIN_KIND_NETWORK_POLICY_VERSION.1,
+            MIN_KIND_NETWORK_POLICY_VERSION.2,
+        )
+        .into());
+    }
+
+    eprintln!(
+        "  [OK] Kind v{}.{}.{} supports NetworkPolicy enforcement",
+        version.0, version.1, version.2
+    );
+    Ok(())
+}
+
+/// Refuse a locally cached image override when Kind would try to pull it from a registry.
+///
+/// Kind nodes cannot see the host's Docker image cache. An overridden image that is
+/// present locally therefore needs `GRID_XTASK_IMAGE_PULL_POLICY=Never` so
+/// [`load_images_into_clusters`] imports it into each node before a Helm stack
+/// creates a Deployment.
+fn reject_unloaded_local_image_overrides() -> Result<(), Box<dyn std::error::Error>> {
+    let pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "IfNotPresent".to_owned());
+    if pull_policy == "Never" {
+        return Ok(());
+    }
+
+    for variable in [
+        "GRID_XTASK_GATEWAY_IMAGE",
+        "GRID_XTASK_OPERATOR_IMAGE",
+        "GRID_XTASK_OVERLAY_SYNC_IMAGE",
+    ] {
+        let Ok(image) = std::env::var(variable) else { continue };
+        let local = Command::new("docker")
+            .args(["image", "inspect", &image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if local {
+            return Err(format!(
+                "{variable}={image} exists only in the host image cache, but \\
+                 GRID_XTASK_IMAGE_PULL_POLICY={pull_policy}; Kind cannot pull that local override. \\
+                 Set GRID_XTASK_IMAGE_PULL_POLICY=Never to load the complete image set into Kind, \\
+                 or unset {variable} to use the registry image."
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Load local container images into all Kind clusters.
 ///
 /// Reads image references from the `GRID_XTASK_*_IMAGE` environment variables
@@ -4320,9 +5642,9 @@ fn load_images_into_clusters(forge_bin: &Path, resolved_config: &Path) -> Result
     }
 
     let gateway = std::env::var("GRID_XTASK_GATEWAY_IMAGE").unwrap_or_else(|_| DEFAULT_GATEWAY_IMAGE.to_owned());
-    let operator = std::env::var("GRID_XTASK_OPERATOR_IMAGE")
-        .unwrap_or_else(|_| "ghcr.io/praxis-proxy/grid-operator:v0.1.4".to_owned());
-    let overlay_sync = crate::env::image_overrides::overlay_sync_image();
+    let operator = std::env::var("GRID_XTASK_OPERATOR_IMAGE").unwrap_or_else(|_| DEFAULT_OPERATOR_IMAGE.to_owned());
+    let overlay_sync =
+        std::env::var("GRID_XTASK_OVERLAY_SYNC_IMAGE").unwrap_or_else(|_| DEFAULT_OVERLAY_SYNC_IMAGE.to_owned());
     let vcr = crate::env::image_overrides::sim_image();
 
     for image in [&gateway, &operator, &overlay_sync, &vcr] {
@@ -4816,8 +6138,9 @@ fn collect_overlay_diagnostics() {
                     "-n",
                     GRID_SYSTEM_NS,
                     "get",
-                    "endpoints",
-                    "grid-operator-swim",
+                    "endpointslice",
+                    "-l",
+                    "kubernetes.io/service-name=grid-operator-swim",
                     "-o",
                     "yaml",
                 ])
@@ -4842,7 +6165,7 @@ fn collect_overlay_diagnostics() {
                 .status(),
         );
 
-        eprintln!("  [DIAG] {cluster}: 4. Operator logs (last 50 lines, unfiltered)");
+        eprintln!("  [DIAG] {cluster}: 4. Operator logs (last 200 lines, unfiltered)");
         drop(
             Command::new("kubectl")
                 .args([
@@ -4852,7 +6175,7 @@ fn collect_overlay_diagnostics() {
                     GRID_SYSTEM_NS,
                     "logs",
                     "deployment/grid-operator",
-                    "--tail=50",
+                    "--tail=200",
                 ])
                 .status(),
         );
@@ -4923,58 +6246,35 @@ fn collect_overlay_diagnostics() {
                 .status(),
         );
 
-        eprintln!("  [DIAG] {cluster}: 9. NetworkPolicy in grid-system");
+        eprintln!("  [DIAG] {cluster}: 9. NetworkPolicy admitting SWIM traffic");
         drop(
             Command::new("kubectl")
-                .args(["--context", &context, "-n", GRID_SYSTEM_NS, "get", "networkpolicy"])
+                .args([
+                    "--context",
+                    &context,
+                    "-n",
+                    GRID_SYSTEM_NS,
+                    "get",
+                    "networkpolicy",
+                    "grid-operator",
+                    "-o",
+                    "yaml",
+                ])
                 .status(),
         );
 
         eprintln!();
     }
 
-    eprintln!("  [DIAG] 10. Cross-cluster SWIM connectivity check");
+    eprintln!("  [DIAG] 10. Cross-cluster SWIM NodePort endpoints");
     for cluster in CLUSTERS {
-        let context = format!("kind-grid-combined-{cluster}");
         for target in CLUSTERS {
             if *target == *cluster {
                 continue;
             }
-            let target_context = format!("kind-grid-combined-{target}");
-            if let Ok(output) = Command::new("kubectl")
-                .args([
-                    "--context",
-                    &target_context,
-                    "-n",
-                    GRID_SYSTEM_NS,
-                    "get",
-                    "svc",
-                    "grid-operator-swim",
-                    "-o",
-                    "jsonpath={.status.loadBalancer.ingress[0].ip}",
-                ])
-                .output()
-            {
-                let ip = String::from_utf8_lossy(&output.stdout);
-                eprintln!("  [DIAG] {cluster} -> {target} (SWIM LB {ip}): testing TCP 7946");
-                drop(
-                    Command::new("kubectl")
-                        .args([
-                            "--context",
-                            &context,
-                            "-n",
-                            GRID_SYSTEM_NS,
-                            "exec",
-                            "deployment/grid-operator",
-                            "--",
-                            "sh",
-                            "-c",
-                            &format!(
-                                "timeout 3 sh -c 'echo | nc -w 2 {ip} 7946' && echo REACHABLE || echo UNREACHABLE"
-                            ),
-                        ])
-                        .status(),
-                );
+            match read_swim_endpoint(target) {
+                Ok(endpoint) => eprintln!("  [DIAG] {cluster} -> {target}: UDP NodePort {endpoint}"),
+                Err(error) => eprintln!("  [DIAG] {cluster} -> {target}: could not read SWIM NodePort: {error}"),
             }
         }
     }
@@ -5068,19 +6368,99 @@ fn materialize_provider_config(
     Ok(())
 }
 
+/// Materialize every consumer configuration with cross-Kind NodePort endpoints.
+///
+/// The template carries stable TLS identities and routing clusters, while the
+/// run-created Kind node addresses and allocated NodePorts are only known after
+/// provider gateways are deployed. Rendering them here prevents a consumer from
+/// depending on a MetalLB VIP that is local to another Kind cluster.
+fn materialize_consumer_config(demo_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let template_path = demo_root.join("configs/consumer/praxis.yaml");
+    let template = fs::read_to_string(&template_path).map_err(|error| {
+        format!(
+            "failed to read consumer config template {}: {error}",
+            template_path.display()
+        )
+    })?;
+
+    let mut provider_endpoints = BTreeMap::new();
+    for cluster in CLUSTERS {
+        provider_endpoints.insert(*cluster, read_provider_gateway_endpoint(cluster)?);
+    }
+
+    for cluster in CLUSTERS {
+        let rendered = render_consumer_config(&template, cluster, &provider_endpoints)?;
+        let context = combined_kubectl_context(cluster);
+        let create = Command::new("kubectl")
+            .args([
+                "--context",
+                &context,
+                "-n",
+                GRID_SYSTEM_NS,
+                "create",
+                "configmap",
+                "consumer-gateway-config",
+                &format!("--from-literal=praxis.yaml={rendered}"),
+                "--dry-run=client",
+                "-o",
+                "yaml",
+            ])
+            .output()?;
+        if !create.status.success() {
+            return Err(format!(
+                "{cluster}: failed to render consumer-gateway-config: {}",
+                String::from_utf8_lossy(&create.stderr).trim()
+            )
+            .into());
+        }
+        kubectl::apply_manifest(&context, &String::from_utf8(create.stdout)?)?;
+        eprintln!("  [OK] {cluster}: consumer-gateway-config created with NodePort provider endpoints");
+    }
+
+    Ok(())
+}
+
+/// Render one consumer template with its site name and every provider's NodePort endpoint.
+fn render_consumer_config(
+    template: &str,
+    consumer_site: &str,
+    provider_endpoints: &BTreeMap<&str, String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut rendered = template.replace("CONSUMER_SITE_PLACEHOLDER", consumer_site);
+    for provider in CLUSTERS {
+        let endpoint = provider_endpoints
+            .get(provider)
+            .ok_or_else(|| format!("missing NodePort endpoint for {provider}"))?;
+        let placeholder = format!("{}_PROVIDER_ENDPOINT", provider.to_ascii_uppercase());
+        if !rendered.contains(&placeholder) {
+            return Err(format!("consumer template is missing {placeholder}").into());
+        }
+        rendered = rendered.replace(&placeholder, endpoint);
+    }
+    if rendered.contains("PLACEHOLDER") || rendered.contains("_PROVIDER_ENDPOINT") {
+        return Err("consumer template still contains an unresolved NodePort placeholder".into());
+    }
+    Ok(rendered)
+}
+
 /// Materialize the Forge configuration with image overrides and external provider integration.
 fn materialize_config(
     source: &Path,
     external_provider: Option<&ExternalProviderDescriptor>,
     external_site: Option<&str>,
+    mode: DemoMode,
     run_id: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let content = fs::read_to_string(source)?;
     let parent = source.parent().ok_or("source config must have parent directory")?;
     let output = parent.join(format!(".forge.resolved-{run_id}.yaml"));
     let state_dir = super::forge_config::state_dir_for_config(&output)?;
-    let mut config: serde_yaml::Value =
-        serde_yaml::from_str(&render_config(&content, external_provider, external_site)?)?;
+    let mut config: serde_yaml::Value = serde_yaml::from_str(&render_config_for_mode(
+        &content,
+        external_provider,
+        external_site,
+        mode,
+    )?)?;
     super::forge_config::rewrite_exec_runtime_paths(&mut config, &state_dir);
     let rendered = serde_yaml::to_string(&config)?;
     fs::write(&output, rendered)?;
@@ -5088,13 +6468,27 @@ fn materialize_config(
 }
 
 /// Render image overrides and optional external-provider stack cloning into one Forge configuration.
+#[cfg(test)]
 fn render_config(
     content: &str,
     external_provider: Option<&ExternalProviderDescriptor>,
     external_site: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    render_config_for_mode(content, external_provider, external_site, DemoMode::Quick)
+}
+
+/// Render a run-scoped Forge configuration at the requested qualification depth.
+fn render_config_for_mode(
+    content: &str,
+    external_provider: Option<&ExternalProviderDescriptor>,
+    external_site: Option<&str>,
+    mode: DemoMode,
+) -> Result<String, Box<dyn std::error::Error>> {
     let mut config: serde_yaml::Value = serde_yaml::from_str(content)?;
     apply_image_overrides(&mut config)?;
+    if mode == DemoMode::Full {
+        apply_poll_signal_transport(&mut config)?;
+    }
     if membership() == Membership::Local {
         apply_local_membership(&mut config)?;
     }
@@ -5108,9 +6502,50 @@ fn render_config(
     Ok(serde_yaml::to_string(&config)?)
 }
 
+/// Configure poll signals before any Combined-Site operator starts.
+///
+/// The full qualification adds a `grid_site_route` consumer. Its serving
+/// revisions are valid only with poll transport, and setting the mode in the
+/// rendered Forge values avoids changing a live GridNetwork midway through a
+/// qualification.
+fn apply_poll_signal_transport(config: &mut serde_yaml::Value) -> Result<(), Box<dyn std::error::Error>> {
+    let stacks = config
+        .get_mut("spec")
+        .and_then(|spec| spec.get_mut("stacks"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or("forge config missing spec.stacks mapping")?;
+    let transport: serde_yaml::Value = serde_yaml::from_str("mode: poll")?;
+
+    for cluster in CLUSTERS {
+        let operator = format!("{cluster}-operator-base");
+        for step in stack_steps(stacks, &operator)? {
+            if step.get("type").and_then(serde_yaml::Value::as_str) != Some("helm") {
+                continue;
+            }
+            let values = step_values(step, &operator)?;
+            values.insert("signals".into(), serde_yaml::from_str("enabled: true")?);
+        }
+
+        let site = format!("{cluster}-site");
+        for step in stack_steps(stacks, &site)? {
+            if step.get("type").and_then(serde_yaml::Value::as_str) != Some("helm") {
+                continue;
+            }
+            let values = step_values(step, &site)?;
+            let network = values
+                .entry("gridNetwork".into())
+                .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
+                .as_mapping_mut()
+                .ok_or_else(|| format!("stack '{site}' gridNetwork is not a mapping"))?;
+            network.insert("signalTransport".into(), transport.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite each site's operator and grid-site stacks for Local membership.
 ///
-/// The operator runs no SWIM and serves signals on a LoadBalancer, and the GridNetwork
+/// The operator runs no SWIM and serves signals on a NodePort, and the GridNetwork
 /// declares Local with no discovery label. Peers are declared after the gateways are up.
 fn apply_local_membership(config: &mut serde_yaml::Value) -> Result<(), Box<dyn std::error::Error>> {
     let stacks = config
@@ -5123,20 +6558,13 @@ fn apply_local_membership(config: &mut serde_yaml::Value) -> Result<(), Box<dyn 
     for cluster in CLUSTERS {
         let operator = format!("{cluster}-operator-base");
         for step in stack_steps(stacks, &operator)? {
-            match step.get("type").and_then(serde_yaml::Value::as_str) {
-                Some("helm") => {
-                    let values = step_values(step, &operator)?;
-                    values.insert("swim".into(), serde_yaml::from_str(&format!("siteName: {cluster}"))?);
-                    values.insert("grid".into(), local.clone());
-                    values.insert("signals".into(), serde_yaml::from_str("service: {type: LoadBalancer}")?);
-                },
-                Some("capture") => {
-                    let capture = step.as_mapping_mut().ok_or("capture step is not a mapping")?;
-                    capture.insert("resource".into(), format!("svc/{SIGNALS_SERVICE}").into());
-                    capture.insert("key".into(), "signals-lb-ip".into());
-                },
-                _ => {},
+            if step.get("type").and_then(serde_yaml::Value::as_str) != Some("helm") {
+                continue;
             }
+            let values = step_values(step, &operator)?;
+            values.insert("swim".into(), serde_yaml::from_str(&format!("siteName: {cluster}"))?);
+            values.insert("grid".into(), local.clone());
+            values.insert("signals".into(), serde_yaml::from_str("service: {type: NodePort}")?);
         }
 
         let site = format!("{cluster}-site");
@@ -5150,6 +6578,7 @@ fn apply_local_membership(config: &mut serde_yaml::Value) -> Result<(), Box<dyn 
                 .get_mut("gridNetwork")
                 .and_then(serde_yaml::Value::as_mapping_mut)
             {
+                network.remove("seeds");
                 network.remove("swim");
             }
             values.insert("grid".into(), local.clone());
@@ -5296,9 +6725,10 @@ fn materialize_external_provider_stack(
 )]
 fn apply_image_overrides(config: &mut serde_yaml::Value) -> Result<(), Box<dyn std::error::Error>> {
     let gateway_image = std::env::var("GRID_XTASK_GATEWAY_IMAGE").unwrap_or_else(|_| DEFAULT_GATEWAY_IMAGE.to_owned());
-    let operator_image = std::env::var("GRID_XTASK_OPERATOR_IMAGE")
-        .unwrap_or_else(|_| "ghcr.io/praxis-proxy/grid-operator:v0.1.4".to_owned());
-    let overlay_sync_image = crate::env::image_overrides::overlay_sync_image();
+    let operator_image =
+        std::env::var("GRID_XTASK_OPERATOR_IMAGE").unwrap_or_else(|_| DEFAULT_OPERATOR_IMAGE.to_owned());
+    let overlay_sync_image =
+        std::env::var("GRID_XTASK_OVERLAY_SYNC_IMAGE").unwrap_or_else(|_| DEFAULT_OVERLAY_SYNC_IMAGE.to_owned());
     let vcr_image = crate::env::image_overrides::sim_image();
     let image_pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "IfNotPresent".to_owned());
     let overlay_sync_override = std::env::var("GRID_XTASK_OVERLAY_SYNC_IMAGE").ok();
@@ -5377,13 +6807,20 @@ fn prepare_setup(
     let root = super::demo_root(forge_config);
     eprintln!("Forge config: {}", forge_config.display());
     eprintln!("Demo root:    {}", root.display());
-    let resolved_config = materialize_config(forge_config, ext_descriptor.as_ref(), ext_site.as_deref(), run_id)?;
+    let resolved_config = materialize_config(
+        forge_config,
+        ext_descriptor.as_ref(),
+        ext_site.as_deref(),
+        qualification_mode(),
+        run_id,
+    )?;
     let forge_state_dir = super::forge_config::state_dir_for_config(&resolved_config)?;
     fs::create_dir_all(&forge_state_dir)?;
     eprintln!("Forge state:   {}", forge_state_dir.display());
     let forge_bin = glb::resolve_forge_binary()
         .ok_or("praxis-forge binary not found")?
         .into();
+    require_kind_network_policy_support()?;
 
     Ok(CombinedSiteContext {
         demo_root: root,
@@ -5400,8 +6837,8 @@ fn prepare_setup(
 ///
 /// For each local cluster, waits for the two remote auto-discovered GridSites,
 /// verifies the SWIM-advertised certificate matches the staged identity, then
-/// patches `spec.gatewayEndpoint.tls.serverName` and `spec.trust.canonicalFingerprints`.
-/// The controller transitions the site to Active naturally after the patch.
+/// patches identity trust plus the topology-owned region and zone. The controller
+/// transitions the site to Active naturally after the patch.
 fn authorize_discovered_sites() -> Result<(), Box<dyn std::error::Error>> {
     const TRUST_TIMEOUT: Duration = Duration::from_secs(120);
     const GRID_NETWORK: &str = "grid-combined-site";
@@ -5423,6 +6860,8 @@ fn authorize_discovered_sites() -> Result<(), Box<dyn std::error::Error>> {
             operator::wait_for_expected_site_certificate(&context, &site_name, &canonical_fp, TRUST_TIMEOUT)?;
             let server_name = format!("{remote}.grid.internal");
             operator::patch_gridsite_identity_trust(&context, &site_name, &canonical_fp, &server_name)?;
+            let zone = format!("{remote}-1");
+            operator::patch_gridsite_geography(&context, &site_name, remote, &zone)?;
             operator::wait_for_gridsite_phase(&context, &site_name, "Active", TRUST_TIMEOUT)?;
         }
     }
@@ -5469,6 +6908,7 @@ fn wait_for_all_discovered_sites(network: &str, timeout: Duration) -> Result<(),
             return Ok(());
         }
         if Instant::now() >= deadline {
+            collect_overlay_diagnostics();
             return Err(format!(
                 "timeout waiting for all remote GridSites with endpoints; missing: {}",
                 missing.join(", ")
@@ -5484,6 +6924,171 @@ fn wait_for_all_discovered_sites(network: &str, timeout: Duration) -> Result<(),
 fn gridsite_endpoint_is_ready(observation: &str, expected_network: &str) -> bool {
     let (network, address) = observation.split_once('/').unwrap_or((observation, ""));
     network == expected_network && !address.is_empty()
+}
+
+/// Restart every operator with cross-Kind `NodePort` SWIM bootstrap endpoints.
+///
+/// MetalLB's L2 VIPs are local to their Kind cluster and cannot be reached from
+/// the other Kind nodes on Forge's shared Docker bridge. Each Kind node's
+/// InternalIP and Service NodePort are routable across that bridge, so those
+/// are the only endpoints advertised for SWIM and provider gateway traffic.
+fn configure_swim_peers() -> Result<(), Box<dyn std::error::Error>> {
+    let mut swim_endpoints = BTreeMap::new();
+    let mut provider_endpoints = BTreeMap::new();
+    for cluster in CLUSTERS {
+        let swim_endpoint = read_swim_endpoint(cluster)?;
+        let provider_endpoint = read_provider_gateway_endpoint(cluster)?;
+        eprintln!("  {cluster}: SWIM endpoint = {swim_endpoint}, provider endpoint = {provider_endpoint}");
+        swim_endpoints.insert(*cluster, swim_endpoint);
+        provider_endpoints.insert(*cluster, provider_endpoint);
+    }
+
+    for cluster in CLUSTERS {
+        let advertise_endpoint = swim_endpoints
+            .get(cluster)
+            .ok_or_else(|| format!("{cluster}: missing SWIM NodePort endpoint"))?;
+        let seeds = CLUSTERS
+            .iter()
+            .filter(|peer| *peer != cluster)
+            .map(|peer| {
+                swim_endpoints
+                    .get(peer)
+                    .cloned()
+                    .ok_or_else(|| format!("{peer}: missing SWIM NodePort endpoint"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(",");
+        let provider_endpoint = provider_endpoints
+            .get(cluster)
+            .ok_or_else(|| format!("{cluster}: missing provider NodePort endpoint"))?;
+        update_operator_swim_config(cluster, advertise_endpoint, &seeds, provider_endpoint)?;
+    }
+
+    for cluster in CLUSTERS {
+        let context = combined_kubectl_context(cluster);
+        wait_for_deployment("grid-operator", GRID_SYSTEM_NS, &context)?;
+        eprintln!("  [OK] {cluster}: operator restarted with NodePort SWIM bootstrap seeds");
+    }
+    Ok(())
+}
+
+/// Read one cluster's SWIM endpoint from its Kind node and Service NodePort.
+fn read_swim_endpoint(cluster: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context(cluster);
+    read_nodeport_endpoint(&context, cluster, SWIM_SERVICE, SWIM_PORT_NAME)
+}
+
+/// Read one cluster's provider gateway endpoint from its Kind node and Service NodePort.
+fn read_provider_gateway_endpoint(cluster: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context(cluster);
+    read_nodeport_endpoint(&context, cluster, PROVIDER_GATEWAY_SERVICE, PROVIDER_GATEWAY_PORT_NAME)
+}
+
+/// Read a Service's Kind node InternalIP and named NodePort as a cross-Kind endpoint.
+fn read_nodeport_endpoint(
+    context: &str,
+    cluster: &str,
+    service: &str,
+    port_name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let node = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "get",
+            "nodes",
+            "-o",
+            "jsonpath={.items[0].status.addresses[?(@.type==\"InternalIP\")].address}",
+        ])
+        .output()?;
+    if !node.status.success() {
+        return Err(format!("{cluster}: could not read Kind node InternalIP").into());
+    }
+    let node_ip = String::from_utf8(node.stdout)?.trim().to_owned();
+    if node_ip.is_empty() {
+        return Err(format!("{cluster}: Kind node has no InternalIP").into());
+    }
+
+    let service_info = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "service",
+            service,
+            "-o",
+            &format!("jsonpath={{.spec.ports[?(@.name==\"{port_name}\")].nodePort}}"),
+        ])
+        .output()?;
+    if !service_info.status.success() {
+        return Err(format!("{cluster}: could not read {service} Service NodePort").into());
+    }
+    let node_port = String::from_utf8(service_info.stdout)?.trim().to_owned();
+    if node_port.is_empty() {
+        return Err(format!("{cluster}: {service} Service has no NodePort for {port_name}").into());
+    }
+    Ok(format!("{node_ip}:{node_port}"))
+}
+
+/// Update one operator with a direct SWIM seed list and NodePort gateway address.
+fn update_operator_swim_config(
+    cluster: &str,
+    advertise_endpoint: &str,
+    seeds: &str,
+    gateway_endpoint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = combined_kubectl_context(cluster);
+    let image_pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "IfNotPresent".to_owned());
+    let operator_image =
+        std::env::var("GRID_XTASK_OPERATOR_IMAGE").unwrap_or_else(|_| DEFAULT_OPERATOR_IMAGE.to_owned());
+    let (repository, tag) = parse_image_ref(&operator_image);
+    let seeds = seeds.replace(',', "\\,");
+    let output = Command::new("helm")
+        .args([
+            "upgrade",
+            "grid-operator",
+            "charts/grid-operator",
+            "--version",
+            "0.1.0",
+            "--namespace",
+            GRID_SYSTEM_NS,
+            "--kube-context",
+            &context,
+            "--reuse-values",
+            "--set",
+            &format!("image.repository={repository}"),
+            "--set",
+            &format!("image.tag={tag}"),
+            "--set",
+            &format!("image.pullPolicy={image_pull_policy}"),
+            "--set",
+            &format!("swim.siteName={cluster}"),
+            "--set",
+            &format!("swim.advertiseAddress={advertise_endpoint}"),
+            "--set",
+            &format!("swim.seeds={seeds}"),
+            "--set-string",
+            &format!("gateway.address={gateway_endpoint}"),
+            "--set",
+            "swim.service.enabled=true",
+            "--set",
+            "swim.service.type=NodePort",
+            "--set",
+            &format!("gateway.serviceName={PROVIDER_GATEWAY_SERVICE}"),
+            "--set-string",
+            &format!("gateway.port={PROVIDER_GATEWAY_PORT}"),
+        ])
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "{cluster}: failed to configure SWIM bootstrap seeds: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+    .into())
 }
 
 /// Deploy the combined-site environment.
@@ -5519,6 +7124,7 @@ fn deploy_setup(context: &CombinedSiteContext) -> Result<OverlayState, Box<dyn s
         )
         .into());
     }
+    reject_unloaded_local_image_overrides()?;
     eprintln!("  [OK] Forge config resolved to {}", context.resolved_config.display());
 
     eprintln!();
@@ -5577,9 +7183,6 @@ fn deploy_setup(context: &CombinedSiteContext) -> Result<OverlayState, Box<dyn s
         Ok(())
     };
 
-    for cluster in CLUSTERS {
-        apply_stack(&context.forge_bin, &context.resolved_config, cluster, "metallb")?;
-    }
     for cluster in CLUSTERS {
         let op_stack = format!("{cluster}-operator-base");
         apply_stack(&context.forge_bin, &context.resolved_config, cluster, &op_stack)?;
@@ -5673,6 +7276,9 @@ fn deploy_setup(context: &CombinedSiteContext) -> Result<OverlayState, Box<dyn s
     }
     eprintln!("  [OK] Provider gateways deployed");
 
+    materialize_consumer_config(&context.demo_root)?;
+    eprintln!("  [OK] Consumer configs materialized with NodePort provider endpoints");
+
     eprintln!();
     eprintln!("[SETUP {}/{}] Deploying consumer gateways", next(), total_phases);
 
@@ -5694,7 +7300,7 @@ fn deploy_setup(context: &CombinedSiteContext) -> Result<OverlayState, Box<dyn s
                 next(),
                 total_phases
             );
-            configure_swim_peers(&context.forge_bin, &context.resolved_config)?;
+            configure_swim_peers()?;
             authorize_discovered_sites()?;
         },
         Membership::Local => {
@@ -5934,6 +7540,22 @@ fn run_full_scenarios(
         },
     }
 
+    eprintln!();
+    eprintln!("[SCENARIO {}] Activate embedded Grid Gateway consumer", scenario());
+    run_and_insert(
+        &mut results,
+        "activate_grid_site_route_consumer",
+        activate_combined_embedded_gateway,
+    );
+
+    eprintln!();
+    eprintln!("[SCENARIO {}] Regional policy affinity and lock lifecycle", scenario());
+    run_and_insert(
+        &mut results,
+        "regional_policy_intelligent_route",
+        assert_combined_site_regional_policy,
+    );
+
     // Provider lifecycle: add/remove/re-add a secondary mock provider
     run_provider_lifecycle_sequence(
         &mut results,
@@ -6049,47 +7671,6 @@ fn run_drain_session_restore_sequence(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Teardown
-// -----------------------------------------------------------------------------
-
-/// Configure SWIM peer discovery by updating each operator with peer seed addresses.
-///
-/// Reads each cluster's SWIM LoadBalancer IP via kubectl, then performs helm
-/// upgrade operations so every operator has the complete peer seed list.
-fn configure_swim_peers(_forge_bin: &Path, _resolved_config: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut swim_ips = BTreeMap::new();
-
-    for cluster in CLUSTERS {
-        let ip = read_swim_lb_ip(cluster)?;
-        eprintln!("  {cluster}: SWIM LB IP = {ip}");
-        swim_ips.insert(*cluster, ip);
-    }
-
-    for cluster in CLUSTERS {
-        let this_ip = swim_ips
-            .get(cluster)
-            .ok_or_else(|| format!("{cluster}: missing SWIM IP"))?;
-        let mut peer_parts = Vec::new();
-        for c in CLUSTERS {
-            if *c != *cluster {
-                let ip = swim_ips.get(c).ok_or_else(|| format!("{c}: missing SWIM IP"))?;
-                peer_parts.push(format!("{ip}:7946"));
-            }
-        }
-        let peer_seeds = peer_parts.join(",");
-        update_operator_swim_config(cluster, this_ip, &peer_seeds)?;
-    }
-
-    for cluster in CLUSTERS {
-        let ctx = format!("kind-grid-combined-{cluster}");
-        wait_for_deployment("grid-operator", GRID_SYSTEM_NS, &ctx)?;
-        eprintln!("  [OK] {cluster}: operator restarted with SWIM config");
-    }
-
-    Ok(())
-}
-
 /// The oldest Helm the repository supports, and the first with `--set-json`.
 const HELM_FLOOR: (u32, u32) = (3, 12);
 
@@ -6119,8 +7700,8 @@ fn helm_minor(version: &str) -> Option<(u32, u32)> {
 
 /// Declare every site to the other two as a Local peer.
 ///
-/// Each GridSite carries the peer's provider gateway and signals addresses, pinned to its
-/// staged certificate. The signals server name is the one that certificate carries.
+/// Each GridSite carries the peer's provider gateway and signals NodePort addresses,
+/// pinned to its staged certificate. The signals server name is the one that certificate carries.
 fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
     const PEER_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -6128,8 +7709,9 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut endpoints = BTreeMap::new();
     for cluster in CLUSTERS {
-        let gateway = read_lb_ip(cluster, PROVIDER_GATEWAY_SERVICE)?;
-        let signals = read_lb_ip(cluster, SIGNALS_SERVICE)?;
+        let context = combined_kubectl_context(cluster);
+        let gateway = read_nodeport_endpoint(&context, cluster, PROVIDER_GATEWAY_SERVICE, PROVIDER_GATEWAY_PORT_NAME)?;
+        let signals = read_nodeport_endpoint(&context, cluster, SIGNALS_SERVICE, "signals")?;
         eprintln!("  {cluster}: gateway {gateway}, signals {signals}");
         endpoints.insert(*cluster, (gateway, signals));
     }
@@ -6141,10 +7723,10 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
             peers.insert(
                 (*remote).to_owned(),
                 serde_json::json!({
-                    "address": format!("{gateway}:{PROVIDER_GATEWAY_PORT}"),
+                    "address": gateway,
                     "digest": certs::site_certificate_fingerprint(remote)?,
                     "signalsEndpoint": {
-                        "address": format!("{signals}:{SIGNALS_PORT}"),
+                        "address": signals,
                         "serverName": format!("{remote}.grid.internal"),
                     },
                 }),
@@ -6184,146 +7766,6 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
         }
         eprintln!("  [OK] {local}: both declared peers Active");
     }
-    Ok(())
-}
-
-/// Read the SWIM LoadBalancer IP for a cluster directly from Kubernetes.
-fn read_swim_lb_ip(cluster: &str) -> Result<String, Box<dyn std::error::Error>> {
-    read_lb_ip(cluster, "grid-operator-swim")
-}
-
-/// Read the ingress IP of LoadBalancer `service` in a cluster.
-fn read_lb_ip(cluster: &str, service: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let context = format!("kind-grid-combined-{cluster}");
-    let output = Command::new("kubectl")
-        .args([
-            "--context",
-            &context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "get",
-            "svc",
-            service,
-            "-o",
-            "jsonpath={.status.loadBalancer.ingress[0].ip}",
-        ])
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "{cluster}: cannot read Service {service}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-
-    let ip = String::from_utf8(output.stdout)?.trim().to_owned();
-    if ip.is_empty() {
-        return Err(format!("{cluster}: LoadBalancer {service} has no ingress IP").into());
-    }
-
-    Ok(ip)
-}
-
-/// Update a single operator's SWIM configuration with peer addresses.
-fn update_operator_swim_config(
-    cluster: &str,
-    advertise_ip: &str,
-    seeds: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let context = format!("kind-grid-combined-{cluster}");
-
-    let operator_image =
-        std::env::var("GRID_XTASK_OPERATOR_IMAGE").unwrap_or_else(|_| "grid-operator:combined-site-demo".to_owned());
-    let image_pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "Never".to_owned());
-    let (operator_repo, operator_tag) = parse_image_ref(&operator_image);
-
-    let seeds_escaped = seeds.replace(',', "\\,");
-
-    let upgrade_output = Command::new("helm")
-        .args([
-            "upgrade",
-            "grid-operator",
-            "charts/grid-operator",
-            "--version",
-            "0.1.0",
-            "--namespace",
-            "grid-system",
-            "--kube-context",
-            &context,
-            "--reuse-values",
-            "--set",
-            &format!("image.repository={operator_repo}"),
-            "--set",
-            &format!("image.tag={operator_tag}"),
-            "--set",
-            &format!("image.pullPolicy={image_pull_policy}"),
-            "--set",
-            &format!("swim.siteName={cluster}"),
-            "--set",
-            &format!("swim.advertiseAddress={advertise_ip}:7946"),
-            "--set",
-            &format!("swim.seeds={seeds_escaped}"),
-            "--set",
-            "swim.service.enabled=true",
-            "--set",
-            "swim.service.type=LoadBalancer",
-            "--set",
-            &format!("gateway.serviceName={PROVIDER_GATEWAY_SERVICE}"),
-            "--set-string",
-            &format!("gateway.port={PROVIDER_GATEWAY_PORT}"),
-        ])
-        .output()?;
-
-    if !upgrade_output.status.success() {
-        return Err(format!(
-            "Failed to update SWIM config for {cluster}: {}",
-            String::from_utf8_lossy(&upgrade_output.stderr)
-        )
-        .into());
-    }
-
-    eprintln!("  [OK] {cluster}: SWIM peers configured");
-
-    assert_operator_gateway_env(&context, cluster)?;
-
-    Ok(())
-}
-
-/// Post-upgrade assertion: the operator deployment must reflect the expected
-/// gateway discovery contract after every Helm upgrade.
-fn assert_operator_gateway_env(context: &str, cluster: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new("kubectl")
-        .args([
-            "--context",
-            context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "get",
-            "deployment/grid-operator",
-            "-o",
-            "jsonpath={.spec.template.spec.containers[0].env}",
-        ])
-        .output()?;
-
-    let env_json = String::from_utf8_lossy(&output.stdout);
-
-    let has_service = env_json.contains(&format!(
-        "\"name\":\"GRID_GATEWAY_SERVICE_NAME\",\"value\":\"{PROVIDER_GATEWAY_SERVICE}\""
-    ));
-    let has_port = env_json.contains(&format!(
-        "\"name\":\"GRID_GATEWAY_PORT\",\"value\":\"{PROVIDER_GATEWAY_PORT}\""
-    ));
-
-    if !has_service || !has_port {
-        return Err(format!(
-            "{cluster}: operator gateway env mismatch after helm upgrade \
-             (expected GRID_GATEWAY_SERVICE_NAME={PROVIDER_GATEWAY_SERVICE}, \
-             GRID_GATEWAY_PORT={PROVIDER_GATEWAY_PORT}); got: {env_json}"
-        )
-        .into());
-    }
-
     Ok(())
 }
 
@@ -8120,6 +9562,9 @@ pub(crate) fn run(
         .set(membership)
         .map_err(|held| format!("combined-site membership is already {held:?}"))?;
     let mode = options.mode();
+    QUALIFICATION_MODE
+        .set(mode)
+        .map_err(|held| format!("combined-site qualification mode is already {held:?}"))?;
 
     // Resolve external provider (reusing GLB demo logic)
     let ext_descriptor = external_provider::resolve_external_provider(
@@ -8437,6 +9882,147 @@ mod tests {
         assert_eq!(
             DEFAULT_GATEWAY_IMAGE, "ghcr.io/praxis-proxy/ai:0.7.0",
             "combined-site qualification must use the published gateway release"
+        );
+    }
+
+    #[test]
+    fn default_operator_image_matches_the_current_grid_crds() {
+        assert_eq!(
+            DEFAULT_OPERATOR_IMAGE, "ghcr.io/praxis-proxy/grid-operator:v0.3.0",
+            "combined-site qualification must use the operator release that understands membership.swim seeds"
+        );
+    }
+
+    #[test]
+    fn default_overlay_sync_image_matches_the_current_grid_crds() {
+        assert_eq!(
+            DEFAULT_OVERLAY_SYNC_IMAGE, "ghcr.io/praxis-proxy/grid-overlay-sync:v0.3.0",
+            "combined-site qualification must use the sidecar release that understands current overlays"
+        );
+    }
+
+    #[test]
+    fn embedded_grid_site_route_ref_allows_operator_serving_config_publication() {
+        let endpoint = serde_json::json!({
+            "cluster": "vcr-central-provider",
+            "address": "10.0.0.2:30443",
+            "transport": {"mode": "mutual_tls", "sni": "central.grid.internal"},
+        });
+        let gateway = combined_embedded_gateway_ref(&[endpoint]);
+
+        assert_eq!(
+            gateway.get("name").and_then(serde_json::Value::as_str),
+            Some(GRID_SERVING_GATEWAY)
+        );
+        assert_eq!(
+            gateway
+                .pointer("/praxisConfig/generate")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "grid_site_route requires an operator-rendered consumer config"
+        );
+        assert_eq!(
+            gateway
+                .pointer("/praxisConfig/siteRouter")
+                .and_then(serde_json::Value::as_str),
+            Some("gridSiteRoute"),
+            "the embedded consumer must exercise the second routing implementation"
+        );
+        assert_eq!(
+            gateway
+                .pointer("/praxisConfig/configMapName")
+                .and_then(serde_json::Value::as_str),
+            Some(GRID_SERVING_CONSUMER_CONFIGMAP),
+            "the embedded and AI consumers need distinct generated configs"
+        );
+        assert_eq!(
+            gateway
+                .pointer("/praxisConfig/mountReconciliation/enabled")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "grid_site_route must roll the gateway for each generated revision"
+        );
+        assert_eq!(
+            gateway
+                .pointer("/providerHopEndpoints")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0),
+            "grid_site_route derives verified hops from its rendered cluster endpoints"
+        );
+    }
+
+    #[test]
+    fn embedded_gateway_operator_chart_values_never_set_render_backends() {
+        let values = embedded_gateway_helm_values("grid-gateway", "regional-policy-e2e");
+
+        assert!(
+            values.iter().any(|value| value == "praxisConfig.source=operator"),
+            "the embedded gateway must read the operator-managed config"
+        );
+        assert!(
+            values.iter().all(|value| !value.starts_with("praxisConfig.render.")),
+            "the chart rejects render settings when praxisConfig.source is operator"
+        );
+        assert!(
+            values
+                .iter()
+                .any(|value| value == "praxisConfig.operator.configMapName=grid-serving-gateway-config"),
+            "the embedded gateway must mount its own generated config map"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::indexing_slicing, reason = "test assertions on known Forge YAML")]
+    fn full_mode_enables_poll_signals_before_grid_site_route_deployment() {
+        let source = include_str!("../../../../tests/e2e/topologies/grid-combined-site/forge.yaml");
+        let rendered =
+            render_config_for_mode(source, None, None, DemoMode::Full).unwrap_or_else(|_| std::process::abort());
+        let config: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap_or_else(|_| std::process::abort());
+
+        for cluster in CLUSTERS {
+            let operator = format!("{cluster}-operator-base");
+            let operator_values = &config["spec"]["stacks"][&operator]["steps"][0]["values"];
+            assert_eq!(
+                operator_values["signals"]["enabled"].as_bool(),
+                Some(true),
+                "{cluster}: Full Mode must start the peer signals listener"
+            );
+
+            let site = format!("{cluster}-site");
+            let site_values = config["spec"]["stacks"][&site]["steps"]
+                .as_sequence()
+                .and_then(|steps| steps.iter().find(|step| step["type"].as_str() == Some("helm")))
+                .and_then(|step| step.get("values"))
+                .unwrap_or_else(|| std::process::abort());
+            assert_eq!(
+                site_values["gridNetwork"]["signalTransport"]["mode"].as_str(),
+                Some("poll"),
+                "{cluster}: Full Mode must declare poll before its operator resolves Grid modes"
+            );
+        }
+    }
+
+    #[test]
+    fn kind_version_parser_accepts_stable_release_output() {
+        assert_eq!(parse_kind_version("kind v0.32.0 go1.24.0 linux/amd64"), Ok((0, 32, 0)));
+        assert!(
+            parse_kind_version("kind v0.24.0-rc.1 go1.22.0 linux/amd64")
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("stable numeric release"))
+        );
+    }
+
+    #[test]
+    fn kind_network_policy_requirement_rejects_legacy_kind() {
+        assert!(
+            parse_kind_version("kind v0.20.0 go1.20.4 linux/amd64")
+                .is_ok_and(|version| version < MIN_KIND_NETWORK_POLICY_VERSION)
+        );
+        assert!(
+            parse_kind_version("kind v0.24.0 go1.22.0 linux/amd64")
+                .is_ok_and(|version| version >= MIN_KIND_NETWORK_POLICY_VERSION)
         );
     }
 
@@ -8878,6 +10464,21 @@ mod tests {
     }
 
     #[test]
+    fn discovered_site_geography_matches_the_combined_site_topology() {
+        assert!(discovered_site_has_combined_geography(
+            "grid-combined-site-east",
+            "east",
+            "east-1"
+        ));
+        assert!(!discovered_site_has_combined_geography(
+            "grid-combined-site-east",
+            "central",
+            "east-1"
+        ));
+        assert!(!discovered_site_has_combined_geography("unrelated", "east", "east-1"));
+    }
+
+    #[test]
     fn round_robin_sequence_accepts_any_repeating_cycle() {
         let eligible = BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()]);
         let valid = ["east", "west", "central", "east", "west", "central"]
@@ -9279,7 +10880,7 @@ spec:
         let source = dir.path().join("forge.yaml");
         fs::write(&source, minimal_forge_yaml()).unwrap();
         let before = fs::read_to_string(&source).unwrap();
-        drop(materialize_config(&source, Some(&ext), Some("west"), "test-source").unwrap());
+        drop(materialize_config(&source, Some(&ext), Some("west"), DemoMode::Quick, "test-source").unwrap());
         let after = fs::read_to_string(&source).unwrap();
         assert_eq!(before, after);
     }
@@ -9291,8 +10892,26 @@ spec:
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("forge.yaml");
         fs::write(&source, minimal_forge_yaml()).unwrap();
-        drop(materialize_config(&source, Some(&ext), Some("west"), "repeat-materialization").unwrap());
-        drop(materialize_config(&source, Some(&ext), Some("west"), "repeat-materialization").unwrap());
+        drop(
+            materialize_config(
+                &source,
+                Some(&ext),
+                Some("west"),
+                DemoMode::Quick,
+                "repeat-materialization",
+            )
+            .unwrap(),
+        );
+        drop(
+            materialize_config(
+                &source,
+                Some(&ext),
+                Some("west"),
+                DemoMode::Quick,
+                "repeat-materialization",
+            )
+            .unwrap(),
+        );
         let resolved = dir.path().join(".forge.resolved-repeat-materialization.yaml");
         let content = fs::read_to_string(&resolved).unwrap();
         let config: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
@@ -9465,9 +11084,94 @@ overlay reloaded accepted_revision="new" serving_revision="new" previous_serving
     }
 
     #[test]
+    fn regional_policy_activity_sums_only_the_requested_counter_samples() {
+        let gateway = "praxis_http_requests_total{method=\"GET\"} 8\n\
+            praxis_http_requests_total{method=\"POST\",status=\"200\"} 3\n\
+            praxis_http_requests_total{method=\"POST\",status=\"404\"} 2\n\
+            praxis_http_requests_total_created{method=\"POST\"} 99\n";
+        let backend = "vllm:request_success_total{model=\"a\"} 4\n\
+            vllm:request_success_total{model=\"b\"} 6\n";
+        assert_eq!(
+            regional_policy_counter(gateway, "praxis_http_requests_total", Some("method=\"POST\"")).ok(),
+            Some(5),
+        );
+        assert_eq!(
+            regional_policy_counter(backend, "vllm:request_success_total", None).ok(),
+            Some(10)
+        );
+        assert_eq!(
+            regional_policy_counter(gateway, "vllm:request_success_total", None)
+                .err()
+                .map(|error| error.to_string()),
+            Some("metrics did not expose vllm:request_success_total with the required labels".to_owned()),
+        );
+    }
+
+    #[test]
     fn ai_revision_from_logs_does_not_match_previous_serving_revision() {
         let logs = "overlay reloaded previous_serving_revision=old";
         assert_eq!(ai_revision_from_logs(logs, "serving_revision"), None);
+    }
+
+    #[test]
+    fn embedded_serving_receipt_normalizes_colored_tracing_fields() {
+        let digest = "899ee2de20a86b1530903b69c16ed6fb2b804de525381a1e9565827157b053d7";
+        let raw = format!(
+            "\x1b[2mINFO\x1b[0m grid_serving_revision_serving \
+             \x1b[3mrevision\x1b[0m=\x1b[0m{digest} \
+             \x1b[3mcandidate_count\x1b[0m=\x1b[0m3"
+        );
+        let receipt = strip_ansi_csi(&raw);
+
+        assert!(receipt.contains(digest));
+        assert!(receipt.contains("candidate_count=3"));
+    }
+
+    #[test]
+    fn embedded_serving_groups_preserve_affinity_fallback_priority() {
+        let candidates = vec![
+            serde_json::json!({"site": "central"}),
+            serde_json::json!({"site": "east", "selection_group": 1}),
+            serde_json::json!({"site": "west", "selection_group": 1}),
+        ];
+        let groups = embedded_serving_site_groups(&candidates).unwrap_or_else(|_| std::process::abort());
+
+        assert_eq!(
+            groups.sites,
+            BTreeSet::from(["central".to_owned(), "east".to_owned(), "west".to_owned()])
+        );
+        assert_eq!(
+            groups.selection_groups,
+            regional_policy_selection_groups(&[("central", 0), ("east", 1), ("west", 1)]),
+            "the omitted wire field must remain group zero and affinity fallbacks must remain delayed"
+        );
+    }
+
+    #[test]
+    fn embedded_policy_response_requires_attributed_allowed_site() {
+        let central = BTreeSet::from(["central".to_owned()]);
+
+        assert!(!regional_policy_response_matches_sites(
+            &RegionalPolicyResponse {
+                status: 503,
+                provider: None,
+            },
+            &central,
+        ));
+        assert!(!regional_policy_response_matches_sites(
+            &RegionalPolicyResponse {
+                status: 200,
+                provider: Some("east".to_owned()),
+            },
+            &central,
+        ));
+        assert!(regional_policy_response_matches_sites(
+            &RegionalPolicyResponse {
+                status: 200,
+                provider: Some("central".to_owned()),
+            },
+            &central,
+        ));
     }
 
     #[test]
@@ -9543,6 +11247,46 @@ spec:
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "test assertions on known topology structure")]
+    fn swim_topology_defers_peer_addresses_until_nodeports_exist() {
+        let source = include_str!("../../../../tests/e2e/topologies/grid-combined-site/forge.yaml");
+        let config: serde_yaml::Value = serde_yaml::from_str(source).unwrap();
+        let stacks = &config["spec"]["stacks"];
+        for site in CLUSTERS {
+            let step = stacks[format!("{site}-site")]["steps"]
+                .as_sequence()
+                .and_then(|steps| steps.iter().find(|step| step["type"].as_str() == Some("helm")))
+                .unwrap_or_else(|| std::process::abort());
+            assert!(
+                step["values"]["gridNetwork"].get("seeds").is_none(),
+                "{site} must not bootstrap from an unroutable MetalLB VIP"
+            );
+        }
+    }
+
+    #[test]
+    fn consumer_config_uses_run_specific_nodeport_endpoints() {
+        let template = include_str!("../../../../tests/e2e/topologies/grid-combined-site/configs/consumer/praxis.yaml");
+        let endpoints = BTreeMap::from([
+            ("west", "172.24.0.2:30443".to_owned()),
+            ("central", "172.24.0.3:30444".to_owned()),
+            ("east", "172.24.0.4:30445".to_owned()),
+        ]);
+
+        let rendered =
+            render_consumer_config(template, "central", &endpoints).unwrap_or_else(|_| std::process::abort());
+
+        assert!(rendered.contains("value: \"central\""));
+        assert!(rendered.contains("local_site: \"central\""));
+        for endpoint in endpoints.values() {
+            assert!(rendered.contains(endpoint));
+        }
+        assert!(!rendered.contains("PLACEHOLDER"));
+        assert!(!rendered.contains("_PROVIDER_ENDPOINT"));
+        let _parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap_or_else(|_| std::process::abort());
+    }
+
+    #[test]
     fn local_membership_rewrites_every_site_without_swim() {
         /// The value at `path`. An absent node aborts the test.
         fn at<'value>(value: &'value serde_yaml::Value, path: &[&str]) -> &'value serde_yaml::Value {
@@ -9577,13 +11321,8 @@ spec:
             assert_eq!(at(values, &["swim"]), &swim, "{cluster} keeps only its site name");
             assert_eq!(
                 at(values, &["signals", "service", "type"]),
-                "LoadBalancer",
+                "NodePort",
                 "{cluster} signals are reachable"
-            );
-            assert_eq!(
-                at(step(&config, &operator, "capture"), &["resource"]),
-                "svc/grid-operator-signals",
-                "{cluster} captures the signals Service"
             );
 
             let site = at(step(&config, &format!("{cluster}-site"), "helm"), &["values"]);
@@ -9596,6 +11335,10 @@ spec:
             assert!(
                 at(site, &["gridNetwork"]).get("swim").is_none(),
                 "{cluster} has no SWIM block"
+            );
+            assert!(
+                at(site, &["gridNetwork"]).get("seeds").is_none(),
+                "{cluster} has no SWIM seeds"
             );
         }
     }

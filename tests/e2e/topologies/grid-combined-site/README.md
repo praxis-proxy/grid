@@ -10,9 +10,18 @@ cargo xtask env run-grid-combined-site-demo \
   --quick --teardown
 ```
 
+The scenario asserts actual `NetworkPolicy` enforcement and therefore requires
+stable Kind `v0.24.0` or newer; CI uses `v0.32.0`. Older Kind releases accept
+the policy API but do not enforce the policy with their default CNI.
+
 The default configuration pulls
 `ghcr.io/praxis-proxy/ai:0.7.0`, which contains the provider-side
-filters used by this topology. For local development, set
+filters used by this topology, and
+`ghcr.io/praxis-proxy/grid-operator:v0.3.0`, which understands the
+`GridNetwork.spec.membership.swim.seeds` contract. It also pulls
+`ghcr.io/praxis-proxy/grid-overlay-sync:v0.3.0` for the consumer sidecar.
+Do not override the
+operator with the older `v0.1.4` image. For local development, set
 `GRID_XTASK_GATEWAY_IMAGE` to an AI image containing
 [`provider_route`](https://github.com/praxis-proxy/ai/pull/386) and set
 `GRID_XTASK_IMAGE_PULL_POLICY=Never` explicitly.
@@ -28,6 +37,10 @@ filters used by this topology. For local development, set
   key is missing or invalid)
 - Local-preference routing (each site prefers its own provider)
 - Dynamic provider lifecycle (secondary provider add/remove)
+- Full-mode regional-policy qualification across both `intelligent_route` and
+  embedded `grid_site_route`: affinity remains local until the central
+  provider drains, recovery restores new work locally, and a hard lock serves
+  an authoritative empty revision rather than contacting a remote provider.
 - Provider boundary with organization-only trust
 - External provider integration (optional)
 

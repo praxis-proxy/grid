@@ -79,7 +79,7 @@ spec:
           resource: deployment/controller
           namespace: metallb-system
           condition: available
-          timeout: "120s"
+          timeout: "300s"
         - type: metallb-auto-pool
           name: forge-pool
 
@@ -271,7 +271,7 @@ spec:
           resource: deployment/vcr-inference-{{ cluster.name }}
           namespace: grid-system
           condition: available
-          timeout: "120s"
+          timeout: "300s"
 
     provider-boundary:
       description: mTLS, provider credential, and provider gateway configuration bootstrap
@@ -286,7 +286,7 @@ spec:
             - >-
               set -euo pipefail;
               context=kind-grid-token-rate-limit-{{ cluster.name }};
-              cert_prefix=$(case '{{ cluster.name }}' in west) echo provider-a;; central) echo provider-b;; east) echo provider-c;; *) echo invalid-cluster >&2; exit 1;; esac);
+              cert_prefix=$(case '{{ cluster.name }}' in west|central|east) echo '{{ cluster.name }}';; *) echo invalid-cluster >&2; exit 1;; esac);
               kubectl --context "$context" -n grid-system create secret generic consumer-gateway-tls
               --from-file=tls.crt=tests/env/certs/${cert_prefix}-cert.pem
               --from-file=tls.key=tests/env/certs/${cert_prefix}-key.pem
@@ -408,7 +408,7 @@ spec:
                 address: "{{ captures.west.provider-gateway-ip }}:8443"
                 tls:
                   mode: Mutual
-                  serverName: provider-a.grid.internal
+                  serverName: west.grid.internal
             inferenceProviders:
               - name: vcr-west-provider
                 gridNetworkRef: grid-token-rate-limit
@@ -475,7 +475,7 @@ spec:
                 address: "{{ captures.central.provider-gateway-ip }}:8443"
                 tls:
                   mode: Mutual
-                  serverName: provider-b.grid.internal
+                  serverName: central.grid.internal
             inferenceProviders:
               - name: vcr-central-provider
                 gridNetworkRef: grid-token-rate-limit
@@ -542,7 +542,7 @@ spec:
                 address: "{{ captures.east.provider-gateway-ip }}:8443"
                 tls:
                   mode: Mutual
-                  serverName: provider-c.grid.internal
+                  serverName: east.grid.internal
             inferenceProviders:
               - name: vcr-east-provider
                 gridNetworkRef: grid-token-rate-limit
@@ -654,7 +654,7 @@ spec:
           resource: deployment/valkey
           namespace: grid-system
           condition: available
-          timeout: "120s"
+          timeout: "300s"
 
     consumer-west-a:
       description: West consumer A using shared Valkey quota state

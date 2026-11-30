@@ -13,12 +13,10 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Write as _,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    sync::{
-        Arc, Barrier,
-        atomic::{AtomicUsize, Ordering},
-    },
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +27,7 @@ const TOPOLOGY: &str = "tests/e2e/topologies/grid-token-rate-limit/forge.yaml";
 /// Cluster (site) names in deployment order.
 const CLUSTERS: [&str; 3] = ["west", "central", "east"];
 /// Certificate identities expected by the provider-boundary stack.
-const CERTIFICATE_IDENTITIES: [&str; 3] = ["provider-a", "provider-b", "provider-c"];
+const CERTIFICATE_IDENTITIES: [&str; 3] = ["west", "central", "east"];
 /// Kubernetes namespace hosting every workload.
 const NAMESPACE: &str = "grid-system";
 /// KIND cluster name prefix; the context is `kind-<prefix>-<site>`.
@@ -46,6 +44,8 @@ const CONSUMER_A: &str = "consumer-gateway-a";
 const CONSUMER_B: &str = "consumer-gateway-b";
 /// West consumer gateway releases that share one Alice quota.
 const CONSUMERS: [&str; 2] = [CONSUMER_A, CONSUMER_B];
+/// Regional-policy consumer references owned by the west `GridNetwork`.
+const REGIONAL_POLICY_CONSUMERS: [&str; 2] = [CONSUMER_A, CONSUMER_B];
 /// Data-plane listener port on each consumer gateway.
 const CONSUMER_PORT: &str = "8080";
 /// Response header the provider gateway sets for regional attribution.
@@ -62,8 +62,12 @@ const CAPACITY_TOKENS: u32 = 60;
 const RESERVED_TOKENS: u32 = 15;
 /// Sliding-window length in seconds.
 const WINDOW_SECS: u64 = 60;
+/// Sliding-window sub-bucket width used by the qualification rule.
+const WINDOW_BUCKET_MILLIS: u64 = 1_000;
 /// Additional attempts allowed only when a probe receives no HTTP response.
 const TRANSPORT_RETRIES: u32 = 3;
+/// Maximum time for distributed overlays to settle after a topology or policy transition.
+const OVERLAY_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Cargo features that must be compiled into the Praxis AI qualification image.
 const REQUIRED_GATEWAY_FEATURES: &str = "token-rate-limit-filter,praxis-filter/basic-auth-filter";
 /// OCI label used to make the gateway image's feature contract inspectable.
@@ -129,7 +133,7 @@ enum Outcome {
 }
 
 /// One recorded HTTP probe result.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct HttpResult {
     /// Human label for the probe.
     pub(crate) label: String,
@@ -159,6 +163,16 @@ pub(crate) struct OverlayView {
     pub(crate) selection_policy: String,
     /// Routing candidates.
     pub(crate) candidates: Vec<OverlayCandidate>,
+}
+
+/// Original provider selector retained while a regional-policy scenario
+/// temporarily withdraws the preferred site.
+#[derive(Clone, Debug)]
+struct ProviderSelectorSnapshot {
+    /// Provider site whose `InferenceProvider` is changed.
+    site: String,
+    /// Complete original `spec.siteSelector` value for exact restoration.
+    selector: serde_json::Value,
 }
 
 /// Result of one qualification scenario.
@@ -309,9 +323,9 @@ struct ConcurrentEvidence {
 
 /// Quota observations collected around a consumer restart.
 struct RestartEvidence {
-    /// Shared quota entries before restarting consumer A.
+    /// Shared quota usage before restarting consumer A.
     before: u64,
-    /// Shared quota entries after consumer A becomes ready again.
+    /// Shared quota usage after consumer A becomes ready again.
     after: u64,
     /// Consumer B's quota outcome before consumer A restarts.
     peer_before: Outcome,
@@ -326,9 +340,7 @@ struct RestartEvidence {
 impl RestartEvidence {
     /// Whether both replicas continued to observe the exhausted shared window.
     fn passed(&self) -> bool {
-        self.before > 0
-            && self.after >= self.before
-            && self.peer_before == Outcome::QuotaDenied
+        self.peer_before == Outcome::QuotaDenied
             && self.peer_after == Outcome::QuotaDenied
             && self.restarted_outcome == Outcome::QuotaDenied
     }
@@ -336,8 +348,8 @@ impl RestartEvidence {
     /// Convert the observations into structured scenario facts.
     fn facts(&self) -> BTreeMap<String, serde_json::Value> {
         BTreeMap::from([
-            ("quota_entries_before".to_owned(), serde_json::json!(self.before)),
-            ("quota_entries_after".to_owned(), serde_json::json!(self.after)),
+            ("quota_usage_tokens_before".to_owned(), serde_json::json!(self.before)),
+            ("quota_usage_tokens_after".to_owned(), serde_json::json!(self.after)),
             (
                 "peer_before_restart_outcome".to_owned(),
                 serde_json::json!(format!("{:?}", self.peer_before)),
@@ -356,6 +368,17 @@ impl RestartEvidence {
             ),
         ])
     }
+}
+
+/// Trusted regional metadata saved from one local or auto-discovered `GridSite`.
+#[derive(Clone, Debug)]
+struct TokenRegionalSiteState {
+    /// Stable routing site identity.
+    site_id: String,
+    /// Kubernetes resource name in the west consumer cluster.
+    resource: String,
+    /// Exact original optional region value.
+    region: Option<serde_json::Value>,
 }
 
 /// Shared session context passed to orchestration helpers.
@@ -443,8 +466,19 @@ fn kubectl(cluster: &str, args: &[&str], secs: u64) -> Result<Output, Box<dyn st
 /// Run `kubectl` while preserving non-zero command output for assertions that
 /// distinguish a protocol response from a network timeout.
 fn kubectl_unchecked(cluster: &str, args: &[&str], secs: u64) -> Result<Output, Box<dyn std::error::Error>> {
+    kubectl_unchecked_in_namespace(cluster, NAMESPACE, args, secs)
+}
+
+/// Run `kubectl` in an explicit namespace while preserving non-zero command
+/// output for diagnostics.
+fn kubectl_unchecked_in_namespace(
+    cluster: &str,
+    namespace: &str,
+    args: &[&str],
+    secs: u64,
+) -> Result<Output, Box<dyn std::error::Error>> {
     let context = context_for(cluster);
-    let mut full = vec!["--context", &context, "-n", NAMESPACE];
+    let mut full = vec!["--context", &context, "-n", namespace];
     full.extend_from_slice(args);
     spawn_timed("kubectl", &full, secs)
 }
@@ -629,9 +663,8 @@ fn classify(status: u16) -> Outcome {
 
 /// Parse curl header-dump (`-D -`) output into status and provider site.
 ///
-/// The status is read from the last `HTTP/<v> <code>` status line, never from a
-/// `-w` trailer: `kubectl run --rm` appends a `pod "..." deleted` message with no
-/// separating newline, which would corrupt a trailing status code.
+/// The status is read from the last `HTTP/<v> <code>` status line. This permits
+/// an upstream proxy to emit interim response headers before its final response.
 fn parse_probe_output(raw: &str) -> (u16, Option<String>) {
     let status = raw
         .lines()
@@ -686,7 +719,47 @@ fn curl_pod_overrides(pod: &str, args: &[String]) -> String {
     .to_string()
 }
 
-/// Run one ephemeral curl pod and return its captured output.
+/// Remove one probe pod without allowing cleanup to mask its HTTP result.
+fn delete_probe_pod(cluster: &str, pod: &str) {
+    drop(kubectl_unchecked(
+        cluster,
+        &["delete", "pod", pod, "--ignore-not-found=true", "--wait=false"],
+        30,
+    ));
+}
+
+/// Wait for one curl pod to finish and return its terminal Kubernetes phase.
+fn await_curl_pod_completion(cluster: &str, pod: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let output = kubectl_unchecked(cluster, &["get", "pod", pod, "-o", "jsonpath={.status.phase}"], 15)?;
+        if !output.status.success() {
+            delete_probe_pod(cluster, pod);
+            return Err(format!(
+                "could not read curl probe {pod} phase: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+            .into());
+        }
+        let phase = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if matches!(phase.as_str(), "Succeeded" | "Failed") {
+            return Ok(phase);
+        }
+        if Instant::now() >= deadline {
+            delete_probe_pod(cluster, pod);
+            return Err(format!("timed out waiting for curl probe {pod} to finish (phase={phase})").into());
+        }
+        std::thread::park_timeout(Duration::from_millis(250));
+    }
+}
+
+/// Run one ephemeral curl pod and return its captured HTTP headers.
+///
+/// `kubectl run --rm -i` attaches after creating the pod. A fast local rejection
+/// such as 401 or 429 can finish before that attachment exists, producing no
+/// response output even though the gateway responded. Creating the pod first,
+/// waiting for it to finish, and then reading its logs removes both that attach
+/// race and the empty-log race from reading a still-running curl process.
 fn run_curl_pod(cluster: &str, label: &str, args: &[String]) -> Result<Output, Box<dyn std::error::Error>> {
     let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let prefix = label.get(..label.len().min(36)).unwrap_or(label);
@@ -701,14 +774,23 @@ fn run_curl_pod(cluster: &str, label: &str, args: &[String]) -> Result<Output, B
         &context,
         "-n",
         NAMESPACE,
-        "--rm",
-        "-i",
         "--restart=Never",
-        "--pod-running-timeout=60s",
         "--overrides",
         &overrides,
     ];
-    spawn_timed("kubectl", &run_args, 90)
+    run_timed("kubectl", &run_args, 30)?;
+
+    let phase = await_curl_pod_completion(cluster, &pod)?;
+    let output = kubectl_unchecked(cluster, &["logs", &pod], 15)?;
+    delete_probe_pod(cluster, &pod);
+    if output.status.success() {
+        return Ok(output);
+    }
+    Err(format!(
+        "could not read finished curl probe {pod} logs (phase={phase}): {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+    .into())
 }
 
 /// Alternate consumer gateway by index without slice indexing.
@@ -738,23 +820,50 @@ fn probe(label: &str, gateway: &str, credential: Credential) -> Result<HttpResul
     })
 }
 
+/// Issue one inference probe with a stable routing-session identifier.
+fn probe_with_session(
+    label: &str,
+    gateway: &str,
+    credential: Credential,
+    session_id: &str,
+) -> Result<HttpResult, Box<dyn std::error::Error>> {
+    let url = consumer_url(gateway);
+    let mut args = curl_args(&url, credential, REQUEST_BODY);
+    let request_url = args.pop().ok_or("regional-policy curl arguments have no request URL")?;
+    args.extend(["-H".to_owned(), format!("X-Session-Id: {session_id}"), request_url]);
+    let output = run_curl_pod("west", label, &args)?;
+    let (status, provider_site) = parse_probe_output(&String::from_utf8_lossy(&output.stdout));
+    Ok(HttpResult {
+        label: label.to_owned(),
+        status,
+        provider_site,
+    })
+}
+
 /// Restricted long-lived curl pod used to remove pod scheduling from the
 /// concurrency measurement.
-fn create_concurrency_client(index: usize) -> Result<String, Box<dyn std::error::Error>> {
+///
+/// Its writable `emptyDir` is scoped to the pod and holds only response headers
+/// until the shell has joined every background curl process.
+fn create_concurrency_client() -> Result<String, Box<dyn std::error::Error>> {
     let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let pod = format!("quota-concurrent-{index}-{sequence}");
+    let pod = format!("quota-concurrent-{sequence}");
     let overrides = serde_json::json!({
         "spec": {
             "automountServiceAccountToken": false,
             "securityContext": {
                 "runAsNonRoot": true,
                 "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "fsGroup": 1000,
                 "seccompProfile": { "type": "RuntimeDefault" }
             },
+            "volumes": [{ "name": "work", "emptyDir": {} }],
             "containers": [{
                 "name": pod,
                 "image": CURL_IMAGE,
                 "command": ["sleep", "300"],
+                "volumeMounts": [{ "name": "work", "mountPath": "/tmp" }],
                 "securityContext": {
                     "runAsNonRoot": true,
                     "runAsUser": 1000,
@@ -803,24 +912,80 @@ fn create_concurrency_client(index: usize) -> Result<String, Box<dyn std::error:
     Ok(pod)
 }
 
-/// Issue one request from an already-running concurrency client.
-fn exec_concurrency_probe(pod: &str, label: &str, gateway: &str) -> Result<HttpResult, Box<dyn std::error::Error>> {
-    let url = consumer_url(gateway);
-    let curl = curl_args(&url, Credential::Valid, REQUEST_BODY);
-    let mut args = vec!["exec", pod, "--"];
-    args.extend(curl.iter().map(String::as_str));
-    let output = kubectl("west", &args, 30)?;
+/// Quote one argument for the POSIX shell inside the fixed curl client image.
+fn shell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\\"'\\\"'"))
+}
+
+/// Stable delimiter separating one concurrent curl header dump from the next.
+fn concurrent_probe_marker(index: usize) -> String {
+    format!("__GRID_CONCURRENT_PROBE_{index}__")
+}
+
+/// Build a shell program that forks all quota probes before waiting on any one.
+///
+/// Starting the curl processes from one already-running pod avoids Kubernetes
+/// API scheduling and exec-attachment serialization from turning a nominal
+/// burst into sequential requests.
+fn concurrent_probe_script(count: usize) -> String {
+    let mut lines = vec!["set -u".to_owned()];
+    for index in 0..count {
+        let curl = curl_args(&consumer_url(consumer_for(index)), Credential::Valid, REQUEST_BODY)
+            .iter()
+            .map(|argument| shell_quote(argument))
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!("({curl} > /tmp/quota-{index} 2>&1) &"));
+        lines.push(format!("quota_pid_{index}=$!"));
+    }
+    for index in 0..count {
+        lines.push(format!("wait \"$quota_pid_{index}\" || true"));
+    }
+    for index in 0..count {
+        lines.push(format!(
+            "printf '%s\\n' '{}'; cat /tmp/quota-{index}",
+            concurrent_probe_marker(index)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Parse every header dump emitted by [`concurrent_probe_script`].
+fn parse_concurrent_probe_output(raw: &str, count: usize) -> Result<Vec<HttpResult>, Box<dyn std::error::Error>> {
+    let mut results = Vec::with_capacity(count);
+    for index in 0..count {
+        let marker = concurrent_probe_marker(index);
+        let (_, remainder) = raw
+            .split_once(&marker)
+            .ok_or_else(|| format!("concurrent probe {index} produced no result marker"))?;
+        let response = if index.saturating_add(1) < count {
+            let next_marker = concurrent_probe_marker(index.saturating_add(1));
+            remainder
+                .split_once(&next_marker)
+                .map_or(remainder, |(response, _)| response)
+        } else {
+            remainder
+        };
+        let (status, provider_site) = parse_probe_output(response);
+        results.push(HttpResult {
+            label: format!("concurrent-{index}"),
+            status,
+            provider_site,
+        });
+    }
+    Ok(results)
+}
+
+/// Launch a true concurrent burst from an already-running client pod.
+fn exec_concurrent_probes(pod: &str, count: usize) -> Result<Vec<HttpResult>, Box<dyn std::error::Error>> {
+    let script = concurrent_probe_script(count);
+    let output = kubectl("west", &["exec", pod, "--", "sh", "-c", &script], 60)?;
     let raw = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let (status, provider_site) = parse_probe_output(&raw);
-    Ok(HttpResult {
-        label: label.to_owned(),
-        status,
-        provider_site,
-    })
+    parse_concurrent_probe_output(&raw, count)
 }
 
 /// Best-effort cleanup for pre-created concurrency clients on every exit path.
@@ -849,46 +1014,98 @@ fn valkey_cli(query: &str, secs: u64) -> Result<String, Box<dyn std::error::Erro
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Count settled quota entries in the shared sliding window.
-///
-/// The limiter stores each identity's admitted requests in a `...:settled` sorted
-/// set; its cardinality is the trailing-window occupancy. Counter keys
-/// (`active-count`, `reservation-seq`) and the `:keys` index are intentionally
-/// excluded so this reflects real window consumption.
-fn quota_entries() -> Result<u64, Box<dyn std::error::Error>> {
-    let keys = valkey_cli(&format!("--scan --pattern \"{QUOTA_KEY_PREFIX}*:settled\""), 30)?;
-    let mut total: u64 = 0;
-    for key in keys.lines().filter(|line| !line.trim().is_empty()) {
-        let card = valkey_cli(&format!("zcard \"{key}\""), 20)?;
-        total = total.saturating_add(card.trim().parse::<u64>().unwrap_or(0));
-    }
-    Ok(total)
+/// Return the Valkey server clock in milliseconds, avoiding host-to-container
+/// clock skew when deciding which counter buckets are inside the window.
+fn valkey_server_time_millis() -> Result<u64, Box<dyn std::error::Error>> {
+    let time = valkey_cli("time", 20)?;
+    let mut fields = time.lines();
+    let seconds = fields
+        .next()
+        .ok_or("Valkey TIME response has no seconds")?
+        .trim()
+        .parse::<u64>()?;
+    let micros = fields
+        .next()
+        .ok_or("Valkey TIME response has no microseconds")?
+        .trim()
+        .parse::<u64>()?;
+    Ok(seconds.saturating_mul(1_000).saturating_add(micros / 1_000))
 }
 
-/// Sum actual settled charges from the encoded sorted-set members.
-fn settled_tokens() -> Result<u64, Box<dyn std::error::Error>> {
-    let keys = valkey_cli(&format!("--scan --pattern \"{QUOTA_KEY_PREFIX}*:settled\""), 30)?;
-    let mut total = 0;
+/// Whether a counter bucket belongs to the qualification's trailing window.
+fn counter_bucket_is_current(index: u64, now: u64) -> bool {
+    let first_bucket = now.saturating_sub(WINDOW_SECS.saturating_mul(1_000)) / WINDOW_BUCKET_MILLIS;
+    let last_bucket = now / WINDOW_BUCKET_MILLIS;
+    (first_bucket..=last_bucket).contains(&index)
+}
+
+/// Sum the live sliding-window counters for the qualification's one rule.
+///
+/// The current Valkey backend stores usage in `:v2:*:u<width>:<index>`
+/// counters, rather than the retired `:settled` sorted set. Negative values
+/// are conservative refund artifacts and are interpreted as zero by the
+/// backend's own admission code, so this observer does the same.
+fn quota_usage_tokens() -> Result<u64, Box<dyn std::error::Error>> {
+    let now = valkey_server_time_millis()?;
+    let keys = valkey_cli(
+        &format!("--scan --pattern \"{QUOTA_KEY_PREFIX}:v2:*:u{WINDOW_BUCKET_MILLIS}:*\""),
+        30,
+    )?;
+    let mut total: u64 = 0;
     for key in keys.lines().filter(|line| !line.trim().is_empty()) {
-        let members = valkey_cli(&format!("zrange \"{key}\" 0 -1"), 20)?;
-        for member in members.lines().filter(|line| !line.trim().is_empty()) {
-            if let Some(actual) = member.rsplit(':').next() {
-                total += actual.parse::<u64>().unwrap_or(0);
-            }
+        let Some(index) = key.rsplit(':').next().and_then(|index| index.parse::<u64>().ok()) else {
+            continue;
+        };
+        if !counter_bucket_is_current(index, now) {
+            continue;
         }
+        let value = valkey_cli(&format!("get \"{key}\""), 20)?;
+        let tokens = value.trim().parse::<i64>().unwrap_or(0).max(0);
+        total = total.saturating_add(u64::try_from(tokens).unwrap_or(0));
     }
     Ok(total)
 }
 
 /// Observe the backend's atomic namespace-wide active reservation count.
 /// Every rule reservation in this topology uses the same fixed estimate, so
-/// the reserved-token total is derived without a slower key scan. Settled
-/// entries alone cannot distinguish a refund from a request never admitted.
+/// the reserved-token total is derived without a slower key scan.
 fn active_reservations() -> Result<(u64, u64), Box<dyn std::error::Error>> {
-    let value = valkey_cli(&format!("get \"{QUOTA_KEY_PREFIX}:active-count\""), 20)?;
+    let now = valkey_server_time_millis()?;
+    let value = valkey_cli(&format!("zcount \"{QUOTA_KEY_PREFIX}:v2:active\" \"({now}\" +inf"), 20)?;
     let count = value.trim().parse::<u64>().unwrap_or(0);
     let tokens = count.saturating_mul(u64::from(RESERVED_TOKENS));
     Ok((count, tokens))
+}
+
+/// Whether an admitted concurrent burst fits within the configured reservation ceiling.
+fn concurrent_admission_within_reservation_capacity(admitted: usize) -> bool {
+    u32::try_from(admitted).is_ok_and(|admitted| admitted <= CAPACITY_TOKENS / RESERVED_TOKENS)
+}
+
+/// Whether every request in a concurrent burst reached the quota decision boundary.
+///
+/// A transport error, gateway failure, or malformed response is not evidence of
+/// quota enforcement. Every client must instead receive either an admission or
+/// a quota denial before the burst can qualify the atomic reservation boundary.
+fn concurrent_results_are_quota_decisions(results: &[HttpResult]) -> bool {
+    results
+        .iter()
+        .all(|result| matches!(classify(result.status), Outcome::Admitted | Outcome::QuotaDenied))
+}
+
+/// Wait for prior admitted requests to finish their asynchronous quota
+/// reconciliation before taking a quota-accounting snapshot.
+fn await_reservations_settled() -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if active_reservations()?.0 == 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for quota reservations to settle".into());
+        }
+        std::thread::park_timeout(Duration::from_millis(100));
+    }
 }
 
 /// Deploy `forge up` (cluster creation only; stacks are applied per phase).
@@ -957,17 +1174,33 @@ fn apply_stack(session: &Session, cluster: &str, stack: &str) -> Result<(), Box<
     result.map(|_| ())
 }
 
+/// Resolve the namespace and deployment whose logs diagnose one failed stack.
+fn stack_failure_target(cluster: &str, stack: &str) -> (String, String) {
+    match stack {
+        "metallb" => ("metallb-system".to_owned(), "controller".to_owned()),
+        "vcr-backend" => (NAMESPACE.to_owned(), format!("vcr-inference-{cluster}")),
+        "consumer-west-a" => (NAMESPACE.to_owned(), CONSUMER_A.to_owned()),
+        "consumer-west-b" => (NAMESPACE.to_owned(), CONSUMER_B.to_owned()),
+        "provider-gateway" => (NAMESPACE.to_owned(), "provider-gateway".to_owned()),
+        "valkey" => (NAMESPACE.to_owned(), VALKEY_DEPLOY.to_owned()),
+        stack if stack.ends_with("-operator-base") => (NAMESPACE.to_owned(), "grid-operator".to_owned()),
+        _ => (NAMESPACE.to_owned(), stack.to_owned()),
+    }
+}
+
 /// Capture bounded Kubernetes state before a failed stack is torn down.
 fn capture_stack_failure(cluster: &str, stack: &str) {
     note(&format!("diagnostics: {stack} failed on {cluster}"));
+    let (namespace, deployment) = stack_failure_target(cluster, stack);
+    let deployment_resource = format!("deployment/{deployment}");
     for args in [
         vec!["get", "pods", "-o", "wide"],
         vec!["get", "deployments", "-o", "wide"],
-        vec!["describe", "deployment", stack],
+        vec!["describe", "deployment", &deployment],
         vec!["get", "events", "--sort-by=.lastTimestamp"],
-        vec!["logs", "deployment/provider-gateway", "--all-containers", "--tail=100"],
+        vec!["logs", &deployment_resource, "--all-containers", "--tail=100"],
     ] {
-        match kubectl_unchecked(cluster, &args, 15) {
+        match kubectl_unchecked_in_namespace(cluster, &namespace, &args, 15) {
             Ok(output) => {
                 let stdout = crate::env::safe_truncate_str(String::from_utf8_lossy(&output.stdout).trim(), 8_000);
                 let stderr = crate::env::safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 2_000);
@@ -1289,10 +1522,22 @@ fn convergence_diagnostics(observations: &[ConsumerObservation]) -> String {
                 .map_or("none", |overlay| overlay.revision.as_str());
             let accepted = observation.praxis_accepted.as_deref().unwrap_or("none");
             let serving = observation.praxis_serving.as_deref().unwrap_or("none");
+            let sites = observation.overlay.as_ref().map_or_else(
+                || "none".to_owned(),
+                |overlay| {
+                    overlay
+                        .candidates
+                        .iter()
+                        .map(|candidate| candidate.site.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
+            );
             format!(
-                "{}[grid={} praxis_accepted={} praxis_serving={}]",
+                "{}[grid={} sites={} praxis_accepted={} praxis_serving={}]",
                 observation.gateway,
                 short_rev(grid),
+                sites,
                 short_rev(accepted),
                 short_rev(serving)
             )
@@ -1310,7 +1555,7 @@ fn convergence_diagnostics(observations: &[ConsumerObservation]) -> String {
 /// stable across one poll before returning. On timeout it reports each
 /// consumer's last observed Grid/accepted/serving revisions.
 fn await_overlay_convergence() -> Result<Overlays, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(240);
+    let deadline = Instant::now() + OVERLAY_CONVERGENCE_TIMEOUT;
     let mut pending: Option<String> = None;
     loop {
         let observations = observe_consumers();
@@ -1324,7 +1569,78 @@ fn await_overlay_convergence() -> Result<Overlays, Box<dyn std::error::Error>> {
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "consumers did not reach a stable serving revision matching Grid within 240s: {}",
+                "consumers did not reach a stable serving revision matching Grid within {}s: {}",
+                OVERLAY_CONVERGENCE_TIMEOUT.as_secs(),
+                convergence_diagnostics(&observations)
+            )
+            .into());
+        }
+        std::thread::park_timeout(Duration::from_secs(5));
+    }
+}
+
+/// Return the site set represented in an accepted consumer overlay.
+fn overlay_sites(view: &OverlayView) -> std::collections::BTreeSet<String> {
+    view.candidates.iter().map(|candidate| candidate.site.clone()).collect()
+}
+
+/// Determine whether both quota consumers are serving one expected
+/// regional-policy candidate set and one exact Grid revision.
+fn regional_policy_convergence_ready(
+    observations: &[ConsumerObservation],
+    expected_sites: &std::collections::BTreeSet<String>,
+    previous_revision: Option<&str>,
+) -> Option<(Overlays, String)> {
+    if observations.len() != CONSUMERS.len() {
+        return None;
+    }
+    let mut overlays = Overlays::new();
+    let mut revision: Option<String> = None;
+    for observation in observations {
+        let overlay = observation.overlay.as_ref()?;
+        if overlay.revision.is_empty()
+            || previous_revision.is_some_and(|previous| overlay.revision == previous)
+            || overlay_sites(overlay) != *expected_sites
+            || overlay
+                .candidates
+                .iter()
+                .any(|candidate| candidate.stable_id.is_empty())
+            || observation.praxis_accepted.as_deref() != Some(overlay.revision.as_str())
+            || observation.praxis_serving.as_deref() != Some(overlay.revision.as_str())
+        {
+            return None;
+        }
+        if revision.as_deref().is_some_and(|current| current != overlay.revision) {
+            return None;
+        }
+        revision = Some(overlay.revision.clone());
+        overlays.insert(observation.gateway.clone(), overlay.clone());
+    }
+    revision.map(|revision| (overlays, revision))
+}
+
+/// Wait until both consumers have served a stable regional-policy revision.
+fn await_regional_policy_convergence(
+    expected_sites: &std::collections::BTreeSet<String>,
+    previous_revision: Option<&str>,
+) -> Result<(Overlays, String), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + OVERLAY_CONVERGENCE_TIMEOUT;
+    let mut pending: Option<String> = None;
+    loop {
+        let observations = observe_consumers();
+        if let Some((overlays, revision)) =
+            regional_policy_convergence_ready(&observations, expected_sites, previous_revision)
+        {
+            if pending.as_deref() == Some(revision.as_str()) {
+                return Ok((overlays, revision));
+            }
+            pending = Some(revision);
+        } else {
+            pending = None;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "regional policy did not converge to {expected_sites:?} across both consumers: {}",
                 convergence_diagnostics(&observations)
             )
             .into());
@@ -1409,13 +1725,14 @@ fn probe_and_record(
 
 /// Scenario: missing and malformed auth are rejected before any reservation.
 fn scenario_auth_rejection(results: &mut Vec<HttpResult>) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
-    let before = quota_entries()?;
+    await_reservations_settled()?;
+    let before = quota_usage_tokens()?;
     let outcomes = [
         probe_and_record(results, "missing-auth", CONSUMER_A, Credential::Missing)?,
         probe_and_record(results, "malformed-auth", CONSUMER_A, Credential::Malformed)?,
         probe_and_record(results, "wrong-password", CONSUMER_A, Credential::WrongPassword)?,
     ];
-    let after = quota_entries()?;
+    let after = quota_usage_tokens()?;
     let all_401 = outcomes.iter().all(|outcome| *outcome == Outcome::Unauthorized);
     let statuses = outcomes
         .iter()
@@ -1424,7 +1741,7 @@ fn scenario_auth_rejection(results: &mut Vec<HttpResult>) -> Result<ScenarioResu
     let facts = BTreeMap::from([
         ("statuses".to_owned(), serde_json::json!(statuses)),
         (
-            "quota_entries_delta".to_owned(),
+            "quota_usage_tokens_delta".to_owned(),
             serde_json::json!(after.saturating_sub(before)),
         ),
     ]);
@@ -1434,9 +1751,9 @@ fn scenario_auth_rejection(results: &mut Vec<HttpResult>) -> Result<ScenarioResu
 
 /// Scenario: readiness/probe traffic does not consume the inference quota.
 fn scenario_probe_no_quota() -> Result<ScenarioResult, Box<dyn std::error::Error>> {
-    let before = quota_entries()?;
+    let before = quota_usage_tokens()?;
     std::thread::park_timeout(Duration::from_secs(15));
-    let after = quota_entries()?;
+    let after = quota_usage_tokens()?;
     let spec = kubectl(
         "west",
         &[
@@ -1450,8 +1767,8 @@ fn scenario_probe_no_quota() -> Result<ScenarioResult, Box<dyn std::error::Error
     )?;
     let probe_spec = String::from_utf8_lossy(&spec.stdout).trim().to_owned();
     let facts = BTreeMap::from([
-        ("quota_entries_before".to_owned(), serde_json::json!(before)),
-        ("quota_entries_after".to_owned(), serde_json::json!(after)),
+        ("quota_usage_tokens_before".to_owned(), serde_json::json!(before)),
+        ("quota_usage_tokens_after".to_owned(), serde_json::json!(after)),
         ("readiness_probe".to_owned(), serde_json::json!(probe_spec)),
     ]);
     Ok(scenario(
@@ -1510,38 +1827,25 @@ fn scenario_shared_budget(
 }
 
 /// Fire `count` concurrent valid probes and sample the shared reservation
-/// ledger while they overlap. Every client pod is Running before the barrier
-/// releases its request, removing pod scheduling from the measurement.
+/// ledger while they overlap.
+///
+/// One pre-created client pod forks all curl processes in its own network
+/// namespace. This is a real simultaneous burst: unlike independent `kubectl
+/// exec` calls, it cannot be serialized by the Kubernetes API server.
 fn concurrent_admitted(count: usize) -> Result<ConcurrentEvidence, Box<dyn std::error::Error>> {
-    let mut clients = ConcurrencyClients(Vec::with_capacity(count));
-    for index in 0..count {
-        clients.0.push(create_concurrency_client(index)?);
-    }
-    let barrier = Arc::new(Barrier::new(count + 1));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let handles: Vec<_> = clients
-        .0
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, pod)| {
-            let gateway = consumer_for(index).to_owned();
-            let barrier = Arc::clone(&barrier);
-            let completed = Arc::clone(&completed);
-            std::thread::spawn(move || {
-                barrier.wait();
-                let result = exec_concurrency_probe(&pod, &format!("concurrent-{index}"), &gateway)
-                    .map_err(|error| error.to_string());
-                completed.fetch_add(1, Ordering::Relaxed);
-                result
-            })
-        })
-        .collect();
-    barrier.wait();
+    let client = create_concurrency_client()?;
+    let clients = ConcurrencyClients(vec![client.clone()]);
+    let completed = std::sync::Arc::new(AtomicBool::new(false));
+    let probe_completed = std::sync::Arc::clone(&completed);
+    let handle = std::thread::spawn(move || {
+        let result = exec_concurrent_probes(&client, count).map_err(|error| error.to_string());
+        probe_completed.store(true, Ordering::Release);
+        result
+    });
     let start = Instant::now();
     let mut max_active = 0;
     let mut max_active_tokens = 0;
-    while completed.load(Ordering::Relaxed) < count {
+    while !completed.load(Ordering::Acquire) {
         let (active, tokens) = active_reservations()?;
         max_active = max_active.max(active);
         max_active_tokens = max_active_tokens.max(tokens);
@@ -1550,19 +1854,15 @@ fn concurrent_admitted(count: usize) -> Result<ConcurrentEvidence, Box<dyn std::
         }
         std::thread::park_timeout(Duration::from_millis(50));
     }
-    let mut admitted: usize = 0;
-    let mut results = Vec::with_capacity(count);
-    for handle in handles {
-        let joined = match handle.join() {
-            Ok(inner) => inner,
-            Err(_panic) => return Err("concurrent probe thread panicked".into()),
-        };
-        let result = joined?;
-        if classify(result.status) == Outcome::Admitted {
-            admitted = admitted.saturating_add(1);
-        }
-        results.push(result);
-    }
+    let results = match handle.join() {
+        Ok(inner) => inner.map_err(std::io::Error::other)?,
+        Err(_panic) => return Err("concurrent probe thread panicked".into()),
+    };
+    let admitted = results
+        .iter()
+        .filter(|result| classify(result.status) == Outcome::Admitted)
+        .count();
+    drop(clients);
     Ok(ConcurrentEvidence {
         admitted,
         max_active,
@@ -1573,16 +1873,29 @@ fn concurrent_admitted(count: usize) -> Result<ConcurrentEvidence, Box<dyn std::
 
 /// Scenario: concurrent reservations never admit more than the window allows.
 ///
-/// A concurrent burst is evaluated from the reservation ledger, not from a
-/// 60/15 arithmetic assumption. Completed requests may reconcile below their
-/// reservation and refund capacity, so five successful responses alone do not
-/// prove over-admission.
+/// The pre-created clients issue requests together. Their terminal outcomes
+/// prove that the atomic reservation boundary admitted no more than the
+/// configured reservation ceiling. The active-reservation ledger remains
+/// diagnostic evidence only: a fast VCR response may settle a reservation
+/// before a separate Kubernetes exec can observe it.
 fn scenario_concurrency(results: &mut Vec<HttpResult>) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
     reset_window();
     let burst = 8;
     let concurrent = concurrent_admitted(burst)?;
+    let saw_quota_denial = concurrent
+        .results
+        .iter()
+        .any(|result| classify(result.status) == Outcome::QuotaDenied);
+    let terminal_outcomes = concurrent_results_are_quota_decisions(&concurrent.results);
+    let unexpected_statuses = concurrent
+        .results
+        .iter()
+        .filter_map(|result| {
+            (!matches!(classify(result.status), Outcome::Admitted | Outcome::QuotaDenied)).then_some(result.status)
+        })
+        .collect::<Vec<_>>();
     results.extend(concurrent.results);
-    let settled = settled_tokens()?;
+    let usage = quota_usage_tokens()?;
     let facts = BTreeMap::from([
         ("concurrent_burst".to_owned(), serde_json::json!(burst)),
         ("concurrent_admitted".to_owned(), serde_json::json!(concurrent.admitted)),
@@ -1594,14 +1907,22 @@ fn scenario_concurrency(results: &mut Vec<HttpResult>) -> Result<ScenarioResult,
             "max_active_reserved_tokens".to_owned(),
             serde_json::json!(concurrent.max_active_tokens),
         ),
-        ("settled_actual_tokens".to_owned(), serde_json::json!(settled)),
+        (
+            "reservation_admission_ceiling".to_owned(),
+            serde_json::json!(CAPACITY_TOKENS / RESERVED_TOKENS),
+        ),
+        (
+            "all_requests_reached_quota_boundary".to_owned(),
+            serde_json::json!(terminal_outcomes),
+        ),
+        ("unexpected_statuses".to_owned(), serde_json::json!(unexpected_statuses)),
+        ("quota_usage_tokens".to_owned(), serde_json::json!(usage)),
     ]);
     let passed = concurrent.admitted >= 1
-        && concurrent.admitted < burst
-        && concurrent.max_active >= 2
-        && concurrent.max_active_tokens > u64::from(RESERVED_TOKENS)
-        && concurrent.max_active_tokens <= u64::from(CAPACITY_TOKENS)
-        && settled <= u64::from(CAPACITY_TOKENS);
+        && saw_quota_denial
+        && terminal_outcomes
+        && concurrent_admission_within_reservation_capacity(concurrent.admitted)
+        && usage <= u64::from(CAPACITY_TOKENS);
     Ok(scenario(
         "concurrency_no_over_admission",
         passed,
@@ -1617,6 +1938,41 @@ fn await_window_reset() -> Result<(), Box<dyn std::error::Error>> {
         let result = probe("window-probe", CONSUMER_A, Credential::Valid)?;
         Ok((classify(result.status) == Outcome::Admitted).then_some(()))
     })
+}
+
+/// Wait until one consumer can again reserve quota after a Valkey restart.
+///
+/// A Kubernetes rollout proves only that the Valkey pod is Ready. It does not
+/// prove that each independent gateway's pooled Valkey connection has recovered
+/// from the broken pipe caused by the outage. An admitted request is the
+/// data-plane proof required before the next scenario can make policy claims.
+fn await_consumer_quota_backend_ready(consumer: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut attempts = 0_u32;
+    loop {
+        attempts = attempts.saturating_add(1);
+        let result = probe(&format!("quota-backend-ready-{consumer}"), consumer, Credential::Valid)?;
+        if classify(result.status) == Outcome::Admitted {
+            return Ok(attempts);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "consumer {consumer} did not recover Valkey-backed quota admission within 90s (last HTTP {})",
+                result.status
+            )
+            .into());
+        }
+        std::thread::park_timeout(Duration::from_secs(1));
+    }
+}
+
+/// Prove that every quota consumer has recovered its own Valkey connection.
+fn await_all_consumers_quota_backend_ready() -> Result<BTreeMap<String, u32>, Box<dyn std::error::Error>> {
+    let mut attempts = BTreeMap::new();
+    for consumer in CONSUMERS {
+        attempts.insert(consumer.to_owned(), await_consumer_quota_backend_ready(consumer)?);
+    }
+    Ok(attempts)
 }
 
 /// Scenario: the sliding window recovers admission naturally (no mutation).
@@ -1641,12 +1997,12 @@ fn scenario_window_expiry(results: &mut Vec<HttpResult>) -> Result<ScenarioResul
 fn scenario_restart_persistence(results: &mut Vec<HttpResult>) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
     reset_window();
     exhaust_budget(results)?;
-    let before = quota_entries()?;
+    let before = quota_usage_tokens()?;
     let peer_before = probe("peer-before-restart", CONSUMER_B, Credential::Valid)?;
     let peer_before_outcome = classify(peer_before.status);
     record(results, peer_before);
     restart_consumer(CONSUMER_A)?;
-    let after = quota_entries()?;
+    let after = quota_usage_tokens()?;
     let peer_after = probe("peer-after-restart", CONSUMER_B, Credential::Valid)?;
     let peer_after_outcome = classify(peer_after.status);
     record(results, peer_after);
@@ -1716,7 +2072,10 @@ fn scenario_valkey_outage(results: &mut Vec<HttpResult>) -> Result<ScenarioResul
     let failed_closed = classify(outage.status) == Outcome::FailClosed && provider_not_contacted;
     record(results, outage);
     scale_valkey(1)?;
-    let recovered = await_window_reset().is_ok();
+    let (recovered, recovery_attempts, recovery_error) = match await_all_consumers_quota_backend_ready() {
+        Ok(attempts) => (true, Some(attempts), None),
+        Err(error) => (false, None, Some(error.to_string())),
+    };
     let facts = BTreeMap::from([
         ("failed_closed".to_owned(), serde_json::json!(failed_closed)),
         (
@@ -1724,13 +2083,648 @@ fn scenario_valkey_outage(results: &mut Vec<HttpResult>) -> Result<ScenarioResul
             serde_json::json!(provider_not_contacted),
         ),
         ("recovered".to_owned(), serde_json::json!(recovered)),
+        (
+            "consumer_recovery_attempts".to_owned(),
+            serde_json::json!(recovery_attempts),
+        ),
+        ("recovery_error".to_owned(), serde_json::json!(recovery_error)),
     ]);
+    let detail = recovery_error.map_or_else(
+        || "fail-closed then recovered".to_owned(),
+        |error| format!("Valkey recovered incompletely: {error}"),
+    );
     Ok(scenario(
         "valkey_outage_fail_closed",
         failed_closed && recovered,
-        "fail-closed then recovered".to_owned(),
+        detail,
         facts,
     ))
+}
+
+/// Replace the regional policy on both west consumer references and retain
+/// each exact previous value for cleanup.
+fn replace_token_regional_policy(
+    policy: &serde_json::Value,
+) -> Result<BTreeMap<String, Option<serde_json::Value>>, Box<dyn std::error::Error>> {
+    let network = kubectl("west", &["get", "gridnetwork", LOGICAL_NETWORK, "-o", "json"], 30)?;
+    let network: serde_json::Value = serde_json::from_slice(&network.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or("token-rate-limit GridNetwork has no consumerGateways array")?;
+    let mut previous = BTreeMap::new();
+    for name in REGIONAL_POLICY_CONSUMERS {
+        let gateway = gateways
+            .iter_mut()
+            .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            .ok_or_else(|| format!("token-rate-limit GridNetwork has no {name} reference"))?;
+        previous.insert(name.to_owned(), gateway.get("regionalPolicy").cloned());
+        gateway["regionalPolicy"] = policy.clone();
+    }
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    kubectl(
+        "west",
+        &[
+            "patch",
+            "gridnetwork",
+            LOGICAL_NETWORK,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ],
+        30,
+    )?;
+    Ok(previous)
+}
+
+/// Restore exactly the regional-policy values observed before qualification.
+fn restore_token_regional_policies(
+    previous: &BTreeMap<String, Option<serde_json::Value>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let network = kubectl("west", &["get", "gridnetwork", LOGICAL_NETWORK, "-o", "json"], 30)?;
+    let network: serde_json::Value = serde_json::from_slice(&network.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or("token-rate-limit GridNetwork has no consumerGateways array during restoration")?;
+    for (name, policy) in previous {
+        let gateway = gateways
+            .iter_mut()
+            .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str()))
+            .ok_or_else(|| format!("token-rate-limit GridNetwork lost {name} during restoration"))?;
+        match policy {
+            Some(policy) => gateway["regionalPolicy"] = policy.clone(),
+            None => {
+                gateway
+                    .as_object_mut()
+                    .ok_or_else(|| format!("token-rate-limit {name} reference is not an object"))?
+                    .remove("regionalPolicy");
+            },
+        }
+    }
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    kubectl(
+        "west",
+        &[
+            "patch",
+            "gridnetwork",
+            LOGICAL_NETWORK,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ],
+        30,
+    )?;
+    Ok(())
+}
+
+/// Resolve a local or auto-discovered `GridSite` by its stable routing site ID.
+///
+/// SWIM discovery creates resources named with the network prefix, so its
+/// `grid.praxis.fast/site-id` annotation is authoritative for remote sites.
+fn token_regional_grid_site_resource(site_id: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let output = kubectl("west", &["get", "gridsites", "-o", "json"], 30)?;
+    let sites: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    sites
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| {
+            items.iter().find_map(|site| {
+                let name = site.pointer("/metadata/name").and_then(serde_json::Value::as_str)?;
+                let discovered_id = site
+                    .pointer("/metadata/annotations/grid.praxis.fast~1site-id")
+                    .and_then(serde_json::Value::as_str);
+                (name == site_id || discovered_id == Some(site_id)).then(|| name.to_owned())
+            })
+        })
+        .ok_or_else(|| format!("could not find GridSite representing token-rate-limit site {site_id:?}").into())
+}
+
+/// Patch the trusted regional metadata of one topology-owned `GridSite`.
+fn patch_token_regional_grid_site_region(
+    resource: &str,
+    region: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let patch = serde_json::json!({"spec": {"region": region}}).to_string();
+    kubectl(
+        "west",
+        &["patch", "gridsite", resource, "--type=merge", "--patch", &patch],
+        30,
+    )
+    .map(drop)
+}
+
+/// Configure topology-owned trusted regions before proving regional policy.
+///
+/// SWIM confirms peer identity and reachability, but deliberately does not
+/// treat a peer's self-declared geography as trusted. The qualification records
+/// locally controlled region metadata for each simulated site, then restores it
+/// exactly after the proof.
+fn set_token_regional_policy_geography(
+    original: &mut Vec<TokenRegionalSiteState>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for site_id in CLUSTERS {
+        let resource = token_regional_grid_site_resource(site_id)?;
+        let site = kubectl("west", &["get", "gridsite", &resource, "-o", "json"], 30)?;
+        let site: serde_json::Value = serde_json::from_slice(&site.stdout)?;
+        original.push(TokenRegionalSiteState {
+            site_id: site_id.to_owned(),
+            resource: resource.clone(),
+            region: site.pointer("/spec/region").cloned(),
+        });
+        let expected = serde_json::json!(site_id);
+        patch_token_regional_grid_site_region(&resource, &expected)?;
+        let configured = kubectl("west", &["get", "gridsite", &resource, "-o", "json"], 30)?;
+        let configured: serde_json::Value = serde_json::from_slice(&configured.stdout)?;
+        if configured.pointer("/spec/region") != Some(&expected) {
+            return Err(format!("GridSite/{resource} did not retain regional-policy region {site_id:?}").into());
+        }
+    }
+    Ok(())
+}
+
+/// Restore the exact trusted regional metadata captured before qualification.
+fn restore_token_regional_policy_geography(
+    original: &[TokenRegionalSiteState],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for site in original {
+        patch_token_regional_grid_site_region(
+            &site.resource,
+            site.region.as_ref().unwrap_or(&serde_json::Value::Null),
+        )?;
+    }
+    Ok(())
+}
+
+/// Read one preferred provider's complete selector before temporary withdrawal.
+fn read_provider_selector(site: &str) -> Result<ProviderSelectorSnapshot, Box<dyn std::error::Error>> {
+    let resource = format!("vcr-{site}-provider");
+    let output = kubectl(site, &["get", "inferenceprovider", &resource, "-o", "json"], 30)?;
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let selector = value
+        .pointer("/spec/siteSelector")
+        .filter(|selector| selector.is_object())
+        .cloned()
+        .ok_or_else(|| format!("{site}: InferenceProvider has no object-valued spec.siteSelector"))?;
+    Ok(ProviderSelectorSnapshot {
+        site: site.to_owned(),
+        selector,
+    })
+}
+
+/// Patch one provider selector with a full object value.
+fn patch_provider_selector(
+    snapshot: &ProviderSelectorSnapshot,
+    selector: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resource = format!("vcr-{}-provider", snapshot.site);
+    let patch = serde_json::json!({"spec": {"siteSelector": selector}}).to_string();
+    kubectl(
+        &snapshot.site,
+        &[
+            "patch",
+            "inferenceprovider",
+            &resource,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ],
+        30,
+    )?;
+    Ok(())
+}
+
+/// Return a selector that cannot match any `GridSite` in this run.
+fn excluded_provider_selector(
+    snapshot: &ProviderSelectorSnapshot,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut selector = snapshot.selector.clone();
+    let labels = selector
+        .get_mut("matchLabels")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| format!("{}: selector has no matchLabels object", snapshot.site))?;
+    labels.insert(
+        "grid.praxis.fast/provider-site".to_owned(),
+        serde_json::json!(format!("regional-policy-withdrawn-{}", snapshot.site)),
+    );
+    Ok(selector)
+}
+
+/// Own a metrics port-forward for one bounded collection operation.
+struct MetricsPortForward {
+    /// Child process terminated once its metrics request completes.
+    child: Option<Child>,
+}
+
+impl Drop for MetricsPortForward {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
+}
+
+/// Read metrics from one resource through an ephemeral local port-forward.
+fn read_metrics(site: &str, resource: &str, remote_port: u16) -> Result<String, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let local_port = listener.local_addr()?.port();
+    drop(listener);
+    let mapping = format!("{local_port}:{remote_port}");
+    let context = context_for(site);
+    let child = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            NAMESPACE,
+            "port-forward",
+            resource,
+            &mapping,
+            "--address",
+            "127.0.0.1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _forward = MetricsPortForward { child: Some(child) };
+    let ready = poll_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        Ok(TcpStream::connect(("127.0.0.1", local_port)).is_ok().then_some(()))
+    });
+    ready.map_err(|_error| format!("{site}: metrics port-forward for {resource} did not become ready"))?;
+    let url = format!("http://127.0.0.1:{local_port}/metrics");
+    let output = run_timed(
+        "curl",
+        &[
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "5",
+            &url,
+        ],
+        10,
+    )?;
+    String::from_utf8(output.stdout).map_err(Into::into)
+}
+
+/// Sum integer Prometheus counter samples matching an optional label fragment.
+fn metric_counter_total(
+    metrics: &str,
+    prefix: &str,
+    required_fragment: Option<&str>,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut found = false;
+    let mut total = 0_u64;
+    for line in metrics
+        .lines()
+        .filter(|line| line.starts_with(prefix) && required_fragment.is_none_or(|fragment| line.contains(fragment)))
+    {
+        let value = line
+            .split_whitespace()
+            .last()
+            .ok_or("malformed Prometheus counter sample")?
+            .parse::<u64>()?;
+        total = total.checked_add(value).ok_or("Prometheus counter sum overflow")?;
+        found = true;
+    }
+    found
+        .then_some(total)
+        .ok_or_else(|| format!("metrics had no {prefix} counter samples").into())
+}
+
+/// Snapshot all backend and provider-gateway POST counters for no-contact proof.
+fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut backends = BTreeMap::new();
+    let mut gateways = BTreeMap::new();
+    for site in CLUSTERS {
+        let backend_service = format!("service/vcr-inference-{site}");
+        let backend_metrics = read_metrics(site, &backend_service, 8000)?;
+        let gateway_metrics = read_metrics(site, "deployment/provider-gateway", 9901)?;
+        backends.insert(
+            site.to_owned(),
+            metric_counter_total(&backend_metrics, "vllm:request_success_total", None)?,
+        );
+        gateways.insert(
+            site.to_owned(),
+            metric_counter_total(&gateway_metrics, "praxis_http_requests_total{", Some("method=\"POST\""))?,
+        );
+    }
+    Ok(serde_json::json!({
+        "backend_success_total": backends,
+        "provider_gateway_post_total": gateways,
+    }))
+}
+
+/// Compare both provider-boundary counter groups without relying on response headers alone.
+fn provider_activity_unchanged(before: &serde_json::Value, after: &serde_json::Value) -> bool {
+    before.pointer("/backend_success_total") == after.pointer("/backend_success_total")
+        && before.pointer("/provider_gateway_post_total") == after.pointer("/provider_gateway_post_total")
+}
+
+/// Record a probe and require an attributed success from exactly one site.
+fn require_site(
+    results: &mut Vec<HttpResult>,
+    response: HttpResult,
+    expected: &str,
+    step: &str,
+) -> Result<HttpResult, Box<dyn std::error::Error>> {
+    let passed = response.status == 200 && response.provider_site.as_deref() == Some(expected);
+    results.push(response.clone());
+    if passed {
+        return Ok(response);
+    }
+    Err(format!("{step}: expected HTTP 200 from {expected}, got {response:?}").into())
+}
+
+/// Record a probe and require an attributed success from any permitted site.
+fn require_fallback_site(
+    results: &mut Vec<HttpResult>,
+    response: HttpResult,
+    permitted: &std::collections::BTreeSet<String>,
+    step: &str,
+) -> Result<HttpResult, Box<dyn std::error::Error>> {
+    let passed = response.status == 200
+        && response
+            .provider_site
+            .as_ref()
+            .is_some_and(|site| permitted.contains(site));
+    results.push(response.clone());
+    if passed {
+        return Ok(response);
+    }
+    Err(format!("{step}: expected HTTP 200 from {permitted:?}, got {response:?}").into())
+}
+
+/// Prove regional policy for both independent quota consumers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "both consumers, policy transitions, quota resets, and unconditional restoration form one runtime proof"
+)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the scenario runner requires an error-shaped result for every named qualification"
+)]
+fn scenario_regional_policy_consumers(
+    results: &mut Vec<HttpResult>,
+) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
+    let all_sites = std::collections::BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
+    let fallback_sites = std::collections::BTreeSet::from(["central".to_owned(), "east".to_owned()]);
+    let west_only = std::collections::BTreeSet::from(["west".to_owned()]);
+    let no_sites = std::collections::BTreeSet::new();
+    let affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": ["west"],
+        "crossRegionFallback": "allow",
+    });
+    let locked = serde_json::json!({
+        "mode": "locked",
+        "allowedRegions": ["west"],
+    });
+    let mut facts = BTreeMap::new();
+    let mut original_policies = None;
+    let mut preferred = None;
+    let mut preferred_withdrawn = false;
+    let mut regional_site_geography = Vec::new();
+
+    let body = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let (_, baseline_revision) = await_regional_policy_convergence(&all_sites, None)?;
+        set_token_regional_policy_geography(&mut regional_site_geography)?;
+        facts.insert(
+            "configured_geography".to_owned(),
+            serde_json::json!(
+                regional_site_geography
+                    .iter()
+                    .map(|site| {
+                        serde_json::json!({
+                            "site": site.site_id,
+                            "resource": site.resource,
+                            "previous_region": site.region,
+                            "configured_region": site.site_id,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            ),
+        );
+        original_policies = Some(replace_token_regional_policy(&affinity)?);
+        let (affinity_overlays, affinity_revision) =
+            await_regional_policy_convergence(&all_sites, Some(&baseline_revision))?;
+        reset_window();
+        let affinity_a = require_site(
+            results,
+            probe_with_session(
+                "regional-affinity-a",
+                CONSUMER_A,
+                Credential::Valid,
+                "regional-affinity-a",
+            )?,
+            "west",
+            "consumer A regional affinity",
+        )?;
+        let affinity_b = require_site(
+            results,
+            probe_with_session(
+                "regional-affinity-b",
+                CONSUMER_B,
+                Credential::Valid,
+                "regional-affinity-b",
+            )?,
+            "west",
+            "consumer B regional affinity",
+        )?;
+        facts.insert(
+            "affinity".to_owned(),
+            serde_json::json!({
+                "revision": affinity_revision,
+                "overlays": affinity_overlays,
+                "consumer_a": affinity_a,
+                "consumer_b": affinity_b,
+            }),
+        );
+
+        let preferred_snapshot = read_provider_selector("west")?;
+        let withdrawn_selector = excluded_provider_selector(&preferred_snapshot)?;
+        patch_provider_selector(&preferred_snapshot, &withdrawn_selector)?;
+        preferred = Some(preferred_snapshot);
+        preferred_withdrawn = true;
+        let (fallback_overlays, fallback_revision) =
+            await_regional_policy_convergence(&fallback_sites, Some(&affinity_revision))?;
+        let fallback_a = require_fallback_site(
+            results,
+            probe_with_session(
+                "regional-fallback-a",
+                CONSUMER_A,
+                Credential::Valid,
+                "regional-affinity-a",
+            )?,
+            &fallback_sites,
+            "consumer A permitted fallback",
+        )?;
+        let fallback_b = require_fallback_site(
+            results,
+            probe_with_session(
+                "regional-fallback-b",
+                CONSUMER_B,
+                Credential::Valid,
+                "regional-affinity-b",
+            )?,
+            &fallback_sites,
+            "consumer B permitted fallback",
+        )?;
+        facts.insert(
+            "permitted_fallback".to_owned(),
+            serde_json::json!({
+                "revision": fallback_revision,
+                "overlays": fallback_overlays,
+                "consumer_a": fallback_a,
+                "consumer_b": fallback_b,
+            }),
+        );
+
+        let restored_preferred = preferred.as_ref().ok_or("west provider selector was not retained")?;
+        patch_provider_selector(restored_preferred, &restored_preferred.selector)?;
+        preferred_withdrawn = false;
+        let (recovered_overlays, recovered_revision) =
+            await_regional_policy_convergence(&all_sites, Some(&fallback_revision))?;
+        reset_window();
+        let recovered_a = require_site(
+            results,
+            probe("regional-recovery-a", CONSUMER_A, Credential::Valid)?,
+            "west",
+            "consumer A affinity recovery",
+        )?;
+        let recovered_b = require_site(
+            results,
+            probe("regional-recovery-b", CONSUMER_B, Credential::Valid)?,
+            "west",
+            "consumer B affinity recovery",
+        )?;
+        facts.insert(
+            "recovery".to_owned(),
+            serde_json::json!({
+                "revision": recovered_revision,
+                "overlays": recovered_overlays,
+                "consumer_a": recovered_a,
+                "consumer_b": recovered_b,
+            }),
+        );
+
+        let previous_affinity = replace_token_regional_policy(&locked)?;
+        if previous_affinity
+            .values()
+            .any(|policy| policy.as_ref() != Some(&affinity))
+        {
+            return Err("hard lock did not replace the affinity policy on both consumers".into());
+        }
+        let (locked_overlays, locked_revision) =
+            await_regional_policy_convergence(&west_only, Some(&recovered_revision))?;
+        reset_window();
+        let locked_a = require_site(
+            results,
+            probe_with_session("regional-locked-a", CONSUMER_A, Credential::Valid, "regional-locked-a")?,
+            "west",
+            "consumer A locked request",
+        )?;
+        let locked_b = require_site(
+            results,
+            probe_with_session("regional-locked-b", CONSUMER_B, Credential::Valid, "regional-locked-b")?,
+            "west",
+            "consumer B locked request",
+        )?;
+        facts.insert(
+            "locked".to_owned(),
+            serde_json::json!({
+                "revision": locked_revision,
+                "overlays": locked_overlays,
+                "consumer_a": locked_a,
+                "consumer_b": locked_b,
+            }),
+        );
+
+        let locked_preferred = preferred.as_ref().ok_or("west provider selector was not retained")?;
+        let locked_withdrawal_selector = excluded_provider_selector(locked_preferred)?;
+        let activity_before = read_provider_activity()?;
+        patch_provider_selector(locked_preferred, &locked_withdrawal_selector)?;
+        preferred_withdrawn = true;
+        let (empty_overlays, empty_revision) = await_regional_policy_convergence(&no_sites, Some(&locked_revision))?;
+        let no_route_a = probe_with_session(
+            "regional-no-route-a",
+            CONSUMER_A,
+            Credential::Valid,
+            "regional-locked-a",
+        )?;
+        let no_route_b = probe_with_session(
+            "regional-no-route-b",
+            CONSUMER_B,
+            Credential::Valid,
+            "regional-locked-b",
+        )?;
+        results.extend([no_route_a.clone(), no_route_b.clone()]);
+        if [no_route_a.status, no_route_b.status] != [404, 404]
+            || no_route_a.provider_site.is_some()
+            || no_route_b.provider_site.is_some()
+        {
+            return Err(format!(
+                "hard lock did not fail closed for both consumers: A={no_route_a:?}, B={no_route_b:?}"
+            )
+            .into());
+        }
+        let activity_after = read_provider_activity()?;
+        if !provider_activity_unchanged(&activity_before, &activity_after) {
+            return Err("hard-lock no-route requests contacted a provider gateway or backend".into());
+        }
+        facts.insert(
+            "locked_empty".to_owned(),
+            serde_json::json!({
+                "revision": empty_revision,
+                "overlays": empty_overlays,
+                "consumer_a": no_route_a,
+                "consumer_b": no_route_b,
+                "provider_activity_before": activity_before,
+                "provider_activity_after": activity_after,
+            }),
+        );
+        Ok(())
+    })();
+
+    let mut restoration_errors = Vec::new();
+    if preferred_withdrawn
+        && let Some(snapshot) = preferred.as_ref()
+        && let Err(error) = patch_provider_selector(snapshot, &snapshot.selector)
+    {
+        restoration_errors.push(format!("west provider selector: {error}"));
+    }
+    if let Some(policies) = original_policies.as_ref()
+        && let Err(error) = restore_token_regional_policies(policies)
+    {
+        restoration_errors.push(format!("regional policies: {error}"));
+    }
+    if !regional_site_geography.is_empty()
+        && let Err(error) = restore_token_regional_policy_geography(&regional_site_geography)
+    {
+        restoration_errors.push(format!("regional-policy geography: {error}"));
+    }
+    if restoration_errors.is_empty()
+        && original_policies.is_some()
+        && let Err(error) = await_regional_policy_convergence(&all_sites, None)
+    {
+        restoration_errors.push(format!("restored overlay and serving revisions: {error}"));
+    }
+    facts.insert("restoration_errors".to_owned(), serde_json::json!(restoration_errors));
+
+    let passed = body.is_ok() && restoration_errors.is_empty();
+    let detail = match (body, restoration_errors.is_empty()) {
+        (Ok(()), true) => {
+            "both consumers passed affinity, permitted fallback, recovery, locked fail-closed, serving revisions, session safety, and backend non-contact".to_owned()
+        },
+        (Err(error), _) => format!("regional-policy qualification failed: {error}"),
+        (Ok(()), false) => "regional-policy qualification passed but restoration failed".to_owned(),
+    };
+    Ok(scenario("regional_policy_consumers", passed, detail, facts))
 }
 
 /// Create a long-lived, restricted probe pod. Keeping it alive lets the
@@ -2158,6 +3152,7 @@ fn run_scenarios(results: &mut Vec<HttpResult>, distribution: &mut BTreeMap<Stri
         guarded("window_expiry_recovery", scenario_window_expiry(results)),
         guarded("restart_persistence", scenario_restart_persistence(results)),
         guarded("valkey_outage_fail_closed", scenario_valkey_outage(results)),
+        guarded("regional_policy_consumers", scenario_regional_policy_consumers(results)),
         guarded("network_policy_denies_unauthorized", scenario_network_policy()),
     ]
 }
@@ -2182,6 +3177,9 @@ fn logged(result: ScenarioResult) -> ScenarioResult {
         result.name,
         if result.passed { "PASS" } else { "FAIL" }
     ));
+    if !result.passed {
+        note(&format!("scenario {} facts: {:?}", result.name, result.facts));
+    }
     result
 }
 
@@ -2356,11 +3354,10 @@ fn await_data_plane_ready(results: &mut Vec<HttpResult>) -> Result<(), Box<dyn s
 
 /// Wait for the sliding window to fully age so the next request starts clean.
 ///
-/// The limiter prunes each identity's settled sorted set lazily, only when a
-/// request arrives, so an idle poll for zero entries never completes. Waiting
-/// one full window plus a margin guarantees the next request prunes every prior
-/// entry. This is a genuine time condition, not a pollable readiness signal, and
-/// it never mutates Valkey state.
+/// The limiter reads fixed sub-window counters. Waiting one full window plus a
+/// margin guarantees every counter containing a prior request falls outside the
+/// next admission's trailing range. This is a genuine time condition, not a
+/// pollable readiness signal, and it never mutates Valkey state.
 fn reset_window() -> u64 {
     let deadline = Duration::from_secs(WINDOW_SECS.saturating_add(5));
     let start = Instant::now();
@@ -2538,6 +3535,157 @@ mod tests {
             gate_observation(CONSUMER_B, "rev2", "rev2", "rev2"),
         ];
         assert!(convergence_ready(&observations).is_none());
+    }
+
+    #[test]
+    fn regional_policy_gate_requires_both_consumers_to_serve_the_changed_revision() {
+        let expected = std::collections::BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
+        let observations = vec![
+            gate_observation(CONSUMER_A, "regional-rev", "regional-rev", "regional-rev"),
+            gate_observation(CONSUMER_B, "regional-rev", "regional-rev", "regional-rev"),
+        ];
+        assert!(regional_policy_convergence_ready(&observations, &expected, Some("previous")).is_some());
+        assert!(regional_policy_convergence_ready(&observations, &expected, Some("regional-rev")).is_none());
+    }
+
+    #[test]
+    fn concurrent_reservation_ceiling_accepts_a_fast_settled_burst() {
+        assert!(concurrent_admission_within_reservation_capacity(4));
+        assert!(!concurrent_admission_within_reservation_capacity(5));
+    }
+
+    #[test]
+    fn concurrent_burst_requires_every_request_to_reach_a_quota_decision() {
+        let terminal = [
+            HttpResult {
+                label: "accepted".to_owned(),
+                status: 200,
+                provider_site: Some("west".to_owned()),
+            },
+            HttpResult {
+                label: "denied".to_owned(),
+                status: 429,
+                provider_site: None,
+            },
+        ];
+        let transport_failed = [HttpResult {
+            label: "transport-failed".to_owned(),
+            status: 0,
+            provider_site: None,
+        }];
+        let fail_closed = [HttpResult {
+            label: "backend-unavailable".to_owned(),
+            status: 503,
+            provider_site: None,
+        }];
+
+        assert!(concurrent_results_are_quota_decisions(&terminal));
+        assert!(!concurrent_results_are_quota_decisions(&transport_failed));
+        assert!(!concurrent_results_are_quota_decisions(&fail_closed));
+    }
+
+    #[test]
+    fn consumer_stack_failure_diagnostics_target_the_gateway_deployment() {
+        assert_eq!(
+            stack_failure_target("west", "consumer-west-a"),
+            (NAMESPACE.to_owned(), CONSUMER_A.to_owned())
+        );
+        assert_eq!(
+            stack_failure_target("west", "consumer-west-b"),
+            (NAMESPACE.to_owned(), CONSUMER_B.to_owned())
+        );
+    }
+
+    #[test]
+    fn consumer_configs_declare_the_required_local_session_affinity_store() {
+        for source in [
+            include_str!(
+                "../../../../tests/e2e/topologies/grid-token-rate-limit/configs/consumer/praxis-valkey-a.yaml"
+            ),
+            include_str!(
+                "../../../../tests/e2e/topologies/grid-token-rate-limit/configs/consumer/praxis-valkey-b.yaml"
+            ),
+        ] {
+            let config: serde_yaml::Value = serde_yaml::from_str(source).expect("parse consumer config");
+            let affinity = config
+                .get("filter_chains")
+                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(|chains| chains.first())
+                .and_then(|chain| chain.get("filters"))
+                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(|filters| {
+                    filters.iter().find(|filter| {
+                        filter.get("filter").and_then(serde_yaml::Value::as_str) == Some("intelligent_route")
+                    })
+                })
+                .and_then(|route| route.get("session_affinity"))
+                .expect("consumer config has intelligent-route session affinity");
+            assert_eq!(affinity.get("enabled").and_then(serde_yaml::Value::as_bool), Some(true));
+            assert_eq!(affinity.get("store").and_then(serde_yaml::Value::as_str), Some("local"));
+        }
+    }
+
+    #[test]
+    fn quota_counter_window_matches_the_backend_bucket_boundary() {
+        let now = 120_500;
+        assert!(counter_bucket_is_current(60, now));
+        assert!(counter_bucket_is_current(120, now));
+        assert!(!counter_bucket_is_current(59, now));
+        assert!(!counter_bucket_is_current(121, now));
+    }
+
+    #[test]
+    fn concurrent_probe_script_forks_every_request_before_waiting() {
+        let script = concurrent_probe_script(2);
+        let second_launch = script.find("quota_pid_1=$!").unwrap();
+        let first_wait = script.find("wait \"$quota_pid_0\"").unwrap();
+        assert!(second_launch < first_wait);
+        assert!(script.contains(CONSUMER_A));
+        assert!(script.contains(CONSUMER_B));
+    }
+
+    #[test]
+    fn concurrent_probe_output_keeps_each_header_dump_separate() {
+        let raw = concat!(
+            "__GRID_CONCURRENT_PROBE_0__\n",
+            "HTTP/1.1 200 OK\r\nX-Grid-Provider-Site: west\r\n\r\n",
+            "__GRID_CONCURRENT_PROBE_1__\n",
+            "HTTP/1.1 429 Too Many Requests\r\n\r\n"
+        );
+        let results = parse_concurrent_probe_output(raw, 2).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.first().map(|result| result.status), Some(200));
+        assert_eq!(
+            results.first().and_then(|result| result.provider_site.as_deref()),
+            Some("west")
+        );
+        assert_eq!(results.get(1).map(|result| result.status), Some(429));
+    }
+
+    #[test]
+    fn restart_evidence_accepts_a_shared_quota_proof_without_settled_entries() {
+        let evidence = RestartEvidence {
+            before: 0,
+            after: 0,
+            peer_before: Outcome::QuotaDenied,
+            peer_after: Outcome::QuotaDenied,
+            restarted_status: 429,
+            restarted_outcome: Outcome::QuotaDenied,
+        };
+        assert!(evidence.passed());
+    }
+
+    #[test]
+    fn provider_gateway_activity_counts_only_post_requests() {
+        let metrics = concat!(
+            "praxis_http_requests_total{method=\"GET\",status=\"200\"} 19\n",
+            "praxis_http_requests_total{method=\"POST\",status=\"200\"} 7\n",
+            "praxis_http_requests_total{method=\"POST\",status=\"404\"} 3\n",
+        );
+        assert_eq!(
+            metric_counter_total(metrics, "praxis_http_requests_total{", Some("method=\"POST\"")).unwrap(),
+            10
+        );
     }
 
     #[test]

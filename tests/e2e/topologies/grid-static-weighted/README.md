@@ -135,7 +135,7 @@ export GRID_XTASK_IMAGE_PULL_POLICY=Never
 EVIDENCE_DIR="$(mktemp -d)"
 cargo xtask env run-grid-static-weighted-qualification \
   --forge-config tests/e2e/topologies/grid-static-weighted/forge.yaml \
-  --quick --teardown \
+  --full --teardown \
   --evidence-dir "$EVIDENCE_DIR"
 ```
 
@@ -150,4 +150,7 @@ removes those run-owned resources. For failures, compare configured, local,
 remote, and rendered weights, then the published revision, mounted revision,
 Praxis accepted/serving revisions, and gateway identity before changing
 timeouts. The ordinary round-robin qualification remains the compatibility
-check for non-weighted routing.
+check for non-weighted routing. Full mode additionally qualifies regional
+affinity, permitted fallback, recovery, and a locked empty revision that must
+reject both new and affinity-bound traffic without contacting a provider
+gateway or backend.

@@ -4,8 +4,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     fs,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -797,10 +798,32 @@ fn demonstrate_global(
 
     // Scenarios 3-5: full mode only.
     if mode == DemoMode::Full {
-        // Scenario 3: Session affinity and provider drain.
         print_scenario(
             narrator,
             3,
+            "Regional policy enforcement",
+            "As a data-sovereignty owner, I need each edge consumer to prefer its region, use only permitted fallback, and fail closed when its locked region has no capacity.",
+        );
+        match prove_regional_policy(narrator) {
+            Ok(evidence) => capabilities.push(CapabilityResult {
+                capability: "Regional policy enforcement".to_owned(),
+                result: "pass",
+                evidence,
+            }),
+            Err(error) => {
+                return failed_outcome(
+                    capabilities,
+                    observed_paths,
+                    "Regional policy enforcement",
+                    concise_error(error),
+                );
+            },
+        }
+
+        // Scenario 3: Session affinity and provider drain.
+        print_scenario(
+            narrator,
+            4,
             "Session affinity and provider drain",
             "As an inference client, I need repeated requests to remain on one edge and provider while existing sessions survive a metrics-driven drain and new sessions move safely.",
         );
@@ -821,7 +844,7 @@ fn demonstrate_global(
         // Scenario 4: Edge withdrawal and recovery.
         print_scenario(
             narrator,
-            4,
+            5,
             "Edge withdrawal and recovery",
             "As a reliability operator, I need a failed edge withdrawn behind the same HTTPS name and returned after recovery.",
         );
@@ -842,7 +865,7 @@ fn demonstrate_global(
         // Scenario 5: operator restart recovery and request soak.
         print_scenario(
             narrator,
-            5,
+            6,
             "Grid restart recovery and request soak",
             "As a platform operator, I need Grid control-plane restarts to preserve converged routing and sustained inference traffic.",
         );
@@ -938,6 +961,10 @@ fn demonstrate_global(
 }
 
 /// Workload-inference demonstration: in-cluster request path, no GTM.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the narrated full-mode scenarios and their capability evidence are kept in execution order"
+)]
 fn demonstrate_workload(forge_config: &Path, mode: DemoMode, narrator: &mut Narrator) -> DemoOutcome {
     let mut capabilities = Vec::new();
 
@@ -1013,10 +1040,32 @@ fn demonstrate_workload(forge_config: &Path, mode: DemoMode, narrator: &mut Narr
     });
 
     if mode == DemoMode::Full {
-        // Scenario 4: Local preference and remote fallback.
         print_scenario(
             narrator,
             4,
+            "Regional policy enforcement",
+            "As a data-sovereignty owner, I need both in-cluster edge consumers to prefer their region, use permitted fallback, and fail closed under a regional lock.",
+        );
+        match prove_regional_policy(narrator) {
+            Ok(evidence) => capabilities.push(CapabilityResult {
+                capability: "Regional policy enforcement".to_owned(),
+                result: "pass",
+                evidence,
+            }),
+            Err(error) => {
+                return failed_outcome(
+                    capabilities,
+                    workload_paths,
+                    "Regional policy enforcement",
+                    concise_error(error),
+                );
+            },
+        }
+
+        // Scenario 4: Local preference and remote fallback.
+        print_scenario(
+            narrator,
+            5,
             "Local provider preference and remote fallback",
             "As a platform operator, I need workloads to prefer local providers and fall back to remote providers when local capacity is unavailable.",
         );
@@ -1574,6 +1623,455 @@ fn restore_deployment(
         "  [OK] {consumer_edge} -> {provider} (local routing restored)"
     ));
     Ok(())
+}
+
+/// Return the provider-site names in an edge's currently distributed overlay.
+fn edge_overlay_sites(edge: &str) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    Ok(read_overlay_candidates(edge)?
+        .into_iter()
+        .filter_map(|candidate| {
+            candidate
+                .get("site")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect())
+}
+
+/// Wait until an edge has published and served exactly one expected site set.
+///
+/// A semantic revision change is required when `previous_revision` is given,
+/// so traffic is never measured against a stale previously serving snapshot.
+fn wait_for_edge_regional_policy(
+    edge: &str,
+    expected_sites: &BTreeSet<String>,
+    previous_revision: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let last = match (edge_overlay_sites(edge), glb::overlay_revision(edge)) {
+            (Ok(sites), Ok(revision)) => {
+                let observation = format!("revision={revision}, sites={sites:?}");
+                if sites == *expected_sites && previous_revision.is_none_or(|previous| revision != previous) {
+                    glb::verify_edge_serving_revision(edge, &revision)?;
+                    if edge_overlay_sites(edge)? == *expected_sites && glb::overlay_revision(edge)? == revision {
+                        return Ok(revision);
+                    }
+                }
+                observation
+            },
+            (Err(error), _) | (_, Err(error)) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("{edge} did not serve regional-policy sites {expected_sites:?}: {last}").into());
+        }
+        std::thread::park_timeout(Duration::from_secs(2));
+    }
+}
+
+/// Replace one edge consumer's policy and return its exact former value.
+fn replace_edge_regional_policy(
+    edge: &str,
+    policy: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    let context = format!("kind-grid-glb-{edge}");
+    let network = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            "grid-system",
+            "get",
+            "gridnetwork",
+            "glb-demo",
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !network.status.success() {
+        return Err(format!("{edge}: GridNetwork is unavailable for regional-policy mutation").into());
+    }
+    let network: serde_json::Value = serde_json::from_slice(&network.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or_else(|| format!("{edge}: GridNetwork has no consumerGateways array"))?;
+    let gateway = gateways
+        .iter_mut()
+        .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some("edge-gateway"))
+        .ok_or_else(|| format!("{edge}: GridNetwork has no edge-gateway reference"))?;
+    let previous = gateway.get("regionalPolicy").cloned();
+    match policy {
+        Some(policy) => gateway["regionalPolicy"] = policy.clone(),
+        None => {
+            gateway
+                .as_object_mut()
+                .ok_or_else(|| format!("{edge}: edge-gateway reference is not an object"))?
+                .remove("regionalPolicy");
+        },
+    }
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    let patched = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            "grid-system",
+            "patch",
+            "gridnetwork",
+            "glb-demo",
+            "--type=merge",
+            "--patch",
+            &patch,
+        ])
+        .output()?;
+    if !patched.status.success() {
+        return Err(format!(
+            "{edge}: regional-policy patch failed: {}",
+            safe_truncate_str(String::from_utf8_lossy(&patched.stderr).trim(), 500)
+        )
+        .into());
+    }
+    Ok(previous)
+}
+
+/// Require a workload request to reach a provider in its expected region.
+fn require_regional_provider(
+    edge: &str,
+    response: &workload::WorkloadResponse,
+    expected_prefix: &str,
+    step: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if response.status == 200 && response.provider.starts_with(expected_prefix) {
+        return Ok(());
+    }
+    Err(format!(
+        "{step}: {edge} expected HTTP 200 from {expected_prefix}*, got status={} provider={:?}",
+        response.status, response.provider
+    )
+    .into())
+}
+
+/// Own a metrics port-forward until its bounded scrape completes.
+struct MetricsPortForward {
+    /// Child process terminated by the guard on every return path.
+    child: Option<Child>,
+}
+
+impl Drop for MetricsPortForward {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
+}
+
+/// Wait for a run-scoped metrics port-forward to bind its loopback listener.
+fn wait_for_metrics_port(port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::park_timeout(Duration::from_millis(100));
+    }
+}
+
+/// Scrape one provider workload through a short-lived loopback port-forward.
+fn read_provider_metrics(site: &str, resource: &str, remote_port: u16) -> Result<String, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let local_port = listener.local_addr()?.port();
+    drop(listener);
+    let mapping = format!("{local_port}:{remote_port}");
+    let context = format!("kind-grid-glb-{site}");
+    let child = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            "grid-system",
+            "port-forward",
+            resource,
+            &mapping,
+            "--address",
+            "127.0.0.1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _port_forward = MetricsPortForward { child: Some(child) };
+    if !wait_for_metrics_port(local_port) {
+        return Err(format!("{site}: metrics port-forward for {resource} did not become ready").into());
+    }
+    let url = format!("http://127.0.0.1:{local_port}/metrics");
+    let output = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "5",
+            &url,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{site}: {resource} /metrics scrape failed: {}",
+            safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 300)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Sum Prometheus counter samples selected by a metric prefix and label fragment.
+fn metric_counter_total(
+    metrics: &str,
+    prefix: &str,
+    required_fragment: Option<&str>,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut total = 0_u64;
+    let mut found = false;
+    for line in metrics
+        .lines()
+        .filter(|line| line.starts_with(prefix) && required_fragment.is_none_or(|fragment| line.contains(fragment)))
+    {
+        let value = line
+            .split_whitespace()
+            .last()
+            .ok_or("malformed Prometheus counter sample")?
+            .parse::<u64>()?;
+        total = total.checked_add(value).ok_or("Prometheus counter sum overflow")?;
+        found = true;
+    }
+    found
+        .then_some(total)
+        .ok_or_else(|| format!("metrics had no {prefix} counter samples").into())
+}
+
+/// Read successful requests handled by the only live, but regionally ineligible, backend.
+///
+/// The VCR simulator's counter is part of this topology's pinned contract. The
+/// provider gateway's own metrics are intentionally not used: the GLB runner
+/// accepts Praxis AI images whose optional telemetry names are not stable.
+fn read_live_provider_backend_success_total(site: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let backend_metrics = read_provider_metrics(site, "service/vcr-inference", 8000)?;
+    metric_counter_total(&backend_metrics, "vllm:request_success_total", None)
+}
+
+/// Prove the regional policy contract across both GLB edge consumers.
+///
+/// Each policy mutation is followed by operator publication and an exact
+/// serving-revision barrier. The local provider is then withdrawn to prove
+/// affinity fallback, recovery, and hard-lock no-route behavior against the
+/// actual request path rather than manifests alone.
+#[expect(
+    clippy::too_many_lines,
+    reason = "two edge consumers, provider lifecycle, policy restoration, and serving barriers are one runtime proof"
+)]
+fn prove_regional_policy(narrator: &mut Narrator) -> Result<String, Box<dyn std::error::Error>> {
+    let all_sites = BTreeSet::from(["east-provider".to_owned(), "west-provider".to_owned()]);
+    let east_only = BTreeSet::from(["east-provider".to_owned()]);
+    let west_only = BTreeSet::from(["west-provider".to_owned()]);
+    let no_sites = BTreeSet::new();
+    let east_affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": ["east"],
+        "crossRegionFallback": "allow",
+    });
+    let west_affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": ["west"],
+        "crossRegionFallback": "allow",
+    });
+    let east_lock = serde_json::json!({"mode": "locked", "allowedRegions": ["east"]});
+    let west_lock = serde_json::json!({"mode": "locked", "allowedRegions": ["west"]});
+    let mut east_original = None;
+    let mut west_original = None;
+    let mut east_provider_stopped = false;
+    let mut west_provider_stopped = false;
+
+    let body = (|| -> Result<(), Box<dyn std::error::Error>> {
+        east_original = Some(replace_edge_regional_policy("east-edge", Some(&east_affinity))?);
+        west_original = Some(replace_edge_regional_policy("west-edge", Some(&west_affinity))?);
+        // Geography-first is the GLB default, so local affinity can preserve
+        // the already served candidate order and semantic revision. It still
+        // must be served before traffic is measured; subsequent withdrawal,
+        // lock, and recovery transitions require a new revision.
+        let east_affinity_revision = wait_for_edge_regional_policy("east-edge", &all_sites, None)?;
+        let west_affinity_revision = wait_for_edge_regional_policy("west-edge", &all_sites, None)?;
+        require_regional_provider(
+            "east-edge",
+            &workload::send_workload_request("east-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-east-affinity"))?,
+            "east-provider",
+            "east affinity",
+        )?;
+        require_regional_provider(
+            "west-edge",
+            &workload::send_workload_request("west-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-west-affinity"))?,
+            "west-provider",
+            "west affinity",
+        )?;
+        narrator.narrate(&format!(
+            "  [OK] both edges served affinity revisions east={} west={}",
+            safe_truncate_str(&east_affinity_revision, 16),
+            safe_truncate_str(&west_affinity_revision, 16)
+        ));
+
+        scale_deployment("kind-grid-glb-east-provider", "provider-gateway", 0)?;
+        east_provider_stopped = true;
+        let east_fallback_revision =
+            wait_for_edge_regional_policy("east-edge", &west_only, Some(&east_affinity_revision))?;
+        require_regional_provider(
+            "east-edge",
+            &workload::send_workload_request("east-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-east-affinity"))?,
+            "west-provider",
+            "east permitted fallback after provider withdrawal",
+        )?;
+        narrator.narrate(&format!(
+            "  [OK] east edge served fallback revision {} through west-provider",
+            safe_truncate_str(&east_fallback_revision, 16)
+        ));
+
+        scale_deployment("kind-grid-glb-east-provider", "provider-gateway", 1)?;
+        wait_for_rollout("kind-grid-glb-east-provider", "provider-gateway")?;
+        east_provider_stopped = false;
+        let east_recovery_revision =
+            wait_for_edge_regional_policy("east-edge", &all_sites, Some(&east_fallback_revision))?;
+        require_regional_provider(
+            "east-edge",
+            &workload::send_workload_request("east-edge", WORKLOAD_REQUEST_BODY, None)?,
+            "east-provider",
+            "east affinity recovery",
+        )?;
+
+        let previous_east_affinity = replace_edge_regional_policy("east-edge", Some(&east_lock))?;
+        let previous_west_affinity = replace_edge_regional_policy("west-edge", Some(&west_lock))?;
+        if previous_east_affinity.as_ref() != Some(&east_affinity)
+            || previous_west_affinity.as_ref() != Some(&west_affinity)
+        {
+            return Err("GLB hard lock did not replace the affinity policies installed by this proof".into());
+        }
+        let east_lock_revision = wait_for_edge_regional_policy("east-edge", &east_only, Some(&east_recovery_revision))?;
+        let west_lock_revision = wait_for_edge_regional_policy("west-edge", &west_only, Some(&west_affinity_revision))?;
+        require_regional_provider(
+            "east-edge",
+            &workload::send_workload_request("east-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-east-lock"))?,
+            "east-provider",
+            "east locked request",
+        )?;
+        require_regional_provider(
+            "west-edge",
+            &workload::send_workload_request("west-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-west-lock"))?,
+            "west-provider",
+            "west locked request",
+        )?;
+
+        let east_noneligible_before = read_live_provider_backend_success_total("west-provider")?;
+        scale_deployment("kind-grid-glb-east-provider", "provider-gateway", 0)?;
+        east_provider_stopped = true;
+        let east_empty_revision = wait_for_edge_regional_policy("east-edge", &no_sites, Some(&east_lock_revision))?;
+        let east_no_route =
+            workload::send_workload_request("east-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-east-lock"))?;
+        if east_no_route.status != 404 || !east_no_route.provider.is_empty() {
+            return Err(format!(
+                "east hard lock did not fail closed: status={} provider={:?}",
+                east_no_route.status, east_no_route.provider
+            )
+            .into());
+        }
+        let east_noneligible_after = read_live_provider_backend_success_total("west-provider")?;
+        if east_noneligible_before != east_noneligible_after {
+            return Err("east hard-lock no-route reached the live west backend".into());
+        }
+
+        scale_deployment("kind-grid-glb-east-provider", "provider-gateway", 1)?;
+        wait_for_rollout("kind-grid-glb-east-provider", "provider-gateway")?;
+        east_provider_stopped = false;
+        let _east_restored_lock_revision =
+            wait_for_edge_regional_policy("east-edge", &east_only, Some(&east_empty_revision))?;
+
+        let west_noneligible_before = read_live_provider_backend_success_total("east-provider")?;
+        scale_deployment("kind-grid-glb-west-provider", "provider-gateway", 0)?;
+        west_provider_stopped = true;
+        let west_empty_revision = wait_for_edge_regional_policy("west-edge", &no_sites, Some(&west_lock_revision))?;
+        let west_no_route =
+            workload::send_workload_request("west-edge", WORKLOAD_REQUEST_BODY, Some("regional-glb-west-lock"))?;
+        if west_no_route.status != 404 || !west_no_route.provider.is_empty() {
+            return Err(format!(
+                "west hard lock did not fail closed: status={} provider={:?}",
+                west_no_route.status, west_no_route.provider
+            )
+            .into());
+        }
+        let west_noneligible_after = read_live_provider_backend_success_total("east-provider")?;
+        if west_noneligible_before != west_noneligible_after {
+            return Err("west hard-lock no-route reached the live east backend".into());
+        }
+        narrator.narrate(&format!(
+            "  [OK] hard locks served empty revisions east={} west={} with no live backend contact",
+            safe_truncate_str(&east_empty_revision, 16),
+            safe_truncate_str(&west_empty_revision, 16)
+        ));
+
+        scale_deployment("kind-grid-glb-west-provider", "provider-gateway", 1)?;
+        wait_for_rollout("kind-grid-glb-west-provider", "provider-gateway")?;
+        west_provider_stopped = false;
+        let _west_restored_lock_revision =
+            wait_for_edge_regional_policy("west-edge", &west_only, Some(&west_empty_revision))?;
+        Ok(())
+    })();
+
+    let mut restoration_errors = Vec::new();
+    if east_provider_stopped
+        && let Err(error) = scale_deployment("kind-grid-glb-east-provider", "provider-gateway", 1)
+            .and_then(|()| wait_for_rollout("kind-grid-glb-east-provider", "provider-gateway"))
+    {
+        restoration_errors.push(format!("east provider gateway: {error}"));
+    }
+    if west_provider_stopped
+        && let Err(error) = scale_deployment("kind-grid-glb-west-provider", "provider-gateway", 1)
+            .and_then(|()| wait_for_rollout("kind-grid-glb-west-provider", "provider-gateway"))
+    {
+        restoration_errors.push(format!("west provider gateway: {error}"));
+    }
+    if let Some(policy) = east_original.as_ref()
+        && let Err(error) = replace_edge_regional_policy("east-edge", policy.as_ref())
+    {
+        restoration_errors.push(format!("east regional policy: {error}"));
+    }
+    if let Some(policy) = west_original.as_ref()
+        && let Err(error) = replace_edge_regional_policy("west-edge", policy.as_ref())
+    {
+        restoration_errors.push(format!("west regional policy: {error}"));
+    }
+    if restoration_errors.is_empty() && east_original.is_some() && west_original.is_some() {
+        if let Err(error) = wait_for_edge_regional_policy("east-edge", &all_sites, None) {
+            restoration_errors.push(format!("east policy restoration: {error}"));
+        }
+        if let Err(error) = wait_for_edge_regional_policy("west-edge", &all_sites, None) {
+            restoration_errors.push(format!("west policy restoration: {error}"));
+        }
+    }
+
+    match (body, restoration_errors.is_empty()) {
+        (Ok(()), true) => Ok(
+            "both intelligent_route edge consumers passed affinity, permitted fallback, recovery, hard-lock empty serving revisions, session-safe no-route, and live backend non-contact".to_owned(),
+        ),
+        (Err(error), _) => Err(format!("regional-policy qualification failed: {error}").into()),
+        (Ok(()), false) => Err(format!(
+            "regional-policy qualification passed but restoration failed: {}",
+            restoration_errors.join("; ")
+        )
+        .into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2439,11 +2937,13 @@ fn apply_edge_stacks(forge: &str, config: &Path) -> Result<(), Box<dyn std::erro
 /// Pin each provider's SWIM-advertised public certificate on both edge sites.
 ///
 /// SWIM discovery supplies the endpoint and public certificate, but it does
-/// not authorize routing.  The demo compares the received certificate to the
-/// locally generated out-of-band identity and configures the `GridSite` with:
+/// not authorize routing or advertise geography. The demo compares the
+/// received certificate to the locally generated out-of-band identity and
+/// configures the `GridSite` with:
 ///
 /// - `canonicalFingerprints`: DER-based SHA-256 pin for the provider certificate
 /// - `serverName`: DNS SAN identity for TLS SNI/SAN verification
+/// - `region` and `zone`: topology-owned regional-policy metadata
 ///
 /// Edge Deployments are applied only after both provider sites reach `Active`,
 /// so a missing or mismatched trust record fails closed.
@@ -2461,10 +2961,21 @@ fn authorize_provider_sites_for_edges() -> Result<(), Box<dyn std::error::Error>
             operator::wait_for_expected_site_certificate(&context, &site_name, &canonical_fp, TRUST_TIMEOUT)?;
             let server_name = format!("{provider}.grid.internal");
             operator::patch_gridsite_identity_trust(&context, &site_name, &canonical_fp, &server_name)?;
+            let region = provider_region(provider)?;
+            let zone = format!("{provider}-1");
+            operator::patch_gridsite_geography(&context, &site_name, region, &zone)?;
             operator::wait_for_gridsite_phase(&context, &site_name, "Active", TRUST_TIMEOUT)?;
         }
     }
     Ok(())
+}
+
+/// Derive the topology region from a GLB provider-site name.
+fn provider_region(provider: &str) -> Result<&str, Box<dyn std::error::Error>> {
+    provider
+        .strip_suffix("-provider")
+        .filter(|region| !region.is_empty())
+        .ok_or_else(|| format!("GLB provider site {provider:?} does not end in -provider").into())
 }
 
 /// Apply the local managed-GTM stand-in after both edge addresses are known.
@@ -2493,8 +3004,8 @@ fn run_forge(forge: &str, config: &Path, args: &[&str]) -> Result<(), Box<dyn st
 fn require_local_image(image: &str) -> Result<(), Box<dyn std::error::Error>> {
     let status = Command::new("docker")
         .args(["image", "inspect", image])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()?;
     if status.success() {
         return Ok(());
@@ -2612,6 +3123,17 @@ mod setup_tests {
         }
 
         #[test]
+        fn provider_site_name_derives_topology_region() {
+            assert_eq!(provider_region("east-provider").unwrap(), "east");
+            assert_eq!(provider_region("west-provider").unwrap(), "west");
+        }
+
+        #[test]
+        fn provider_site_name_requires_provider_suffix() {
+            provider_region("east-edge").unwrap_err();
+        }
+
+        #[test]
         fn workload_provider_returns_header_identity() {
             let response = workload::WorkloadResponse {
                 status: 200,
@@ -2619,6 +3141,18 @@ mod setup_tests {
                 provider: "east-provider".to_owned(),
             };
             assert_eq!(require_workload_provider(&response).unwrap(), "east-provider");
+        }
+
+        #[test]
+        fn regional_no_contact_counter_uses_simulator_contract() {
+            let metrics = concat!(
+                "vllm:request_success_total{model_name=\"test\"} 2\n",
+                "vllm:request_success_total{model_name=\"other\"} 3\n",
+            );
+            assert_eq!(
+                metric_counter_total(metrics, "vllm:request_success_total", None).unwrap(),
+                5
+            );
         }
 
         #[test]

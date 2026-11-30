@@ -182,6 +182,7 @@ fn record_scrape(
     );
     let missing = count_scrape(crate::readiness::provider_of(key), plan, pool, ready);
     let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
+    let kv_cache = kv_cache_observation(&parsed, pool, plan.identity);
     let latency = readiness.record_latency(key, &parsed, Instant::now());
     let observations = parsed
         .into_iter()
@@ -204,9 +205,50 @@ fn record_scrape(
             o
         })
         .chain(in_flight)
+        .chain(kv_cache)
         .chain(latency)
         .collect();
     readiness.record_success(key, ready, missing, observations, Instant::now());
+}
+
+/// EPP and legacy pool gauges accepted as normalized KV-cache utilization.
+const KV_CACHE_METRICS: [&str; 3] = [
+    "llm_d_epp_average_kv_cache_utilization",
+    "inference_pool_average_kv_cache_utilization",
+    "llm_d_router_epp_average_kv_cache_utilization",
+];
+
+/// Resolve the provider's normalized KV-cache utilization for the relay contract.
+fn kv_cache_observation(
+    parsed: &[crate::signals::Observation],
+    pool: Option<&str>,
+    identity: &str,
+) -> Option<crate::signals::Observation> {
+    let value = parsed
+        .iter()
+        .find(|observation| {
+            KV_CACHE_METRICS.contains(&observation.metric.as_str())
+                && pool.is_none_or(|pool| {
+                    observation
+                        .labels
+                        .get("name")
+                        .or_else(|| observation.labels.get(crate::signals::POOL_LABEL))
+                        .is_some_and(|name| name == pool)
+                })
+        })?
+        .value;
+    tracing::debug!(
+        provider = identity,
+        kv_cache = value,
+        "signals: provider KV-cache resolved"
+    );
+    Some(crate::signals::Observation {
+        metric: crate::readiness::KV_CACHE_SIGNAL.to_owned(),
+        labels: std::collections::BTreeMap::new(),
+        value,
+        timestamp_ms: None,
+        age: Duration::ZERO,
+    })
 }
 
 /// Whether the scrape carried a per-unit queue series for the pool: the EPP's collector for
@@ -1093,6 +1135,31 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
             "only the selected pool's genuine raw gauge survives"
         );
         assert_eq!(observations.first().map(|sample| sample.value), Some(2.0));
+    }
+
+    #[test]
+    fn kv_cache_signal_uses_the_llmd_name_pool_label() {
+        let readiness = crate::readiness::ReadinessStore::default();
+        let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        metrics.pool_name = Some("a".to_owned());
+        let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+        let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+        record_scrape(
+            &readiness,
+            "net/p",
+            &provider,
+            &plan,
+            "llm_d_epp_average_queue_size{name=\"a\"} 0\nllm_d_epp_average_kv_cache_utilization{name=\"a\"} 0.6\n",
+        );
+        let observations = readiness.take_fresh("net/p").unwrap_or_default();
+        assert_eq!(
+            observations
+                .iter()
+                .find(|sample| sample.metric == crate::readiness::KV_CACHE_SIGNAL)
+                .map(|sample| sample.value),
+            Some(0.6),
+            "the normalized provider signal must preserve llm-d's selected pool"
+        );
     }
 
     fn mc_with_queue(metric_name: &str) -> MetricsConfig {

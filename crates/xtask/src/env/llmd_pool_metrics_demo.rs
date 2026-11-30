@@ -160,7 +160,7 @@ const DEFAULT_OPERATOR_IMAGE: &str = "ghcr.io/praxis-proxy/grid-operator:v0.1.4"
 const DEFAULT_EPP_IMAGE: &str = "ghcr.io/llm-d/llm-d-router-endpoint-picker:v0.11.0";
 
 /// Default deterministic llm-d-sim image reference required by this demo.
-const DEFAULT_VCR_IMAGE: &str = "llm-d-inference-sim:deterministic";
+const DEFAULT_VCR_IMAGE: &str = "ghcr.io/llm-d/llm-d-inference-sim:v0.10.2";
 
 /// Default overlay-sync sidecar image tag.
 const DEFAULT_OVERLAY_SYNC_IMAGE: &str = "ghcr.io/praxis-proxy/grid-overlay-sync:v0.1.4";
@@ -795,7 +795,7 @@ fn tag_images_for_forge(images: &ResolvedImages) -> Result<(), Box<dyn std::erro
         (&images.gateway, "praxis-ai:llmd-pool-metrics-demo"),
         (&images.operator, "grid-operator:llmd-pool-metrics-demo"),
         (&images.epp, "llm-d-epp:llmd-pool-metrics-demo"),
-        (&images.vcr, "llm-d-inference-sim:deterministic"),
+        (&images.vcr, DEFAULT_VCR_IMAGE),
         (&images.overlay_sync, "grid-overlay-sync:llmd-pool-metrics-demo"),
     ];
     for (source, target) in forge_expected {
@@ -985,7 +985,12 @@ fn run_proof_scenarios(context: &DemoContext, mode: DemoMode) -> BTreeMap<String
         // Proof 5: EPP metrics cross the operator poll relay and drive the
         // embedded Grid Gateway's live site route without a gateway restart.
         results.insert("cross_site_signal_poll".to_owned(), cross_site::proof(context));
-        // Proof 6: llm-d sites are read by their saturation and weighed by ready units.
+        // Proof 6: regional groups constrain both consumers before queue/KV scoring.
+        results.insert(
+            "regional_policy_consumers".to_owned(),
+            cross_site::regional_policy_proof(context),
+        );
+        // Proof 7: llm-d sites are read by their saturation and weighed by ready units.
         results.insert("site_saturation".to_owned(), site_saturation::proof(context));
     }
 
@@ -5153,6 +5158,11 @@ mod tests {
         assert_eq!(CLUSTERS.len(), 2);
         assert!(CLUSTERS.contains(&"pool-a"));
         assert!(CLUSTERS.contains(&"pool-b"));
+    }
+
+    #[test]
+    fn default_simulator_supports_fake_metrics_configuration() {
+        assert_eq!(DEFAULT_VCR_IMAGE, "ghcr.io/llm-d/llm-d-inference-sim:v0.10.2");
     }
 
     #[test]

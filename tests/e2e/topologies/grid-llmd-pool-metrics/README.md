@@ -127,6 +127,10 @@ by this topology. For local development, set
 - Full-mode network partition with both sites' operators and the Gateway
   running, traffic probes during loss, stale remote-route exclusion, and
   reconvergence after the run-owned network link is restored
+- Full-mode regional-policy proof for both `intelligent_route` and
+  `grid_site_route`: a better remote queue/KV signal cannot bypass an admitted
+  local affinity group or lock; affinity falls back only after the local EPP
+  stops admitting work and returns locally after recovery.
 
 ## Coverage boundaries
 

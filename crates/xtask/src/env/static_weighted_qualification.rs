@@ -5,10 +5,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -64,8 +61,6 @@ const WRONG_ORG_TLS_SECRET: &str = "wrong-org-client-tls";
 /// Number of environment setup phases shown to the user.
 const SETUP_PHASES: usize = 14;
 
-/// Makes retry probe names unique while retaining a recognizable prefix.
-static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Run-scoped Forge prefix, initialized once by the qualification entrypoint.
 static RUN_NAME: OnceLock<String> = OnceLock::new();
 /// Keep generated Kind control-plane node names below Kubernetes' 63-byte label-value limit.
@@ -604,36 +599,6 @@ fn wait_for_deployment(deployment: &str, namespace: &str, context: &str) -> Resu
     Ok(())
 }
 
-/// Pod-security overrides for ephemeral curl pods in restricted namespaces.
-///
-/// `kubectl run` names the container after the pod, so the container name must
-/// match. The curlimages/curl image runs as UID 100.
-fn curl_pod_overrides(pod_name: &str, curl_args: &[&str]) -> String {
-    let args = curl_args.strip_prefix(&["curl"]).unwrap_or(curl_args);
-    serde_json::json!({
-        "spec": {
-            "automountServiceAccountToken": false,
-            "securityContext": {
-                "runAsNonRoot": true,
-                "seccompProfile": { "type": "RuntimeDefault" }
-            },
-            "containers": [{
-                "name": pod_name,
-                "image": "curlimages/curl:8.12.1",
-                "command": ["curl"],
-                "args": args,
-                "securityContext": {
-                    "runAsUser": 100,
-                    "allowPrivilegeEscalation": false,
-                    "readOnlyRootFilesystem": true,
-                    "capabilities": { "drop": ["ALL"] }
-                }
-            }]
-        }
-    })
-    .to_string()
-}
-
 /// Run an ephemeral curl pod with restricted `PodSecurity` context.
 /// Build the restricted security context for the persistent curl client.
 fn client_pod_overrides() -> String {
@@ -735,31 +700,7 @@ fn run_persistent_curl_probe(context: &str, curl_args: &[&str]) -> Result<std::p
         .output()
 }
 
-/// Run one isolated curl pod probe for setup assertions.
-fn run_curl_probe(context: &str, pod_name: &str, curl_args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let prefix = pod_name.get(..pod_name.len().min(40)).unwrap_or(pod_name);
-    let unique_pod_name = format!("{prefix}-{sequence}");
-    let overrides = curl_pod_overrides(&unique_pod_name, curl_args);
-    Command::new("kubectl")
-        .args([
-            "run",
-            &unique_pod_name,
-            "--image=curlimages/curl:8.12.1",
-            "--context",
-            context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "--rm",
-            "-i",
-            "--restart=Never",
-            "--overrides",
-            &overrides,
-        ])
-        .output()
-}
-
-/// Run an ephemeral curl pod with additional kubectl flags (e.g. `--labels`).
+/// Return one HTTP response header from curl output, case-insensitively.
 fn response_header(output: &[u8], name: &str) -> Option<String> {
     let expected = name.to_ascii_lowercase();
     String::from_utf8_lossy(output).lines().find_map(|line| {
@@ -808,6 +749,66 @@ fn retry_reason(output: &std::process::Output) -> Option<&'static str> {
         Some("successful process without an HTTP status")
     } else {
         Some("transport failure without an HTTP response")
+    }
+}
+
+/// Return whether one overlay-acceptance probe reached an eligible provider.
+fn weighted_overlay_route_succeeded(output: &std::process::Output, eligible_sites: &BTreeSet<String>) -> bool {
+    let status = response_status(&output.stdout).or_else(|| response_status(&output.stderr));
+    let provider = response_header(&output.stdout, "x-grid-static-weighted-provider-gateway")
+        .or_else(|| response_header(&output.stdout, "x-grid-provider-gateway"));
+    output.status.success()
+        && status == Some(200)
+        && provider.is_some_and(|provider| eligible_sites.contains(&provider))
+}
+
+/// Wait until a consumer with an accepted overlay routes a request to an eligible provider.
+///
+/// The `ConfigMap` projection and the gateway's accepted/serving receipt are
+/// distinct asynchronous boundaries. A request immediately after the receipt
+/// can still race service-endpoint convergence, so this bounded probe retains
+/// the final diagnostic instead of turning that transient into a false failure.
+fn wait_for_weighted_overlay_route(
+    context: &str,
+    eligible_sites: &BTreeSet<String>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    const TIMEOUT: Duration = Duration::from_secs(45);
+    const POLL: Duration = Duration::from_secs(2);
+
+    if eligible_sites.is_empty() {
+        return Err("accepted weighted overlay has no eligible provider sites".into());
+    }
+    ensure_client_pod(context)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let curl_args = static_weighted_curl_args();
+    let mut last = serde_json::json!({"reason": "no probe attempted"});
+    loop {
+        match run_persistent_curl_probe(context, &curl_args) {
+            Ok(output) => {
+                let status = response_status(&output.stdout).or_else(|| response_status(&output.stderr));
+                let provider = response_header(&output.stdout, "x-grid-static-weighted-provider-gateway")
+                    .or_else(|| response_header(&output.stdout, "x-grid-provider-gateway"));
+                last = serde_json::json!({
+                    "process_success": output.status.success(),
+                    "http_status": status,
+                    "provider": provider,
+                    "stderr": safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 300),
+                });
+                if weighted_overlay_route_succeeded(&output, eligible_sites) {
+                    return Ok(last);
+                }
+            },
+            Err(error) => {
+                last = serde_json::json!({"process_success": false, "error": error.to_string()});
+            },
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "consumer gateway did not route through its accepted weighted overlay within {TIMEOUT:?}: {last}"
+            )
+            .into());
+        }
+        std::thread::park_timeout(POLL);
     }
 }
 
@@ -1296,31 +1297,19 @@ fn assert_overlay_acceptance() -> AssertionResult {
                 .parse::<u32>()
                 .is_ok_and(|n| n > 0);
 
-        // Step 4: A valid request proves that the accepted overlay is serving.
-        // Praxis health endpoints are exposed only on the pod-local admin listener.
-        let routing_output = run_curl_probe(
-            &context,
-            &format!("overlay-routing-{cluster}"),
-            &[
-                "curl",
-                "--fail-with-body",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "10",
-                "--header",
-                "Content-Type: application/json",
-                "--header",
-                "Authorization: Bearer consumer-token",
-                "--data",
-                r#"{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"overlay probe"}],"max_tokens":16}"#,
-                "http://consumer-gateway.grid-system.svc.cluster.local:8080/v1/chat/completions",
-            ],
-        )?;
-
-        let routing_ok = routing_output.status.success();
-
-        let overlay_accepted = overlay_exists && has_data && gateway_ready && routing_ok;
+        // Step 4: The ConfigMap and its projection into Praxis are separate
+        // asynchronous boundaries. Probe only after Praxis acknowledges the
+        // exact published revision, then wait for that accepted route to work.
+        let current_overlay = read_cluster_overlay(cluster)?;
+        let revision_accepted = current_overlay.semantic_revision != "unknown"
+            && wait_for_consumer_gateway_revision(&current_overlay.semantic_revision).is_ok();
+        let route_result = if revision_accepted {
+            wait_for_weighted_overlay_route(&context, &overlay_provider_sites(&current_overlay))
+        } else {
+            Err("gateway did not accept the published overlay revision".into())
+        };
+        let routing_ok = route_result.is_ok();
+        let overlay_accepted = overlay_exists && has_data && gateway_ready && revision_accepted && routing_ok;
         if !overlay_accepted {
             all_accepted = false;
         }
@@ -1337,6 +1326,21 @@ fn assert_overlay_acceptance() -> AssertionResult {
         observed_facts.insert(
             format!("{cluster}_overlay_routing_ok"),
             serde_json::Value::Bool(routing_ok),
+        );
+        observed_facts.insert(
+            format!("{cluster}_overlay_routing_probe"),
+            match route_result {
+                Ok(evidence) => evidence,
+                Err(error) => serde_json::json!({"error": error.to_string()}),
+            },
+        );
+        observed_facts.insert(
+            format!("{cluster}_accepted_serving_revision_matches"),
+            serde_json::Value::Bool(revision_accepted),
+        );
+        observed_facts.insert(
+            format!("{cluster}_overlay_revision"),
+            serde_json::Value::String(current_overlay.semantic_revision),
         );
         observed_facts.insert(
             format!("{cluster}_resource_version"),
@@ -3561,6 +3565,175 @@ fn wait_for_weighted_candidate_sites(
     }
 }
 
+/// Saved trusted geography for one `GridSite` temporarily configured by the
+/// regional-policy qualification.
+#[derive(Clone, Debug)]
+struct WeightedRegionalSiteState {
+    /// Stable site identifier used by the routing overlay.
+    site_id: String,
+    /// Kubernetes resource name for the local or auto-discovered `GridSite`.
+    resource: String,
+    /// Exact original optional region value, restored on every exit path.
+    region: Option<serde_json::Value>,
+}
+
+/// Resolve the local or auto-discovered `GridSite` that represents one site ID.
+///
+/// Remote SWIM discovery names resources with the run prefix, whereas the
+/// local placement may retain its site ID as the resource name. The discovery
+/// annotation is therefore authoritative when it is present.
+fn weighted_regional_grid_site_resource(site_id: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let context = cluster_context(CONSUMER_SITE);
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridsites",
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("could not list GridSites while configuring weighted regional policy".into());
+    }
+    let sites: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    sites
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| {
+            items.iter().find_map(|site| {
+                let name = site.pointer("/metadata/name").and_then(serde_json::Value::as_str)?;
+                let discovered_id = site
+                    .pointer("/metadata/annotations/grid.praxis.fast~1site-id")
+                    .and_then(serde_json::Value::as_str);
+                (name == site_id || discovered_id == Some(site_id)).then(|| name.to_owned())
+            })
+        })
+        .ok_or_else(|| format!("could not find GridSite representing weighted site {site_id:?}").into())
+}
+
+/// Read one topology-owned `GridSite` from the consumer cluster.
+fn read_weighted_regional_grid_site(resource: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let context = cluster_context(CONSUMER_SITE);
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridsite",
+            resource,
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("could not read GridSite/{resource} while configuring weighted regional policy").into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// Patch the exact trusted region value for one topology-owned `GridSite`.
+fn patch_weighted_regional_grid_site_region(
+    resource: &str,
+    region: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = cluster_context(CONSUMER_SITE);
+    let patch = serde_json::json!({"spec": {"region": region}}).to_string();
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "patch",
+            "gridsite",
+            resource,
+            "--type=merge",
+            "--patch",
+            &patch,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not patch GridSite/{resource} region for weighted regional policy: {}",
+            safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 500)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Configure synthetic but trusted site regions required by this qualification.
+///
+/// SWIM discovers remote identity and reachability, not geography. Supplying
+/// this topology-owned metadata before the proof makes affinity semantics
+/// explicit: provider A is preferred and B/C remain eligible fallbacks.
+fn set_weighted_regional_policy_geography(
+    original: &mut Vec<WeightedRegionalSiteState>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for site_id in CLUSTERS {
+        let resource = weighted_regional_grid_site_resource(site_id)?;
+        let site = read_weighted_regional_grid_site(&resource)?;
+        original.push(WeightedRegionalSiteState {
+            site_id: (*site_id).to_owned(),
+            resource: resource.clone(),
+            region: site.pointer("/spec/region").cloned(),
+        });
+        patch_weighted_regional_grid_site_region(&resource, &serde_json::json!(site_id))?;
+        let configured = read_weighted_regional_grid_site(&resource)?;
+        if configured.pointer("/spec/region") != Some(&serde_json::json!(site_id)) {
+            return Err(
+                format!("GridSite/{resource} did not retain required regional-policy region {site_id:?}").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Restore the exact trusted geography that existed before the qualification.
+fn restore_weighted_regional_policy_geography(
+    original: &[WeightedRegionalSiteState],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for site in original {
+        patch_weighted_regional_grid_site_region(
+            &site.resource,
+            site.region.as_ref().unwrap_or(&serde_json::Value::Null),
+        )?;
+    }
+    Ok(())
+}
+
+/// Verify that affinity preserved the fallback candidates behind the preferred site.
+fn require_weighted_regional_groups(
+    overlay: &OverlayData,
+    expected: &BTreeMap<String, u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut actual = BTreeMap::new();
+    for candidate in &overlay.candidates {
+        let group = candidate
+            .selection_group
+            .ok_or_else(|| format!("regional-policy candidate {} has no selection group", candidate.site))?;
+        if let Some(previous) = actual.insert(candidate.site.clone(), group)
+            && previous != group
+        {
+            return Err(format!(
+                "regional-policy candidates for site {} disagree on selection group: {previous} versus {group}",
+                candidate.site
+            )
+            .into());
+        }
+    }
+    if actual != *expected {
+        return Err(format!("regional-policy selection groups differ: expected {expected:?}, got {actual:?}").into());
+    }
+    Ok(())
+}
+
 /// Snapshot backend and provider-gateway request totals for every provider site.
 fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let mut backends = BTreeMap::new();
@@ -3579,6 +3752,383 @@ fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Err
 fn provider_activity_unchanged(before: &serde_json::Value, after: &serde_json::Value) -> bool {
     before.pointer("/backend_success_total") == after.pointer("/backend_success_total")
         && before.pointer("/provider_gateway_post_total") == after.pointer("/provider_gateway_post_total")
+}
+
+/// Replace the regional policy for the topology's only routing consumer.
+///
+/// The full consumer list is patched back because the CRD does not expose a
+/// subresource for one gateway entry. Returning the previous value makes every
+/// failure path restore the checked-in topology rather than assuming it had no
+/// policy before qualification began.
+fn replace_weighted_regional_policy(
+    policy: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    let context = cluster_context(CONSUMER_SITE);
+    let network = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridnetwork",
+            run_name(),
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !network.status.success() {
+        return Err("static-weighted GridNetwork is unavailable for regional-policy mutation".into());
+    }
+    let network: serde_json::Value = serde_json::from_slice(&network.stdout)?;
+    let mut gateways = network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or("static-weighted GridNetwork has no consumerGateways array")?;
+    let gateway = gateways
+        .iter_mut()
+        .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some("consumer-gateway"))
+        .ok_or("static-weighted GridNetwork has no consumer-gateway reference")?;
+    let previous = gateway.get("regionalPolicy").cloned();
+    match policy {
+        Some(policy) => gateway["regionalPolicy"] = policy.clone(),
+        None => {
+            gateway
+                .as_object_mut()
+                .ok_or("static-weighted consumer gateway reference is not an object")?
+                .remove("regionalPolicy");
+        },
+    }
+    let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
+    let patched = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "patch",
+            "gridnetwork",
+            run_name(),
+            "--type=merge",
+            "--patch",
+            &patch,
+        ])
+        .output()?;
+    if !patched.status.success() {
+        return Err(format!(
+            "static-weighted regional-policy patch failed: {}",
+            safe_truncate_str(String::from_utf8_lossy(&patched.stderr).trim(), 500)
+        )
+        .into());
+    }
+    Ok(previous)
+}
+
+/// Require an attributed success from one expected provider site.
+fn require_weighted_provider(
+    response: &serde_json::Value,
+    provider: &str,
+    step: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if response.get("http_status").and_then(serde_json::Value::as_u64) == Some(200)
+        && response.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
+    {
+        return Ok(());
+    }
+    Err(format!("{step}: expected HTTP 200 from {provider}, got {response}").into())
+}
+
+/// Require a response to have been served by any currently permitted fallback.
+fn require_weighted_fallback(
+    response: &serde_json::Value,
+    permitted: &BTreeSet<String>,
+    step: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let provider = response.get("provider").and_then(serde_json::Value::as_str);
+    if response.get("http_status").and_then(serde_json::Value::as_u64) == Some(200)
+        && provider.is_some_and(|provider| permitted.contains(provider))
+    {
+        return Ok(());
+    }
+    Err(format!("{step}: expected HTTP 200 from {permitted:?}, got {response}").into())
+}
+
+/// Prove that regional policy constrains static weighted selection before the
+/// topology's weighted picker runs.
+///
+/// The proof deliberately mutates the live `GridNetwork`, waits for the
+/// operator's semantic revision and Praxis's accepted/serving revision, then
+/// sends traffic. It covers preferred-region selection, allowed fallback after
+/// withdrawal, recovery, and a hard lock whose empty candidate set fails
+/// closed without contacting any provider gateway or backend.
+#[expect(
+    clippy::too_many_lines,
+    reason = "regional-policy transitions and unconditional restoration are one auditable runtime proof"
+)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the shared assertion runner requires every named proof to return AssertionResult"
+)]
+fn assert_static_weighted_regional_policy() -> AssertionResult {
+    let started = Instant::now();
+    let mut facts = BTreeMap::new();
+    let all_sites = BTreeSet::from([
+        "provider-a".to_owned(),
+        "provider-b".to_owned(),
+        "provider-c".to_owned(),
+    ]);
+    let fallback_sites = BTreeSet::from(["provider-b".to_owned(), "provider-c".to_owned()]);
+    let provider_a_sites = BTreeSet::from(["provider-a".to_owned()]);
+    let empty_sites = BTreeSet::new();
+    let affinity_groups = BTreeMap::from([
+        ("provider-a".to_owned(), 0),
+        ("provider-b".to_owned(), 1),
+        ("provider-c".to_owned(), 1),
+    ]);
+    let affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": ["provider-a"],
+        "crossRegionFallback": "allow",
+    });
+    let locked = serde_json::json!({
+        "mode": "locked",
+        "allowedRegions": ["provider-a"],
+    });
+    let mut original_policy = None;
+    let mut provider_a = None;
+    let mut provider_a_withdrawn = false;
+    let mut regional_site_geography = Vec::new();
+
+    let body = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let baseline = wait_for_weighted_candidate_sites(&all_sites, None, Duration::from_secs(180))?;
+        let (_, baseline_serving, _) = wait_for_stable_revision(&baseline.semantic_revision)?;
+        facts.insert(
+            "baseline".to_owned(),
+            serde_json::json!({
+                "semantic_revision": baseline.semantic_revision,
+                "praxis_serving_revision": baseline_serving,
+                "candidate_sites": overlay_provider_sites(&baseline),
+            }),
+        );
+
+        set_weighted_regional_policy_geography(&mut regional_site_geography)?;
+        facts.insert(
+            "configured_geography".to_owned(),
+            serde_json::json!(
+                regional_site_geography
+                    .iter()
+                    .map(|site| serde_json::json!({
+                        "site": site.site_id,
+                        "resource": site.resource,
+                        "region": site.site_id,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        original_policy = Some(replace_weighted_regional_policy(Some(&affinity))?);
+        let affinity_overlay =
+            wait_for_weighted_candidate_sites(&all_sites, Some(&baseline.semantic_revision), Duration::from_secs(180))?;
+        require_weighted_regional_groups(&affinity_overlay, &affinity_groups)?;
+        let (affinity_accepted, affinity_serving, _) = wait_for_stable_revision(&affinity_overlay.semantic_revision)?;
+        let affinity_request = send_weighted_lifecycle_request(None)?;
+        require_weighted_provider(&affinity_request, "provider-a", "regional affinity request")?;
+        let bound_session = format!("regional-static-weighted-{}", run_name());
+        let bound_request = send_weighted_lifecycle_request(Some(&bound_session))?;
+        require_weighted_provider(&bound_request, "provider-a", "regional affinity session establishment")?;
+        facts.insert(
+            "affinity".to_owned(),
+            serde_json::json!({
+                "semantic_revision": affinity_overlay.semantic_revision,
+                "praxis_accepted_revision": affinity_accepted,
+                "praxis_serving_revision": affinity_serving,
+                "candidate_sites": overlay_provider_sites(&affinity_overlay),
+                "selection_groups": affinity_groups,
+                "request": affinity_request,
+                "bound_session": bound_request,
+            }),
+        );
+
+        let preferred_snapshot = read_provider_selector("provider-a")?;
+        let withdrawn_selector = excluded_provider_selector(&preferred_snapshot)?;
+        patch_provider_selector(&preferred_snapshot, &withdrawn_selector)?;
+        provider_a = Some(preferred_snapshot);
+        provider_a_withdrawn = true;
+        let fallback_overlay = wait_for_weighted_candidate_sites(
+            &fallback_sites,
+            Some(&affinity_overlay.semantic_revision),
+            Duration::from_secs(180),
+        )?;
+        let (fallback_accepted, fallback_serving, _) = wait_for_stable_revision(&fallback_overlay.semantic_revision)?;
+        let fallback_request = send_weighted_lifecycle_request(None)?;
+        require_weighted_fallback(
+            &fallback_request,
+            &fallback_sites,
+            "regional permitted fallback request",
+        )?;
+        let bound_after_loss = send_weighted_lifecycle_request(Some(&bound_session))?;
+        require_weighted_fallback(
+            &bound_after_loss,
+            &fallback_sites,
+            "regional affinity-bound session fallback",
+        )?;
+        facts.insert(
+            "permitted_fallback".to_owned(),
+            serde_json::json!({
+                "semantic_revision": fallback_overlay.semantic_revision,
+                "praxis_accepted_revision": fallback_accepted,
+                "praxis_serving_revision": fallback_serving,
+                "candidate_sites": overlay_provider_sites(&fallback_overlay),
+                "request": fallback_request,
+                "bound_session_after_withdrawal": bound_after_loss,
+            }),
+        );
+
+        let restored_preferred = provider_a
+            .as_ref()
+            .ok_or("provider-a selector snapshot was not retained")?;
+        patch_provider_selector(restored_preferred, &restored_preferred.selector)?;
+        provider_a_withdrawn = false;
+        let recovered_overlay = wait_for_weighted_candidate_sites(
+            &all_sites,
+            Some(&fallback_overlay.semantic_revision),
+            Duration::from_secs(180),
+        )?;
+        let (recovered_accepted, recovered_serving, _) =
+            wait_for_stable_revision(&recovered_overlay.semantic_revision)?;
+        let recovered_request = send_weighted_lifecycle_request(None)?;
+        require_weighted_provider(&recovered_request, "provider-a", "regional affinity recovery request")?;
+        facts.insert(
+            "recovery".to_owned(),
+            serde_json::json!({
+                "semantic_revision": recovered_overlay.semantic_revision,
+                "praxis_accepted_revision": recovered_accepted,
+                "praxis_serving_revision": recovered_serving,
+                "request": recovered_request,
+            }),
+        );
+
+        let previous_affinity = replace_weighted_regional_policy(Some(&locked))?;
+        if previous_affinity.as_ref() != Some(&affinity) {
+            return Err("regional lock did not replace the affinity policy that this proof installed".into());
+        }
+        let locked_overlay = wait_for_weighted_candidate_sites(
+            &provider_a_sites,
+            Some(&recovered_overlay.semantic_revision),
+            Duration::from_secs(180),
+        )?;
+        let (locked_accepted, locked_serving, _) = wait_for_stable_revision(&locked_overlay.semantic_revision)?;
+        let locked_session = format!("regional-static-locked-{}", run_name());
+        let locked_request = send_weighted_lifecycle_request(Some(&locked_session))?;
+        require_weighted_provider(&locked_request, "provider-a", "regional locked request")?;
+        facts.insert(
+            "locked".to_owned(),
+            serde_json::json!({
+                "semantic_revision": locked_overlay.semantic_revision,
+                "praxis_accepted_revision": locked_accepted,
+                "praxis_serving_revision": locked_serving,
+                "candidate_sites": overlay_provider_sites(&locked_overlay),
+                "request": locked_request,
+            }),
+        );
+
+        let locked_preferred = provider_a
+            .as_ref()
+            .ok_or("provider-a selector snapshot was not retained")?;
+        let locked_withdrawal_selector = excluded_provider_selector(locked_preferred)?;
+        let activity_before = read_provider_activity()?;
+        patch_provider_selector(locked_preferred, &locked_withdrawal_selector)?;
+        provider_a_withdrawn = true;
+        let empty_overlay = wait_for_weighted_candidate_sites(
+            &empty_sites,
+            Some(&locked_overlay.semantic_revision),
+            Duration::from_secs(180),
+        )?;
+        let (empty_accepted, empty_serving, _) = wait_for_stable_revision(&empty_overlay.semantic_revision)?;
+        let no_route = [
+            send_weighted_lifecycle_request(None)?,
+            send_weighted_lifecycle_request(Some(&locked_session))?,
+        ];
+        if no_route.iter().any(|response| {
+            response.get("http_status").and_then(serde_json::Value::as_u64) != Some(404)
+                || response.get("provider").is_some_and(|provider| !provider.is_null())
+        }) {
+            return Err(format!("regional hard lock did not fail closed: {no_route:?}").into());
+        }
+        let activity_after = read_provider_activity()?;
+        if !provider_activity_unchanged(&activity_before, &activity_after) {
+            return Err("regional hard-lock no-route request contacted a provider gateway or backend".into());
+        }
+        facts.insert(
+            "locked_empty".to_owned(),
+            serde_json::json!({
+                "semantic_revision": empty_overlay.semantic_revision,
+                "praxis_accepted_revision": empty_accepted,
+                "praxis_serving_revision": empty_serving,
+                "candidate_sites": overlay_provider_sites(&empty_overlay),
+                "requests": no_route,
+                "provider_activity_before": activity_before,
+                "provider_activity_after": activity_after,
+            }),
+        );
+        Ok(())
+    })();
+
+    let mut restoration_errors = Vec::new();
+    if provider_a_withdrawn
+        && let Some(snapshot) = provider_a.as_ref()
+        && let Err(error) = patch_provider_selector(snapshot, &snapshot.selector)
+    {
+        restoration_errors.push(format!("provider-a selector: {error}"));
+    }
+    if let Some(policy) = original_policy.as_ref()
+        && let Err(error) = replace_weighted_regional_policy(policy.as_ref())
+    {
+        restoration_errors.push(format!("regional policy: {error}"));
+    }
+    if !regional_site_geography.is_empty()
+        && let Err(error) = restore_weighted_regional_policy_geography(&regional_site_geography)
+    {
+        restoration_errors.push(format!("regional-policy geography: {error}"));
+    }
+    if restoration_errors.is_empty() && original_policy.is_some() {
+        match wait_for_weighted_candidate_sites(&all_sites, None, Duration::from_secs(180)) {
+            Ok(restored) => match wait_for_stable_revision(&restored.semantic_revision) {
+                Ok((accepted, serving, _)) => {
+                    facts.insert(
+                        "restoration".to_owned(),
+                        serde_json::json!({
+                            "semantic_revision": restored.semantic_revision,
+                            "praxis_accepted_revision": accepted,
+                            "praxis_serving_revision": serving,
+                            "candidate_sites": overlay_provider_sites(&restored),
+                        }),
+                    );
+                },
+                Err(error) => restoration_errors.push(format!("restored serving revision: {error}")),
+            },
+            Err(error) => restoration_errors.push(format!("restored candidate set: {error}")),
+        }
+    }
+    facts.insert("restoration_errors".to_owned(), serde_json::json!(restoration_errors));
+
+    Ok(match (body, restoration_errors.is_empty()) {
+        (Ok(()), true) => proof_success(
+            "regional affinity, permitted fallback, recovery, hard lock, serving revisions, session safety, and backend non-contact passed",
+            facts,
+            started.elapsed(),
+        ),
+        (Err(error), _) => proof_failure(
+            &format!("regional-policy qualification failed: {error}"),
+            facts,
+            started.elapsed(),
+        ),
+        (Ok(()), false) => proof_failure(
+            "regional-policy qualification passed but restoration failed",
+            facts,
+            started.elapsed(),
+        ),
+    })
 }
 
 /// Prove weighted selection withdraws every provider, serves an empty revision, and restores traffic.
@@ -3881,11 +4431,14 @@ fn assert_static_weighted_withdrawal() -> AssertionResult {
 
 #[cfg(test)]
 mod static_phase_policy_tests {
+    use std::collections::BTreeMap;
+
     use super::{
-        ProviderSelectorSnapshot, capacity_publication_diagnostic, excluded_provider_selector,
-        latest_overlay_reload_rejection, parse_local_crdt_capacity, parse_mounted_overlay,
+        OverlayCandidate, OverlayData, ProviderSelectorSnapshot, capacity_publication_diagnostic,
+        excluded_provider_selector, latest_overlay_reload_rejection, parse_local_crdt_capacity, parse_mounted_overlay,
         phase_requires_revision_change, provider_activity_unchanged, provider_resource_name,
-        provider_selector_restored_and_reconciled, restoration_requires_new_revision, sum_counter_samples,
+        provider_selector_restored_and_reconciled, require_weighted_regional_groups, restoration_requires_new_revision,
+        sum_counter_samples,
     };
 
     #[test]
@@ -4022,6 +4575,49 @@ mod static_phase_policy_tests {
     }
 
     #[test]
+    fn regional_affinity_requires_preferred_and_fallback_selection_groups() {
+        let candidate = |site: &str, group| OverlayCandidate {
+            kind: "inference_model".to_owned(),
+            name: "Qwen/Qwen3-0.6B".to_owned(),
+            site: site.to_owned(),
+            cluster: format!("vcr-{site}-provider"),
+            stable_id: format!("stable-{site}"),
+            fresh: Some(true),
+            admission_state: Some("new_and_existing".to_owned()),
+            selection_group: Some(group),
+            traffic_weight: Some(1),
+        };
+        let overlay = OverlayData {
+            resource_version: "1".to_owned(),
+            semantic_revision: "regional-affinity".to_owned(),
+            stable_ids: BTreeMap::new(),
+            candidates: vec![
+                candidate("provider-a", 0),
+                candidate("provider-b", 1),
+                candidate("provider-c", 1),
+            ],
+        };
+        let expected = BTreeMap::from([
+            ("provider-a".to_owned(), 0),
+            ("provider-b".to_owned(), 1),
+            ("provider-c".to_owned(), 1),
+        ]);
+
+        require_weighted_regional_groups(&overlay, &expected).unwrap_or_else(|_| std::process::abort());
+        let invalid = OverlayData {
+            candidates: vec![
+                candidate("provider-a", 0),
+                candidate("provider-b", 0),
+                candidate("provider-c", 0),
+            ],
+            ..overlay
+        };
+        if let Ok(()) = require_weighted_regional_groups(&invalid, &expected) {
+            std::process::abort();
+        }
+    }
+
+    #[test]
     fn backend_and_gateway_counters_sum_all_labeled_samples() {
         let samples = [
             "vllm:request_success_total{model=\"a\"} 7",
@@ -4096,8 +4692,8 @@ mod static_phase_policy_tests {
     }
 }
 
-/// Run the setup checks, three weighted phases, and withdrawal/restoration proof.
-fn run_static_weighted_scenarios() -> (BTreeMap<String, ProofResult>, Vec<StaticPhaseEvidence>) {
+/// Run the setup checks, weighted phases, and mode-selected lifecycle proofs.
+fn run_static_weighted_scenarios(mode: DemoMode) -> (BTreeMap<String, ProofResult>, Vec<StaticPhaseEvidence>) {
     let mut results = BTreeMap::new();
     let mut scenario_num: usize = 0;
     let mut scenario = || {
@@ -4170,6 +4766,19 @@ fn run_static_weighted_scenarios() -> (BTreeMap<String, ProofResult>, Vec<Static
                 );
             },
         }
+    }
+
+    if mode == DemoMode::Full {
+        eprintln!();
+        eprintln!(
+            "[SCENARIO {}] Prove regional affinity, permitted fallback, recovery, and hard-lock fail-closed behavior",
+            scenario()
+        );
+        run_and_insert(
+            &mut results,
+            "regional_policy_intelligent_route",
+            assert_static_weighted_regional_policy,
+        );
     }
 
     eprintln!();
@@ -4700,7 +5309,7 @@ pub(crate) fn run(forge_config: &Path, options: &GlbDemoOptions) -> Result<(), B
                     eprintln!("ENVIRONMENT READY - Starting proof scenarios");
                     eprintln!("{OUTPUT_RULE}");
 
-                    let (scenario_results, phase_evidence) = run_static_weighted_scenarios();
+                    let (scenario_results, phase_evidence) = run_static_weighted_scenarios(mode);
                     static_phases = phase_evidence;
 
                     let failed_proofs: Vec<&str> = scenario_results
@@ -4807,6 +5416,20 @@ fn collect_image_evidence() -> Result<BTreeMap<String, String>, Box<dyn std::err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regional_bound_session_requires_an_allowed_fallback_success() {
+        let permitted = BTreeSet::from(["provider-b".to_owned(), "provider-c".to_owned()]);
+        let fallback = serde_json::json!({"http_status": 200, "provider": "provider-b"});
+        let no_route = serde_json::json!({"http_status": 404, "provider": serde_json::Value::Null});
+        let unattributed = serde_json::json!({"http_status": 200});
+
+        let Ok(()) = require_weighted_fallback(&fallback, &permitted, "bound session") else {
+            std::process::abort();
+        };
+        assert!(require_weighted_fallback(&no_route, &permitted, "bound session").is_err());
+        assert!(require_weighted_fallback(&unattributed, &permitted, "bound session").is_err());
+    }
 
     #[test]
     fn keep_on_failure_preserves_failed_run_but_tears_down_success() {
@@ -5023,36 +5646,6 @@ mod tests {
     }
 
     #[test]
-    fn curl_pod_overrides_meets_restricted_pod_security() {
-        let json = curl_pod_overrides("test-probe", &["curl", "--fail", "http://example.test"]);
-        let actual: serde_json::Value = serde_json::from_str(&json).unwrap_or_else(|_| std::process::abort());
-        assert_eq!(
-            actual,
-            serde_json::json!({
-                "spec": {
-                    "automountServiceAccountToken": false,
-                    "securityContext": {
-                        "runAsNonRoot": true,
-                        "seccompProfile": { "type": "RuntimeDefault" }
-                    },
-                    "containers": [{
-                        "name": "test-probe",
-                        "image": "curlimages/curl:8.12.1",
-                        "command": ["curl"],
-                        "args": ["--fail", "http://example.test"],
-                        "securityContext": {
-                            "runAsUser": 100,
-                            "allowPrivilegeEscalation": false,
-                            "readOnlyRootFilesystem": true,
-                            "capabilities": { "drop": ["ALL"] }
-                        }
-                    }]
-                }
-            })
-        );
-    }
-
-    #[test]
     fn provider_traffic_constants_describe_focused_topology() {
         assert_eq!(CLUSTERS, &["provider-a", "provider-b", "provider-c"]);
         assert_eq!(CONSUMER_SITE, "provider-a");
@@ -5112,6 +5705,35 @@ mod tests {
         };
         assert_eq!(response_status(&http2.stdout), Some(200));
         assert_eq!(retry_reason(&http2), None);
+    }
+
+    #[test]
+    fn overlay_acceptance_requires_a_successful_attributed_eligible_route() {
+        let eligible = BTreeSet::from(["provider-a".to_owned(), "provider-b".to_owned()]);
+        let status = Command::new("true")
+            .output()
+            .unwrap_or_else(|_| std::process::abort())
+            .status;
+        let success = std::process::Output {
+            status,
+            stdout: b"HTTP/1.1 200 OK\r\nx-grid-static-weighted-provider-gateway: provider-b\r\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        let untrusted = std::process::Output {
+            status,
+            stdout: b"HTTP/1.1 200 OK\r\nx-grid-static-weighted-provider-gateway: provider-c\r\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        let unavailable = std::process::Output {
+            status,
+            stdout: b"HTTP/1.1 503 Service Unavailable\r\nx-grid-static-weighted-provider-gateway: provider-a\r\n"
+                .to_vec(),
+            stderr: Vec::new(),
+        };
+
+        assert!(weighted_overlay_route_succeeded(&success, &eligible));
+        assert!(!weighted_overlay_route_succeeded(&untrusted, &eligible));
+        assert!(!weighted_overlay_route_succeeded(&unavailable, &eligible));
     }
 
     #[test]

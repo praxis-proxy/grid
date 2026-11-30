@@ -3272,7 +3272,10 @@ fn activate_embedded_serving_gateway() -> AssertionResult {
     install_embedded_gateway(repository_root, &image, &endpoints)?;
     wait_for_deployment(GRID_SERVING_GATEWAY, GRID_SYSTEM_NS, &cluster_context("provider-a"))?;
     let serving_log = wait_for_embedded_serving_log(&initial_serving, &cluster_context("provider-a"), TIMEOUT)?;
-    let baseline = send_embedded_lifecycle_request(None)?;
+    // The Service and its DNS record can become visible slightly after Helm
+    // reports the Deployment Available. Require an attributed response rather
+    // than treating that short propagation window as a serving failure.
+    let baseline = wait_for_embedded_attributed_request(Duration::from_secs(90))?;
     if baseline.status != 200 || baseline.provider.is_none() {
         return Err(
             format!("embedded grid-gateway baseline did not reach an attributed provider: {baseline:?}").into(),

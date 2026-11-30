@@ -1,3 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vcr-engine-startup-gate
+  namespace: grid-system
+  labels:
+    app.kubernetes.io/name: vllm-vcr
+    app.kubernetes.io/part-of: grid-token-rate-limit
+data:
+  vllm-vcr: |
+    #!/usr/bin/env bash
+    # The upstream entrypoint starts vllm-rs and vllm-vcr concurrently.  On a
+    # cold tokenizer cache the frontend can need longer than the engine's
+    # fixed 30-second connect timeout before it binds the handshake socket.
+    set -euo pipefail
+
+    handshake_port="${MOCK_HANDSHAKE_PORT:-29550}"
+    printf -v handshake_port_hex '%04X' "${handshake_port}"
+    deadline=$((SECONDS + ${MOCK_FRONTEND_READY_TIMEOUT_SECS:-120}))
+
+    frontend_is_listening() {
+      local table local_address state
+      for table in /proc/net/tcp /proc/net/tcp6; do
+        [[ -r "${table}" ]] || continue
+        while read -r _ local_address _ state _; do
+          if [[ "${local_address##*:}" == "${handshake_port_hex}" && "${state}" == "0A" ]]; then
+            return 0
+          fi
+        done < "${table}"
+      done
+      return 1
+    }
+
+    until frontend_is_listening; do
+      if (( SECONDS >= deadline )); then
+        echo "vllm-rs did not bind the frontend handshake port ${handshake_port} within ${MOCK_FRONTEND_READY_TIMEOUT_SECS:-120}s" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    exec /usr/local/bin/vllm-vcr "$@"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -68,6 +110,14 @@ spec:
               value: "20"
             - name: MOCK_TIME_FACTOR_UNDER_LOAD
               value: "2.0"
+            # Let the startup gate tolerate cold tokenizer initialization while
+            # preserving an explicit bound if the frontend cannot start.
+            - name: MOCK_FRONTEND_READY_TIMEOUT_SECS
+              value: "120"
+            # Shadow only the vllm-vcr command: the wrapper waits until the
+            # concurrently started frontend has bound its handshake port.
+            - name: PATH
+              value: "/opt/vcr-engine-startup-gate:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           ports:
             - name: http
               containerPort: 8000
@@ -98,6 +148,15 @@ spec:
               memory: 512Mi
             limits:
               memory: 2Gi
+          volumeMounts:
+            - name: vcr-engine-startup-gate
+              mountPath: /opt/vcr-engine-startup-gate
+              readOnly: true
+      volumes:
+        - name: vcr-engine-startup-gate
+          configMap:
+            name: vcr-engine-startup-gate
+            defaultMode: 493
 ---
 apiVersion: v1
 kind: Service
