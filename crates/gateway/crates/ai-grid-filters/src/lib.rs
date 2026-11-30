@@ -56,7 +56,7 @@ pub use signals::{Over, SiteReading, SiteSignals};
 pub use snapshot::RouteSnapshot;
 
 /// Grid counters the gateway emits, with the help text a scrape shows.
-const COUNTER_HELP: [(&str, &str); 15] = [
+const COUNTER_HELP: [(&str, &str); 16] = [
     (
         "grid_route_decisions_total",
         "Requests the gateway decided, by outcome. A refusal records an empty site and cluster.",
@@ -78,6 +78,10 @@ const COUNTER_HELP: [(&str, &str); 15] = [
         "Prefix keys that left a backend cluster's index, by reason: capacity for a live key a full index displaced, ttl for a confirmed key past its lifetime, pending for an expired key a request still waited on, forgotten for a failed or refused request's.",
     ),
     ("grid_serving_config_reload_total", "Serving-config reloads by result."),
+    (
+        "grid_route_series_withheld_total",
+        "Site pairs and candidate models first seen past the series cap; counted once per key, not once per snapshot. They still route. An increase means a new key joined the withheld set.",
+    ),
     (
         "grid_route_site_silent_transitions_total",
         "Sites entering or leaving silence, by the state entered. A steady rate is a flapping link.",
@@ -114,7 +118,7 @@ const COUNTER_HELP: [(&str, &str); 15] = [
 ];
 
 /// Grid gauges the gateway emits.
-const GAUGE_HELP: [(&str, &str); 29] = [
+const GAUGE_HELP: [(&str, &str); 30] = [
     (
         "grid_serving_unbound_provider_hops",
         "Provider hops the applied serving config declares that no startup-verified backend binds. Their candidates take no traffic until a serving config names the SNI that backend verified at startup, or, for a backend not verified at startup, until the gateway restarts.",
@@ -206,6 +210,10 @@ const GAUGE_HELP: [(&str, &str); 29] = [
     (
         "grid_route_site_score_unavailable",
         "1 when an otherwise routable load-publishing site has no queue score, by bounded reason: absent, stale, or unreadable. 0 otherwise.",
+    ),
+    (
+        "grid_route_series_withheld",
+        "Site pairs and candidate models past the series cap in the current snapshot; they still route. Non-zero means dashboards miss them until the gateway restarts.",
     ),
     (
         "grid_route_candidate_info",
