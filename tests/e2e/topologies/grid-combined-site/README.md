@@ -26,6 +26,20 @@ operator with the older `v0.1.4` image. For local development, set
 [`provider_route`](https://github.com/praxis-proxy/ai/pull/386) and set
 `GRID_XTASK_IMAGE_PULL_POLICY=Never` explicitly.
 
+Full mode also deploys the project-owned embedded Grid Gateway. Its default
+image, `grid-gateway:combined-site-demo`, must be available locally. Build it
+from the Grid checkout before running Full mode:
+
+```console
+docker build -f deploy/gateway/Containerfile \
+  -t grid-gateway:combined-site-demo .
+```
+
+To use another locally built Grid Gateway image, set
+`GRID_XTASK_GRID_GATEWAY_IMAGE` to its full image reference. The demo checks
+that image locally and, with `GRID_XTASK_IMAGE_PULL_POLICY=Never`, loads it into
+the central Kind cluster.
+
 ## What this tests
 
 - Three-cluster combined topology (consumer and provider roles colocated)
