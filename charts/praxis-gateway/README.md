@@ -606,6 +606,14 @@ patches its reserved volumes, the delegated Praxis config volume source, the
 named container's mounts, and rollout annotations. It preserves other
 Deployment fields and Helm resources.
 
+The opt-in and rollout annotations use the `grid.praxis.fast` domain, the
+same as the CRD group. The operator still reads the earlier
+`grid.praxis-proxy.io` keys as an alias, so a Deployment rendered by an older
+chart keeps its delegation, and its next rollout replaces the operator's own
+`grid.praxis-proxy.io` annotations with `grid.praxis.fast` ones. An operator
+older than v0.4.0 reads only the `grid.praxis-proxy.io` keys, so upgrade the
+operator before this chart.
+
 The operator's own charts grant no unrestricted Deployment access; certificate
 rotation retains a grant on the named gateway Deployment. With
 `mountReconciliation.enabled`, this chart renders a Role and RoleBinding in
@@ -630,18 +638,26 @@ create the grant separately with `mountReconciliation.rbac.create: false`.
 The grant stays as long as `mountReconciliation.enabled` is set here, even
 after the `GridNetwork` stops delegating.
 
+Upgrading from v0.3.x to v0.4.0 with delegation enabled: upgrade the
+operator first. It reads the previous `grid.praxis-proxy.io` annotations
+as an alias, so delegation continues through the gap. Then upgrade this
+chart; set `mountReconciliation.operator.namespace` if the release left it
+unset (it no longer defaults). The chart upgrade creates the specific Role
+that lets the operator patch this gateway, ending any
+`mountReconciliationStatus[].reason: DeploymentForbidden` from the gap.
+
 Upgrading from v0.2.0 with delegation enabled: the v0.2.0 operator charts
 granted every Deployment in their resource namespaces, and that rule is
-gone. Upgrade this chart first, so the Role exists, then the operator. Set
-`mountReconciliation.operator.namespace` on that upgrade: it no longer
-defaults, so a release that left it unset fails to render until it names the
-namespace the operator runs in. Out
-of order, the operator reports
-`mountReconciliationStatus[].reason: DeploymentForbidden`, patches nothing,
+gone. Either upgrade order leaves a short gap: operator first means
+`DeploymentForbidden` until the chart creates the Role; chart first means
+the old operator cannot read the new `grid.praxis.fast` annotations until
+it is upgraded. Either way, during the gap the operator patches nothing,
 retains the previous populated routing overlay, and cannot publish new
-populated routes to this gateway until the Role exists. If the last provider
-disappears, the operator still publishes an empty authoritative overlay before
-mount reconciliation, so watched routes stop selecting providers.
+populated routes to this gateway. Set
+`mountReconciliation.operator.namespace` on the chart upgrade; it no
+longer defaults. If the last provider disappears, the operator still
+publishes an empty authoritative overlay before mount reconciliation, so
+watched routes stop selecting providers.
 
 Configure the gateway chart to mount the operator-generated Praxis config.
 Keep the old Helm mounts during the first phase, then release them only after
