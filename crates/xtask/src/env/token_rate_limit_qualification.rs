@@ -10,13 +10,13 @@
 //! contents are ever written to evidence.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write as _,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -60,6 +60,10 @@ const CURL_IMAGE: &str = "curlimages/curl:8.12.1";
 const CAPACITY_TOKENS: u32 = 60;
 /// Reserved tokens per admitted request.
 const RESERVED_TOKENS: u32 = 15;
+/// Reservation lifetime configured by both qualification consumer filters.
+const RESERVATION_TIMEOUT_SECS: u64 = 30;
+/// Complete transfer bound for curl requests held by the backend barrier.
+const CONCURRENT_PROBE_TIMEOUT_SECS: u64 = 45;
 /// Sliding-window length in seconds.
 const WINDOW_SECS: u64 = 60;
 /// Sliding-window sub-bucket width used by the qualification rule.
@@ -68,6 +72,14 @@ const WINDOW_BUCKET_MILLIS: u64 = 1_000;
 const TRANSPORT_RETRIES: u32 = 3;
 /// Maximum time for distributed overlays to settle after a topology or policy transition.
 const OVERLAY_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Automatic release bound for temporarily paused VCR engines.
+const BACKEND_BARRIER_WATCHDOG_SECS: u64 = 120;
+/// Per-command deadline while curl requests and quota reservations are held.
+const BACKEND_BARRIER_COMMAND_SECS: u64 = 3;
+/// Latest point to begin the final stopped-process check after launching curl.
+const BACKEND_BARRIER_VERIFY_BUDGET: Duration = Duration::from_secs(18);
+/// Latest point to release the backends after launching curl.
+const BACKEND_BARRIER_RELEASE_BUDGET: Duration = Duration::from_secs(23);
 /// Cargo features that must be compiled into the Praxis AI qualification image.
 const REQUIRED_GATEWAY_FEATURES: &str = "token-rate-limit-filter,praxis-filter/basic-auth-filter";
 /// OCI label used to make the gateway image's feature contract inspectable.
@@ -313,6 +325,12 @@ struct Collected {
 struct ConcurrentEvidence {
     /// Number of successful inference responses.
     admitted: usize,
+    /// Reservations held simultaneously while the backend engines were paused.
+    held_reservations: u64,
+    /// Quota denials observed while admitted requests remained held.
+    held_denials: usize,
+    /// Milliseconds from burst launch until all backend engines were released.
+    release_elapsed_millis: u128,
     /// Highest simultaneous reservation count observed.
     max_active: u64,
     /// Highest simultaneous reserved-token total observed.
@@ -461,6 +479,30 @@ fn kubectl(cluster: &str, args: &[&str], secs: u64) -> Result<Output, Box<dyn st
     let mut full = vec!["--context", &context, "-n", NAMESPACE];
     full.extend_from_slice(args);
     run_timed("kubectl", &full, secs)
+}
+
+/// Run a barrier-control command with a short, hard deadline so its cleanup
+/// cannot consume the lifetime of the held quota reservations.
+fn kubectl_barrier(cluster: &str, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+    let context = context_for(cluster);
+    let deadline = format!("{BACKEND_BARRIER_COMMAND_SECS}s");
+    let mut full = vec!["--context", &context, "-n", NAMESPACE];
+    full.extend_from_slice(args);
+    let output = Command::new("timeout")
+        .args(["--signal=TERM", "--kill-after=1s", &deadline, "kubectl"])
+        .args(&full)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(format!(
+            "barrier kubectl {full:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into())
+    }
 }
 
 /// Run `kubectl` while preserving non-zero command output for assertions that
@@ -681,13 +723,13 @@ fn parse_probe_output(raw: &str) -> (u16, Option<String>) {
     (status, site)
 }
 
-/// Build curl arguments for a data-plane probe.
-fn curl_args(url: &str, credential: Credential, body: &str) -> Vec<String> {
+/// Build curl arguments for a data-plane probe with a bounded response time.
+fn curl_args_with_timeout(url: &str, credential: Credential, body: &str, timeout_secs: u64) -> Vec<String> {
     let mut args = vec![
         "curl".to_owned(),
         "-sS".to_owned(),
         "--max-time".to_owned(),
-        "20".to_owned(),
+        timeout_secs.to_string(),
         "-o".to_owned(),
         "/dev/null".to_owned(),
         "-D".to_owned(),
@@ -698,6 +740,11 @@ fn curl_args(url: &str, credential: Credential, body: &str) -> Vec<String> {
     args.extend(credential_args(credential));
     args.extend(["--data".to_owned(), body.to_owned(), url.to_owned()]);
     args
+}
+
+/// Use the normal response bound for an individual data-plane probe.
+fn curl_args(url: &str, credential: Credential, body: &str) -> Vec<String> {
+    curl_args_with_timeout(url, credential, body, 20)
 }
 
 /// Pod-security overrides for an ephemeral curl pod in a restricted namespace.
@@ -734,7 +781,6 @@ fn await_curl_pod_completion(cluster: &str, pod: &str) -> Result<String, Box<dyn
     loop {
         let output = kubectl_unchecked(cluster, &["get", "pod", pod, "-o", "jsonpath={.status.phase}"], 15)?;
         if !output.status.success() {
-            delete_probe_pod(cluster, pod);
             return Err(format!(
                 "could not read curl probe {pod} phase: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
@@ -746,7 +792,6 @@ fn await_curl_pod_completion(cluster: &str, pod: &str) -> Result<String, Box<dyn
             return Ok(phase);
         }
         if Instant::now() >= deadline {
-            delete_probe_pod(cluster, pod);
             return Err(format!("timed out waiting for curl probe {pod} to finish (phase={phase})").into());
         }
         std::thread::park_timeout(Duration::from_millis(250));
@@ -778,19 +823,24 @@ fn run_curl_pod(cluster: &str, label: &str, args: &[String]) -> Result<Output, B
         "--overrides",
         &overrides,
     ];
-    run_timed("kubectl", &run_args, 30)?;
-
-    let phase = await_curl_pod_completion(cluster, &pod)?;
-    let output = kubectl_unchecked(cluster, &["logs", &pod], 15)?;
-    delete_probe_pod(cluster, &pod);
-    if output.status.success() {
-        return Ok(output);
+    if let Err(error) = run_timed("kubectl", &run_args, 30) {
+        delete_probe_pod(cluster, &pod);
+        return Err(error);
     }
-    Err(format!(
-        "could not read finished curl probe {pod} logs (phase={phase}): {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
-    .into())
+    let result = (|| {
+        let phase = await_curl_pod_completion(cluster, &pod)?;
+        let output = kubectl_unchecked(cluster, &["logs", &pod], 15)?;
+        if output.status.success() {
+            return Ok(output);
+        }
+        Err(format!(
+            "could not read finished curl probe {pod} logs (phase={phase}): {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into())
+    })();
+    delete_probe_pod(cluster, &pod);
+    result
 }
 
 /// Alternate consumer gateway by index without slice indexing.
@@ -930,11 +980,16 @@ fn concurrent_probe_marker(index: usize) -> String {
 fn concurrent_probe_script(count: usize) -> String {
     let mut lines = vec!["set -u".to_owned()];
     for index in 0..count {
-        let curl = curl_args(&consumer_url(consumer_for(index)), Credential::Valid, REQUEST_BODY)
-            .iter()
-            .map(|argument| shell_quote(argument))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let curl = curl_args_with_timeout(
+            &consumer_url(consumer_for(index)),
+            Credential::Valid,
+            REQUEST_BODY,
+            CONCURRENT_PROBE_TIMEOUT_SECS,
+        )
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ");
         lines.push(format!("({curl} > /tmp/quota-{index} 2>&1) &"));
         lines.push(format!("quota_pid_{index}=$!"));
     }
@@ -974,6 +1029,212 @@ fn parse_concurrent_probe_output(raw: &str, count: usize) -> Result<Vec<HttpResu
         });
     }
     Ok(results)
+}
+
+/// One VCR engine process paused behind its still-running HTTP frontend.
+struct PausedEngine {
+    /// Site containing the backend pod.
+    site: String,
+    /// Exact pod whose engine was signaled.
+    pod: String,
+    /// Process ID inside that pod.
+    pid: String,
+    /// Conservative host deadline recorded before the in-pod watchdog starts.
+    expires_at: Instant,
+}
+
+/// Backend barrier that always releases paused engines before it is dropped.
+#[derive(Default)]
+struct BackendBarrier {
+    /// Engines stopped by this qualification invocation.
+    engines: Vec<PausedEngine>,
+}
+
+impl BackendBarrier {
+    /// Stop the VCR engine at each site without stopping its HTTP frontend.
+    fn pause() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut targets = Vec::new();
+        for site in CLUSTERS {
+            let output = kubectl(
+                site,
+                &[
+                    "get",
+                    "pods",
+                    "-l",
+                    &format!("app.kubernetes.io/name=vllm-vcr,app.kubernetes.io/instance={site}"),
+                    "-o",
+                    "json",
+                ],
+                30,
+            )?;
+            let list: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            let pods = list
+                .pointer("/items")
+                .and_then(serde_json::Value::as_array)
+                .ok_or("VCR pod list has no items")?;
+            let active = pods
+                .iter()
+                .filter(|pod| pod.pointer("/metadata/deletionTimestamp").is_none())
+                .collect::<Vec<_>>();
+            let [pod] = active.as_slice() else {
+                return Err(format!("{site}: expected one active VCR pod, found {}", active.len()).into());
+            };
+            let name = pod
+                .pointer("/metadata/name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("VCR pod has no name")?;
+            targets.push((site, name.to_owned()));
+        }
+        let mut barrier = Self::default();
+        for (site, pod) in targets {
+            let discover = "for path in /proc/[0-9]*/comm; do read -r name < \"$path\" || continue; [ \"$name\" = vllm-vcr ] || continue; pid=${path#/proc/}; printf '%s\\n' \"${pid%/comm}\"; exit 0; done; exit 1";
+            let found = kubectl(site, &["exec", &pod, "--", "sh", "-c", discover], 20)?;
+            let pid = String::from_utf8(found.stdout)?.trim().to_owned();
+            if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!("{site}: VCR engine discovery returned invalid PID").into());
+            }
+            let expires_at = Instant::now() + Duration::from_secs(BACKEND_BARRIER_WATCHDOG_SECS);
+            barrier.engines.push(PausedEngine {
+                site: site.to_owned(),
+                pod: pod.clone(),
+                pid: pid.clone(),
+                expires_at,
+            });
+            let script = format!(
+                "[ \"$(cat /proc/{pid}/comm)\" = vllm-vcr ] || exit 1; (sleep {BACKEND_BARRIER_WATCHDOG_SECS}; kill -CONT {pid}) >/dev/null 2>&1 </dev/null & kill -STOP {pid}"
+            );
+            kubectl(site, &["exec", &pod, "--", "sh", "-c", &script], 20)?;
+        }
+        Ok(barrier)
+    }
+
+    /// Require every engine to remain stopped before accepting overlap evidence.
+    fn verify_held(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let checks = std::thread::scope(|scope| {
+            let handles = self
+                .engines
+                .iter()
+                .map(|engine| {
+                    scope.spawn(move || -> Result<(), String> {
+                        if Instant::now() >= engine.expires_at {
+                            return Err(format!("{}: VCR backend watchdog expired", engine.site));
+                        }
+                        let script = format!("awk '/^State:/ {{ print $2 }}' /proc/{}/status", engine.pid);
+                        let output = kubectl_barrier(&engine.site, &["exec", &engine.pod, "--", "sh", "-c", &script])
+                            .map_err(|error| format!("{}: {error}", engine.site))?;
+                        if String::from_utf8(output.stdout)
+                            .map_err(|error| error.to_string())?
+                            .trim()
+                            != "T"
+                            || Instant::now() >= engine.expires_at
+                        {
+                            return Err(format!("{}: VCR backend engine was not held", engine.site));
+                        }
+                        Ok(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_panic| Err("barrier verification thread panicked".to_owned()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let errors = checks.into_iter().filter_map(Result::err).collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Err(errors.join("; ").into());
+        }
+        if self.engines.iter().any(|engine| Instant::now() >= engine.expires_at) {
+            return Err("VCR backend watchdog expired during overlap verification".into());
+        }
+        Ok(())
+    }
+
+    /// Resume every engine and report all failures, leaving failures armed for Drop.
+    fn release(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let outcomes = std::thread::scope(|scope| {
+            let handles = self
+                .engines
+                .iter()
+                .map(|engine| {
+                    scope.spawn(move || {
+                        let script = format!("kill -CONT {}", engine.pid);
+                        kubectl_barrier(&engine.site, &["exec", &engine.pod, "--", "sh", "-c", &script])
+                            .map(drop)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_panic| Err("barrier release thread panicked".to_owned()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut remaining = Vec::new();
+        let mut errors = Vec::new();
+        for (engine, outcome) in self.engines.drain(..).zip(outcomes) {
+            if let Err(error) = outcome {
+                errors.push(format!("{}: {error}", engine.site));
+                remaining.push(engine);
+            }
+        }
+        self.engines = remaining;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("could not release VCR backend barrier: {}", errors.join("; ")).into())
+        }
+    }
+}
+
+impl Drop for BackendBarrier {
+    fn drop(&mut self) {
+        drop(self.release());
+    }
+}
+
+/// Count rejected responses already written by the in-pod burst client.
+fn held_quota_denials(pod: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let script = "count=0; for file in /tmp/quota-*; do [ -f \"$file\" ] || continue; if grep -Eq '^HTTP/[0-9.]+ 429 ' \"$file\"; then count=$((count + 1)); fi; done; printf '%s\\n' \"$count\"";
+    let output = kubectl_barrier("west", &["exec", pod, "--", "sh", "-c", script])?;
+    Ok(String::from_utf8(output.stdout)?.trim().parse::<usize>()?)
+}
+
+/// Read the active-reservation count in one bounded Valkey exec while requests
+/// remain held. Using the server's TIME keeps expiry checks on its own clock.
+fn held_active_reservations() -> Result<u64, Box<dyn std::error::Error>> {
+    let script = format!(
+        "set -eu; set -- $(valkey-cli -a \"${{VALKEY_PASSWORD}}\" --no-auth-warning time); [ \"$#\" -eq 2 ]; now=$(($1 * 1000 + $2 / 1000)); valkey-cli -a \"${{VALKEY_PASSWORD}}\" --no-auth-warning zcount \"{QUOTA_KEY_PREFIX}:v2:active\" \"($now\" +inf"
+    );
+    let output = kubectl_barrier(
+        "west",
+        &["exec", &format!("deploy/{VALKEY_DEPLOY}"), "--", "sh", "-c", &script],
+    )?;
+    Ok(String::from_utf8(output.stdout)?.trim().parse::<u64>()?)
+}
+
+/// Wait for all capacity reservations and all remaining denials before release.
+fn await_held_quota_decisions(pod: &str, burst: usize) -> Result<(u64, usize), Box<dyn std::error::Error>> {
+    let capacity = u64::from(CAPACITY_TOKENS / RESERVED_TOKENS);
+    let expected_denials = burst.saturating_sub(usize::try_from(capacity)?);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let last = (held_active_reservations()?, held_quota_denials(pod)?);
+        if last.0 == capacity && last.1 >= expected_denials {
+            return Ok(last);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("backend barrier did not observe overlapping quota decisions: held={} denied={} expected={capacity}/{expected_denials}", last.0, last.1).into());
+        }
+        std::thread::park_timeout(Duration::from_millis(200));
+    }
 }
 
 /// Launch a true concurrent burst from an already-running client pod.
@@ -1052,7 +1313,11 @@ fn quota_usage_tokens() -> Result<u64, Box<dyn std::error::Error>> {
         30,
     )?;
     let mut total: u64 = 0;
+    let mut seen = BTreeSet::new();
     for key in keys.lines().filter(|line| !line.trim().is_empty()) {
+        if !seen.insert(key) {
+            continue;
+        }
         let Some(index) = key.rsplit(':').next().and_then(|index| index.parse::<u64>().ok()) else {
             continue;
         };
@@ -1580,7 +1845,7 @@ fn await_overlay_convergence() -> Result<Overlays, Box<dyn std::error::Error>> {
 }
 
 /// Return the site set represented in an accepted consumer overlay.
-fn overlay_sites(view: &OverlayView) -> std::collections::BTreeSet<String> {
+fn overlay_sites(view: &OverlayView) -> BTreeSet<String> {
     view.candidates.iter().map(|candidate| candidate.site.clone()).collect()
 }
 
@@ -1588,7 +1853,7 @@ fn overlay_sites(view: &OverlayView) -> std::collections::BTreeSet<String> {
 /// regional-policy candidate set and one exact Grid revision.
 fn regional_policy_convergence_ready(
     observations: &[ConsumerObservation],
-    expected_sites: &std::collections::BTreeSet<String>,
+    expected_sites: &BTreeSet<String>,
     previous_revision: Option<&str>,
 ) -> Option<(Overlays, String)> {
     if observations.len() != CONSUMERS.len() {
@@ -1621,8 +1886,9 @@ fn regional_policy_convergence_ready(
 
 /// Wait until both consumers have served a stable regional-policy revision.
 fn await_regional_policy_convergence(
-    expected_sites: &std::collections::BTreeSet<String>,
+    expected_sites: &BTreeSet<String>,
     previous_revision: Option<&str>,
+    expected_revision: Option<&str>,
 ) -> Result<(Overlays, String), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + OVERLAY_CONVERGENCE_TIMEOUT;
     let mut pending: Option<String> = None;
@@ -1630,6 +1896,7 @@ fn await_regional_policy_convergence(
         let observations = observe_consumers();
         if let Some((overlays, revision)) =
             regional_policy_convergence_ready(&observations, expected_sites, previous_revision)
+                .filter(|(_, revision)| expected_revision.is_none_or(|expected| revision == expected))
         {
             if pending.as_deref() == Some(revision.as_str()) {
                 return Ok((overlays, revision));
@@ -1640,7 +1907,7 @@ fn await_regional_policy_convergence(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "regional policy did not converge to {expected_sites:?} across both consumers: {}",
+                "regional policy did not converge to {expected_sites:?} at revision {expected_revision:?} across both consumers: {}",
                 convergence_diagnostics(&observations)
             )
             .into());
@@ -1723,16 +1990,39 @@ fn probe_and_record(
     Ok(record(results, result))
 }
 
-/// Scenario: missing and malformed auth are rejected before any reservation.
+/// Scenario: rejected credentials do not charge the shared quota window.
 fn scenario_auth_rejection(results: &mut Vec<HttpResult>) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
+    reset_window();
     await_reservations_settled()?;
     let before = quota_usage_tokens()?;
-    let outcomes = [
-        probe_and_record(results, "missing-auth", CONSUMER_A, Credential::Missing)?,
-        probe_and_record(results, "malformed-auth", CONSUMER_A, Credential::Malformed)?,
-        probe_and_record(results, "wrong-password", CONSUMER_A, Credential::WrongPassword)?,
-    ];
-    let after = quota_usage_tokens()?;
+    if before != 0 {
+        return Err(
+            format!("rejected-credentials proof requires an empty quota window; observed {before} tokens").into(),
+        );
+    }
+    let mut outcomes = Vec::new();
+    let mut usage_after_each = Vec::new();
+    let mut observation_millis = Vec::new();
+    for (label, credential) in [
+        ("missing-auth", Credential::Missing),
+        ("malformed-auth", Credential::Malformed),
+        ("wrong-password", Credential::WrongPassword),
+    ] {
+        let started = Instant::now();
+        let outcome = probe_and_record(results, label, CONSUMER_A, credential)?;
+        let usage = quota_usage_tokens()?;
+        let elapsed = started.elapsed();
+        if !auth_observation_is_current(elapsed) {
+            return Err(format!("{label}: quota observation took {elapsed:?}, exceeding the rolling window").into());
+        }
+        outcomes.push(outcome);
+        usage_after_each.push(usage);
+        observation_millis.push(elapsed.as_millis());
+    }
+    let after = usage_after_each
+        .last()
+        .copied()
+        .ok_or("no rejected-credential probes were recorded")?;
     let all_401 = outcomes.iter().all(|outcome| *outcome == Outcome::Unauthorized);
     let statuses = outcomes
         .iter()
@@ -1741,12 +2031,27 @@ fn scenario_auth_rejection(results: &mut Vec<HttpResult>) -> Result<ScenarioResu
     let facts = BTreeMap::from([
         ("statuses".to_owned(), serde_json::json!(statuses)),
         (
+            "quota_usage_tokens_after_each".to_owned(),
+            serde_json::json!(usage_after_each),
+        ),
+        ("observation_millis".to_owned(), serde_json::json!(observation_millis)),
+        (
             "quota_usage_tokens_delta".to_owned(),
             serde_json::json!(after.saturating_sub(before)),
         ),
     ]);
-    let detail = "bad auth rejected without reserving quota".to_owned();
-    Ok(scenario("auth_rejection", all_401 && after <= before, detail, facts))
+    let detail = "bad auth rejected without charging quota".to_owned();
+    Ok(scenario(
+        "auth_rejection",
+        all_401 && usage_after_each.iter().all(|usage| *usage == 0),
+        detail,
+        facts,
+    ))
+}
+
+/// A rejected-credential charge cannot expire within its own observation.
+fn auth_observation_is_current(elapsed: Duration) -> bool {
+    elapsed < Duration::from_secs(WINDOW_SECS)
 }
 
 /// Scenario: readiness/probe traffic does not consume the inference quota.
@@ -1826,8 +2131,8 @@ fn scenario_shared_budget(
     ))
 }
 
-/// Fire `count` concurrent valid probes and sample the shared reservation
-/// ledger while they overlap.
+/// Hold admitted requests at all backends while the remaining probes reach
+/// the shared quota decision.
 ///
 /// One pre-created client pod forks all curl processes in its own network
 /// namespace. This is a real simultaneous burst: unlike independent `kubectl
@@ -1835,36 +2140,58 @@ fn scenario_shared_budget(
 fn concurrent_admitted(count: usize) -> Result<ConcurrentEvidence, Box<dyn std::error::Error>> {
     let client = create_concurrency_client()?;
     let clients = ConcurrencyClients(vec![client.clone()]);
-    let completed = std::sync::Arc::new(AtomicBool::new(false));
-    let probe_completed = std::sync::Arc::clone(&completed);
-    let handle = std::thread::spawn(move || {
-        let result = exec_concurrent_probes(&client, count).map_err(|error| error.to_string());
-        probe_completed.store(true, Ordering::Release);
-        result
-    });
-    let start = Instant::now();
-    let mut max_active = 0;
-    let mut max_active_tokens = 0;
-    while !completed.load(Ordering::Acquire) {
-        let (active, tokens) = active_reservations()?;
-        max_active = max_active.max(active);
-        max_active_tokens = max_active_tokens.max(tokens);
-        if start.elapsed() >= Duration::from_secs(90) {
-            return Err("concurrent probes did not complete within 90s".into());
+    await_reservations_settled()?;
+    let mut barrier = BackendBarrier::pause()?;
+    barrier.verify_held()?;
+    let probe_client = client.clone();
+    let burst_started = Instant::now();
+    let handle =
+        std::thread::spawn(move || exec_concurrent_probes(&probe_client, count).map_err(|error| error.to_string()));
+    let held = await_held_quota_decisions(&client, count).and_then(|facts| {
+        if burst_started.elapsed() >= BACKEND_BARRIER_VERIFY_BUDGET {
+            return Err("quota decisions arrived too late to verify and release held probes".into());
         }
-        std::thread::park_timeout(Duration::from_millis(50));
+        barrier.verify_held()?;
+        if burst_started.elapsed() >= BACKEND_BARRIER_RELEASE_BUDGET {
+            return Err("backend verification left too little time to release held probes".into());
+        }
+        Ok(facts)
+    });
+    let release = barrier.release();
+    let release_elapsed_millis = burst_started.elapsed().as_millis();
+    let joined = handle
+        .join()
+        .map_err(|_panic| "concurrent probe thread panicked".to_owned())
+        .and_then(std::convert::identity);
+    let errors = [
+        held.as_ref().err().map(ToString::to_string),
+        release.as_ref().err().map(ToString::to_string),
+        joined.as_ref().err().cloned(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(errors.join("; ").into());
     }
-    let results = match handle.join() {
-        Ok(inner) => inner.map_err(std::io::Error::other)?,
-        Err(_panic) => return Err("concurrent probe thread panicked".into()),
-    };
+    if release_elapsed_millis >= u128::from(RESERVATION_TIMEOUT_SECS).saturating_mul(1_000) {
+        return Err("backend release exceeded the quota reservation lifetime".into());
+    }
+    let (held_reservations, held_denials) = held?;
+    release?;
+    let results = joined.map_err(std::io::Error::other)?;
     let admitted = results
         .iter()
         .filter(|result| classify(result.status) == Outcome::Admitted)
         .count();
+    let max_active = held_reservations;
+    let max_active_tokens = held_reservations.saturating_mul(u64::from(RESERVED_TOKENS));
     drop(clients);
     Ok(ConcurrentEvidence {
         admitted,
+        held_reservations,
+        held_denials,
+        release_elapsed_millis,
         max_active,
         max_active_tokens,
         results,
@@ -1873,11 +2200,8 @@ fn concurrent_admitted(count: usize) -> Result<ConcurrentEvidence, Box<dyn std::
 
 /// Scenario: concurrent reservations never admit more than the window allows.
 ///
-/// The pre-created clients issue requests together. Their terminal outcomes
-/// prove that the atomic reservation boundary admitted no more than the
-/// configured reservation ceiling. The active-reservation ledger remains
-/// diagnostic evidence only: a fast VCR response may settle a reservation
-/// before a separate Kubernetes exec can observe it.
+/// The VCR engines keep admitted requests open until the Valkey ledger shows
+/// four overlapping reservations and the other four requests report 429.
 fn scenario_concurrency(results: &mut Vec<HttpResult>) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
     reset_window();
     let burst = 8;
@@ -1900,6 +2224,18 @@ fn scenario_concurrency(results: &mut Vec<HttpResult>) -> Result<ScenarioResult,
         ("concurrent_burst".to_owned(), serde_json::json!(burst)),
         ("concurrent_admitted".to_owned(), serde_json::json!(concurrent.admitted)),
         (
+            "held_reservations".to_owned(),
+            serde_json::json!(concurrent.held_reservations),
+        ),
+        (
+            "held_quota_denials".to_owned(),
+            serde_json::json!(concurrent.held_denials),
+        ),
+        (
+            "release_elapsed_millis".to_owned(),
+            serde_json::json!(concurrent.release_elapsed_millis),
+        ),
+        (
             "max_active_reservations".to_owned(),
             serde_json::json!(concurrent.max_active),
         ),
@@ -1918,9 +2254,11 @@ fn scenario_concurrency(results: &mut Vec<HttpResult>) -> Result<ScenarioResult,
         ("unexpected_statuses".to_owned(), serde_json::json!(unexpected_statuses)),
         ("quota_usage_tokens".to_owned(), serde_json::json!(usage)),
     ]);
-    let passed = concurrent.admitted >= 1
+    let passed = concurrent.admitted == usize::try_from(CAPACITY_TOKENS / RESERVED_TOKENS)?
         && saw_quota_denial
         && terminal_outcomes
+        && concurrent.held_reservations == u64::from(CAPACITY_TOKENS / RESERVED_TOKENS)
+        && concurrent.held_denials == burst - concurrent.admitted
         && concurrent_admission_within_reservation_capacity(concurrent.admitted)
         && usage <= u64::from(CAPACITY_TOKENS);
     Ok(scenario(
@@ -2105,6 +2443,7 @@ fn scenario_valkey_outage(results: &mut Vec<HttpResult>) -> Result<ScenarioResul
 /// each exact previous value for cleanup.
 fn replace_token_regional_policy(
     policy: &serde_json::Value,
+    original_policies: &mut Option<BTreeMap<String, Option<serde_json::Value>>>,
 ) -> Result<BTreeMap<String, Option<serde_json::Value>>, Box<dyn std::error::Error>> {
     let network = kubectl("west", &["get", "gridnetwork", LOGICAL_NETWORK, "-o", "json"], 30)?;
     let network: serde_json::Value = serde_json::from_slice(&network.stdout)?;
@@ -2121,6 +2460,9 @@ fn replace_token_regional_policy(
             .ok_or_else(|| format!("token-rate-limit GridNetwork has no {name} reference"))?;
         previous.insert(name.to_owned(), gateway.get("regionalPolicy").cloned());
         gateway["regionalPolicy"] = policy.clone();
+    }
+    if original_policies.is_none() {
+        *original_policies = Some(previous.clone());
     }
     let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
     kubectl(
@@ -2249,13 +2591,20 @@ fn set_token_regional_policy_geography(
 fn restore_token_regional_policy_geography(
     original: &[TokenRegionalSiteState],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut errors = Vec::new();
     for site in original {
-        patch_token_regional_grid_site_region(
+        if let Err(error) = patch_token_regional_grid_site_region(
             &site.resource,
             site.region.as_ref().unwrap_or(&serde_json::Value::Null),
-        )?;
+        ) {
+            errors.push(format!("{} ({}): {error}", site.site_id, site.resource));
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("could not restore GridSite regions: {}", errors.join("; ")).into())
+    }
 }
 
 /// Read one preferred provider's complete selector before temporary withdrawal.
@@ -2372,7 +2721,7 @@ fn read_metrics(site: &str, resource: &str, remote_port: u16) -> Result<String, 
     String::from_utf8(output.stdout).map_err(Into::into)
 }
 
-/// Sum integer Prometheus counter samples matching an optional label fragment.
+/// Sum integral Prometheus counter samples matching an optional label fragment.
 fn metric_counter_total(
     metrics: &str,
     prefix: &str,
@@ -2382,13 +2731,30 @@ fn metric_counter_total(
     let mut total = 0_u64;
     for line in metrics
         .lines()
-        .filter(|line| line.starts_with(prefix) && required_fragment.is_none_or(|fragment| line.contains(fragment)))
+        .filter(|line| required_fragment.is_none_or(|fragment| line.contains(fragment)))
     {
-        let value = line
+        let Some(suffix) = line.strip_prefix(prefix) else {
+            continue;
+        };
+        let sample = if prefix.ends_with('{') || suffix.starts_with('{') {
+            suffix
+                .rsplit_once('}')
+                .ok_or("malformed Prometheus counter label set")?
+                .1
+        } else if suffix.chars().next().is_some_and(char::is_whitespace) {
+            suffix
+        } else {
+            continue;
+        };
+        let value = sample
             .split_whitespace()
-            .last()
+            .next()
             .ok_or("malformed Prometheus counter sample")?
-            .parse::<u64>()?;
+            .parse::<f64>()?;
+        if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
+            return Err(format!("invalid Prometheus counter sample value {value}").into());
+        }
+        let value = value.to_string().parse::<u64>()?;
         total = total.checked_add(value).ok_or("Prometheus counter sum overflow")?;
         found = true;
     }
@@ -2397,14 +2763,87 @@ fn metric_counter_total(
         .ok_or_else(|| format!("metrics had no {prefix} counter samples").into())
 }
 
+/// Identity of the one running provider-gateway process being scraped.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct GatewayProcess {
+    /// Kubernetes pod name.
+    pod: String,
+    /// Kubernetes pod UID, which changes on recreation.
+    uid: String,
+    /// Restart count of the Praxis container in this pod.
+    restart_count: u64,
+}
+
+/// Require one stable provider-gateway pod before and after its counter scrape.
+fn provider_gateway_process(site: &str) -> Result<GatewayProcess, Box<dyn std::error::Error>> {
+    let output = kubectl(
+        site,
+        &[
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/instance=provider-gateway",
+            "-o",
+            "json",
+        ],
+        30,
+    )?;
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let pods = list
+        .pointer("/items")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("pod list has no items")?;
+    let active = pods
+        .iter()
+        .filter(|pod| pod.pointer("/metadata/deletionTimestamp").is_none())
+        .collect::<Vec<_>>();
+    let [pod] = active.as_slice() else {
+        return Err(format!(
+            "{site}: expected exactly one active provider-gateway pod, found {}",
+            active.len()
+        )
+        .into());
+    };
+    let name = pod
+        .pointer("/metadata/name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("gateway pod has no name")?;
+    let uid = pod
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("gateway pod has no UID")?;
+    let statuses = pod
+        .pointer("/status/containerStatuses")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("gateway pod has no container status")?;
+    let praxis = statuses
+        .iter()
+        .find(|status| status.get("name").and_then(serde_json::Value::as_str) == Some("praxis"))
+        .ok_or("gateway pod has no Praxis container status")?;
+    let restart_count = praxis
+        .get("restartCount")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("gateway Praxis container has no restart count")?;
+    Ok(GatewayProcess {
+        pod: name.to_owned(),
+        uid: uid.to_owned(),
+        restart_count,
+    })
+}
+
 /// Snapshot all backend and provider-gateway POST counters for no-contact proof.
 fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let mut backends = BTreeMap::new();
     let mut gateways = BTreeMap::new();
+    let mut gateway_processes = BTreeMap::new();
     for site in CLUSTERS {
         let backend_service = format!("service/vcr-inference-{site}");
         let backend_metrics = read_metrics(site, &backend_service, 8000)?;
-        let gateway_metrics = read_metrics(site, "deployment/provider-gateway", 9901)?;
+        let process = provider_gateway_process(site)?;
+        let gateway_metrics = read_metrics(site, &format!("pod/{}", process.pod), 9901)?;
+        if provider_gateway_process(site)? != process {
+            return Err(format!("{site}: provider gateway restarted during metrics collection").into());
+        }
         backends.insert(
             site.to_owned(),
             metric_counter_total(&backend_metrics, "vllm:request_success_total", None)?,
@@ -2413,10 +2852,12 @@ fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Err
             site.to_owned(),
             metric_counter_total(&gateway_metrics, "praxis_http_requests_total{", Some("method=\"POST\""))?,
         );
+        gateway_processes.insert(site.to_owned(), process);
     }
     Ok(serde_json::json!({
         "backend_success_total": backends,
         "provider_gateway_post_total": gateways,
+        "provider_gateway_process": gateway_processes,
     }))
 }
 
@@ -2424,6 +2865,7 @@ fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Err
 fn provider_activity_unchanged(before: &serde_json::Value, after: &serde_json::Value) -> bool {
     before.pointer("/backend_success_total") == after.pointer("/backend_success_total")
         && before.pointer("/provider_gateway_post_total") == after.pointer("/provider_gateway_post_total")
+        && before.pointer("/provider_gateway_process") == after.pointer("/provider_gateway_process")
 }
 
 /// Record a probe and require an attributed success from exactly one site.
@@ -2445,7 +2887,7 @@ fn require_site(
 fn require_fallback_site(
     results: &mut Vec<HttpResult>,
     response: HttpResult,
-    permitted: &std::collections::BTreeSet<String>,
+    permitted: &BTreeSet<String>,
     step: &str,
 ) -> Result<HttpResult, Box<dyn std::error::Error>> {
     let passed = response.status == 200
@@ -2472,10 +2914,10 @@ fn require_fallback_site(
 fn scenario_regional_policy_consumers(
     results: &mut Vec<HttpResult>,
 ) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
-    let all_sites = std::collections::BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
-    let fallback_sites = std::collections::BTreeSet::from(["central".to_owned(), "east".to_owned()]);
-    let west_only = std::collections::BTreeSet::from(["west".to_owned()]);
-    let no_sites = std::collections::BTreeSet::new();
+    let all_sites = BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
+    let fallback_sites = BTreeSet::from(["central".to_owned(), "east".to_owned()]);
+    let west_only = BTreeSet::from(["west".to_owned()]);
+    let no_sites = BTreeSet::new();
     let affinity = serde_json::json!({
         "mode": "affinity",
         "preferredRegions": ["west"],
@@ -2490,9 +2932,11 @@ fn scenario_regional_policy_consumers(
     let mut preferred = None;
     let mut preferred_withdrawn = false;
     let mut regional_site_geography = Vec::new();
+    let mut baseline_revision = None;
 
     let body = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let (_, baseline_revision) = await_regional_policy_convergence(&all_sites, None)?;
+        let (_, baseline) = await_regional_policy_convergence(&all_sites, None, None)?;
+        baseline_revision = Some(baseline.clone());
         set_token_regional_policy_geography(&mut regional_site_geography)?;
         facts.insert(
             "configured_geography".to_owned(),
@@ -2510,9 +2954,9 @@ fn scenario_regional_policy_consumers(
                     .collect::<Vec<_>>()
             ),
         );
-        original_policies = Some(replace_token_regional_policy(&affinity)?);
+        replace_token_regional_policy(&affinity, &mut original_policies)?;
         let (affinity_overlays, affinity_revision) =
-            await_regional_policy_convergence(&all_sites, Some(&baseline_revision))?;
+            await_regional_policy_convergence(&all_sites, Some(&baseline), None)?;
         reset_window();
         let affinity_a = require_site(
             results,
@@ -2548,11 +2992,14 @@ fn scenario_regional_policy_consumers(
 
         let preferred_snapshot = read_provider_selector("west")?;
         let withdrawn_selector = excluded_provider_selector(&preferred_snapshot)?;
-        patch_provider_selector(&preferred_snapshot, &withdrawn_selector)?;
         preferred = Some(preferred_snapshot);
         preferred_withdrawn = true;
+        patch_provider_selector(
+            preferred.as_ref().ok_or("west provider selector was not retained")?,
+            &withdrawn_selector,
+        )?;
         let (fallback_overlays, fallback_revision) =
-            await_regional_policy_convergence(&fallback_sites, Some(&affinity_revision))?;
+            await_regional_policy_convergence(&fallback_sites, Some(&affinity_revision), None)?;
         let fallback_a = require_fallback_site(
             results,
             probe_with_session(
@@ -2589,7 +3036,7 @@ fn scenario_regional_policy_consumers(
         patch_provider_selector(restored_preferred, &restored_preferred.selector)?;
         preferred_withdrawn = false;
         let (recovered_overlays, recovered_revision) =
-            await_regional_policy_convergence(&all_sites, Some(&fallback_revision))?;
+            await_regional_policy_convergence(&all_sites, Some(&fallback_revision), None)?;
         reset_window();
         let recovered_a = require_site(
             results,
@@ -2613,7 +3060,7 @@ fn scenario_regional_policy_consumers(
             }),
         );
 
-        let previous_affinity = replace_token_regional_policy(&locked)?;
+        let previous_affinity = replace_token_regional_policy(&locked, &mut original_policies)?;
         if previous_affinity
             .values()
             .any(|policy| policy.as_ref() != Some(&affinity))
@@ -2621,7 +3068,7 @@ fn scenario_regional_policy_consumers(
             return Err("hard lock did not replace the affinity policy on both consumers".into());
         }
         let (locked_overlays, locked_revision) =
-            await_regional_policy_convergence(&west_only, Some(&recovered_revision))?;
+            await_regional_policy_convergence(&west_only, Some(&recovered_revision), None)?;
         reset_window();
         let locked_a = require_site(
             results,
@@ -2648,9 +3095,10 @@ fn scenario_regional_policy_consumers(
         let locked_preferred = preferred.as_ref().ok_or("west provider selector was not retained")?;
         let locked_withdrawal_selector = excluded_provider_selector(locked_preferred)?;
         let activity_before = read_provider_activity()?;
-        patch_provider_selector(locked_preferred, &locked_withdrawal_selector)?;
         preferred_withdrawn = true;
-        let (empty_overlays, empty_revision) = await_regional_policy_convergence(&no_sites, Some(&locked_revision))?;
+        patch_provider_selector(locked_preferred, &locked_withdrawal_selector)?;
+        let (empty_overlays, empty_revision) =
+            await_regional_policy_convergence(&no_sites, Some(&locked_revision), None)?;
         let no_route_a = probe_with_session(
             "regional-no-route-a",
             CONSUMER_A,
@@ -2710,7 +3158,8 @@ fn scenario_regional_policy_consumers(
     }
     if restoration_errors.is_empty()
         && original_policies.is_some()
-        && let Err(error) = await_regional_policy_convergence(&all_sites, None)
+        && let Some(baseline) = baseline_revision.as_deref()
+        && let Err(error) = await_regional_policy_convergence(&all_sites, None, Some(baseline))
     {
         restoration_errors.push(format!("restored overlay and serving revisions: {error}"));
     }
@@ -3419,6 +3868,12 @@ mod tests {
     }
 
     #[test]
+    fn rejected_auth_observation_expires_at_the_quota_window_boundary() {
+        assert!(auth_observation_is_current(Duration::from_secs(WINDOW_SECS - 1)));
+        assert!(!auth_observation_is_current(Duration::from_secs(WINDOW_SECS)));
+    }
+
+    #[test]
     fn curl_pod_overrides_meet_restricted_pod_security() {
         let overrides: serde_json::Value = serde_json::from_str(&curl_pod_overrides(
             "probe",
@@ -3539,7 +3994,7 @@ mod tests {
 
     #[test]
     fn regional_policy_gate_requires_both_consumers_to_serve_the_changed_revision() {
-        let expected = std::collections::BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
+        let expected = BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
         let observations = vec![
             gate_observation(CONSUMER_A, "regional-rev", "regional-rev", "regional-rev"),
             gate_observation(CONSUMER_B, "regional-rev", "regional-rev", "regional-rev"),
@@ -3552,6 +4007,13 @@ mod tests {
     fn concurrent_reservation_ceiling_accepts_a_fast_settled_burst() {
         assert!(concurrent_admission_within_reservation_capacity(4));
         assert!(!concurrent_admission_within_reservation_capacity(5));
+    }
+
+    #[test]
+    fn barrier_release_budget_precedes_reservation_and_curl_expiry() {
+        let latest_release = BACKEND_BARRIER_RELEASE_BUDGET + Duration::from_secs(BACKEND_BARRIER_COMMAND_SECS + 1);
+        assert!(latest_release < Duration::from_secs(RESERVATION_TIMEOUT_SECS));
+        assert!(latest_release < Duration::from_secs(CONCURRENT_PROBE_TIMEOUT_SECS));
     }
 
     #[test]
@@ -3686,6 +4148,38 @@ mod tests {
             metric_counter_total(metrics, "praxis_http_requests_total{", Some("method=\"POST\"")).unwrap(),
             10
         );
+    }
+
+    #[test]
+    fn metric_counters_accept_integral_floats_and_optional_timestamps() {
+        let metrics = concat!(
+            "vllm:request_success_total{model=\"test\"} 7.0\n",
+            "vllm:request_success_total{model=\"other\"} 2 1700000000000\n",
+            "vllm:request_success_total{model=\"brace}label\"} 1\n",
+        );
+        assert_eq!(
+            metric_counter_total(metrics, "vllm:request_success_total", None).unwrap(),
+            10
+        );
+        for invalid in ["-1", "1.5", "+Inf", "NaN", "18446744073709551616"] {
+            let sample = format!("vllm:request_success_total {invalid}\n");
+            metric_counter_total(&sample, "vllm:request_success_total", None).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn provider_activity_requires_same_gateway_process() {
+        let before = serde_json::json!({
+            "backend_success_total": {"west": 3},
+            "provider_gateway_post_total": {"west": 3},
+            "provider_gateway_process": {"west": {"pod": "gateway-1", "uid": "uid-1", "restart_count": 0}},
+        });
+        let mut after = before.clone();
+        assert!(provider_activity_unchanged(&before, &after));
+        *after
+            .pointer_mut("/provider_gateway_process/west/restart_count")
+            .expect("test gateway process restart count exists") = serde_json::json!(1);
+        assert!(!provider_activity_unchanged(&before, &after));
     }
 
     #[test]
