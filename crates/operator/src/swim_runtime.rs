@@ -177,7 +177,12 @@ fn wire_plaintext<'data>(key: &KeyState, data: &'data [u8]) -> Result<std::borro
         KeyState::Key(key) => swim::crypto::decrypt(key, data)
             .map(std::borrow::Cow::Owned)
             .map_err(|_e| Rejected::Unauthenticated),
-        KeyState::Plain if data.starts_with(&swim::crypto::MAGIC) => Err(Rejected::EncryptedWithoutKey),
+        KeyState::Plain
+            if data.starts_with(&swim::crypto::MAGIC)
+                && data.get(swim::crypto::MAGIC.len()).copied() == Some(swim::crypto::ENCRYPTED_VERSION) =>
+        {
+            Err(Rejected::EncryptedWithoutKey)
+        }
         KeyState::Plain => Ok(std::borrow::Cow::Borrowed(data)),
         KeyState::Pending => Err(Rejected::Pending),
     }
@@ -2812,6 +2817,14 @@ mod tests {
             Err(Rejected::EncryptedWithoutKey),
             "a plaintext peer must reject encrypted frames before Foca decodes them"
         );
+        // A plaintext packet whose prefix happens to be "GRID" but lacks the
+        // encrypted-version byte must still pass through as valid plaintext.
+        let fake_grid_header: [u8; 4] = *b"GRID";
+        assert_eq!(
+            wire_plaintext(&KeyState::Plain, &fake_grid_header).expect("plain GRID prefix").as_ref(),
+            b"GRID"
+        );
+
         assert_eq!(
             wire_plaintext(&KeyState::Plain, b"ping").expect("plain").as_ref(),
             b"ping"
