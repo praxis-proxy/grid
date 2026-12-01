@@ -531,43 +531,7 @@ fn run(
         "Grid Gateway watcher observed its mounted serving configuration".to_owned(),
     );
 
-    wait_for_relay_samples(operator_metrics_port, Duration::from_secs(120))?;
-    let metrics = read_operator_metrics(operator_metrics_port)?;
-    let local_a = sample_value(
-        &metrics,
-        "grid_provider_in_flight_requests",
-        &[("grid_site", "pool-a"), ("grid_provider", "llmd-pool-a-provider")],
-    )
-    .ok_or("pool-a operator metrics contain no local EPP signal sample")?;
-    let relayed_b = sample_value(
-        &metrics,
-        "grid_provider_in_flight_requests",
-        &[("grid_site", "pool-b"), ("grid_provider", "llmd-pool-b-provider")],
-    )
-    .ok_or("pool-a operator metrics contain no relayed pool-b signal sample")?;
-    if local_a >= relayed_b {
-        return Err(format!(
-            "expected pool-a to have lower measured pressure than pool-b, got {local_a} >= {relayed_b}"
-        )
-        .into());
-    }
-    record(
-        observations,
-        format!(
-            "EPP scrape and operator-to-operator mTLS relay observed: pool-a in-flight={local_a}, pool-b in-flight={relayed_b}"
-        ),
-    );
-    record(
-        observations,
-        format!(
-            "pool-a peer-poll success counter: {}",
-            metric_counter(
-                &metrics,
-                "grid_peer_poll_total",
-                &[("peer", "pool-b"), ("outcome", "ok")]
-            )
-        ),
-    );
+    verify_initial_signal_relay(operator_metrics_port, observations)?;
 
     verify_weighted_site_distribution(
         gateway_http_port,
@@ -1025,6 +989,51 @@ fn run(
                 &gateway_metrics,
                 "grid_route_decisions_total",
                 &[("site", "pool-b"), ("model", VCR_MODEL), ("reason", "routed")]
+            )
+        ),
+    );
+    Ok(())
+}
+
+/// Verify that the initial local and relayed signals establish the expected pressure order.
+fn verify_initial_signal_relay(
+    operator_metrics_port: u16,
+    observations: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_relay_samples(operator_metrics_port, Duration::from_secs(120))?;
+    let metrics = read_operator_metrics(operator_metrics_port)?;
+    let local_a = sample_value(
+        &metrics,
+        "grid_provider_in_flight_requests",
+        &[("grid_site", "pool-a"), ("grid_provider", "llmd-pool-a-provider")],
+    )
+    .ok_or("pool-a operator metrics contain no local EPP signal sample")?;
+    let relayed_b = sample_value(
+        &metrics,
+        "grid_provider_in_flight_requests",
+        &[("grid_site", "pool-b"), ("grid_provider", "llmd-pool-b-provider")],
+    )
+    .ok_or("pool-a operator metrics contain no relayed pool-b signal sample")?;
+    if local_a >= relayed_b {
+        return Err(format!(
+            "expected pool-a to have lower measured pressure than pool-b, got {local_a} >= {relayed_b}"
+        )
+        .into());
+    }
+    record(
+        observations,
+        format!(
+            "EPP scrape and operator-to-operator mTLS relay observed: pool-a in-flight={local_a}, pool-b in-flight={relayed_b}"
+        ),
+    );
+    record(
+        observations,
+        format!(
+            "pool-a peer-poll success counter: {}",
+            metric_counter(
+                &metrics,
+                "grid_peer_poll_total",
+                &[("peer", "pool-b"), ("outcome", "ok")]
             )
         ),
     );
