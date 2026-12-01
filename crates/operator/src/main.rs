@@ -7571,11 +7571,11 @@ mod tests {
         published.rounds.record(&peers, UNIX_EPOCH);
         let rounds = published.rounds.render_bounded(operator::signals::MAX_RELAY_BYTES);
         assert_eq!(rounds.rows_omitted, 0);
-        let (body, _) = local_relay(&published, None, &[], operator::signals::ClockReading::now());
-        assert!(body.starts_with(&rounds.body));
-        assert!(!body.contains("grid_provider=\"local-provider\""));
-        assert!(body.contains("grid_provider=\"peer-provider\""));
-        assert!(body.len() <= operator::signals::MAX_RELAY_BYTES);
+        let (relay_with_many_rounds, _) = local_relay(&published, None, &[], operator::signals::ClockReading::now());
+        assert!(relay_with_many_rounds.starts_with(&rounds.body));
+        assert!(!relay_with_many_rounds.contains("grid_provider=\"local-provider\""));
+        assert!(relay_with_many_rounds.contains("grid_provider=\"peer-provider\""));
+        assert!(relay_with_many_rounds.len() <= operator::signals::MAX_RELAY_BYTES);
         assert_eq!(published.relay_capacity.exceeded(), Some(true));
     }
 
