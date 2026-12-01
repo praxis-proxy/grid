@@ -1517,6 +1517,12 @@ the operator; a gateway with a clock ahead may withdraw the route early. The
 gateway must never extend the deadline or apply a grace period after it.
 Gateways without the declaration receive no discovered candidates.
 
+The requirement covers every router mode that consumes discovered candidates:
+Praxis `intelligent_route` reads the overlay, and the embedded `grid_site_route`
+reads the serving config. A discovered candidate whose `expires_at` does not
+parse, or lies outside the representable range, must be treated as unroutable
+rather than as a static candidate without a deadline.
+
 The embedded gateway carries the same deadline in its watched serving config as
 `expires_at_ms`. It checks the deadline during route selection and pinned
 requests, using the same 30-second allowance; expiry therefore remains enforced
