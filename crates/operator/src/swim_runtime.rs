@@ -182,7 +182,7 @@ fn wire_plaintext<'data>(key: &KeyState, data: &'data [u8]) -> Result<std::borro
                 && data.get(swim::crypto::MAGIC.len()).copied() == Some(swim::crypto::ENCRYPTED_VERSION) =>
         {
             Err(Rejected::EncryptedWithoutKey)
-        }
+        },
         KeyState::Plain => Ok(std::borrow::Cow::Borrowed(data)),
         KeyState::Pending => Err(Rejected::Pending),
     }
@@ -2819,16 +2819,12 @@ mod tests {
         );
         let fake_grid_header: [u8; 4] = *b"GRID";
         assert_eq!(
-            wire_plaintext(&KeyState::Plain, &fake_grid_header).expect("plain GRID prefix").as_ref(),
+            wire_plaintext(&KeyState::Plain, &fake_grid_header)
+                .expect("plain GRID prefix")
+                .as_ref(),
             b"GRID"
         );
-        let plaintext_grid_header = [
-            b'G',
-            b'R',
-            b'I',
-            b'D',
-            swim::crypto::ENCRYPTED_VERSION.wrapping_add(1),
-        ];
+        let plaintext_grid_header = [b'G', b'R', b'I', b'D', swim::crypto::ENCRYPTED_VERSION.wrapping_add(1)];
         assert_eq!(
             wire_plaintext(&KeyState::Plain, &plaintext_grid_header)
                 .expect("plain GRID prefix with another version")
