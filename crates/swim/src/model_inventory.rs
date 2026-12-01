@@ -55,6 +55,15 @@ const SIGNATURE_DOMAIN: &[u8] = b"praxis-grid/swim/model-inventory-frame/v1";
 /// Binary prefix distinguishing inventory broadcasts from state broadcasts.
 const MODEL_INVENTORY_BROADCAST_MAGIC: &[u8; 8] = b"AGNMIF01";
 
+/// Decode bound for one inventory frame.
+///
+/// A frame's wire size is already bounded by the SWIM payload budget, but
+/// bincode also claims `models.len() * size_of::<String>()` while it reserves
+/// the decoded model list, so the bound has to cover that claim on top of the
+/// bytes the frame can occupy. Without it a frame that carries many short names
+/// decodes as `LimitExceeded` even though it fits the transport.
+const MAX_FRAME_DECODE_BYTES: usize = crate::budget::MAX_SWIM_PACKET_BYTES + MAX_INVENTORY_MODELS * size_of::<String>();
+
 /// One signed part of a complete provider model inventory.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelInventoryFrame {
@@ -218,7 +227,7 @@ impl ModelInventoryBroadcast {
         let payload = bytes.get(MODEL_INVENTORY_BROADCAST_MAGIC.len()..).unwrap_or(&[]);
         let (broadcast, consumed) = bincode::serde::decode_from_slice::<Self, _>(
             payload,
-            bincode::config::standard().with_limit::<{ crate::budget::MAX_SWIM_PACKET_BYTES }>(),
+            bincode::config::standard().with_limit::<MAX_FRAME_DECODE_BYTES>(),
         )?;
         if consumed != payload.len() || broadcast.version != MODEL_INVENTORY_FRAME_VERSION {
             return Err(bincode::error::DecodeError::Other("invalid model inventory broadcast"));
@@ -389,9 +398,11 @@ impl ModelInventory {
     ///
     /// Names are packed in sorted order into as many frames as the measured
     /// application payload budget allows, so a large inventory needs few
-    /// broadcasts and each signed frame stays admissible from any process of
-    /// the origin site. An empty inventory produces one authoritative empty
-    /// frame.
+    /// broadcasts. The frames are sized for the longest source header any member
+    /// can present rather than the origin's own, because a frame is re-encoded
+    /// beside the header of whichever node forwards it; a frame that only fit
+    /// the origin would be stranded at a longer-named relay. An empty inventory
+    /// produces one authoritative empty frame.
     ///
     /// # Errors
     ///
@@ -399,7 +410,7 @@ impl ModelInventory {
     /// inventories that exceed the name or model limits, digest failures, or a
     /// record that cannot fit one frame at the measured budget.
     pub fn frames(&self) -> Result<Vec<ModelInventoryFrame>, InventoryFrameError> {
-        let budget = crate::budget::site_payload_budget(&self.origin_site)
+        let budget = crate::budget::relay_safe_payload_budget()
             .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))?;
         self.frames_within(budget)
     }
@@ -1044,8 +1055,7 @@ mod tests {
             .unwrap_or_else(|_error| std::process::abort());
         let single = measured.first().unwrap_or_else(|| std::process::abort());
         let frame_bytes = signed_frame_bytes(&inventory, single).unwrap_or_else(|_error| std::process::abort());
-        let budget_bytes =
-            crate::budget::site_payload_budget(&inventory.origin_site).unwrap_or_else(|_error| std::process::abort());
+        let budget_bytes = crate::budget::relay_safe_payload_budget().unwrap_or_else(|_error| std::process::abort());
 
         let Err(error) = inventory.frames() else {
             std::process::abort();
@@ -1312,6 +1322,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_carrying_many_short_names_round_trips_through_decode() -> Result<(), Box<dyn std::error::Error>> {
+        let names: Vec<String> = (0..MAX_INVENTORY_MODELS).map(|index| format!("m{index:04}")).collect();
+        let broadcasts = broadcasts(&inventory_of(1, names))?;
+        let many = broadcasts
+            .iter()
+            .find(|broadcast| broadcast.frame.models.len() > 64)
+            .unwrap_or_else(|| std::process::abort());
+
+        let bytes = many.encode()?;
+        assert!(
+            bytes.len() <= frame_budget()?,
+            "the frame must fit the payload budget it was packed for"
+        );
+        assert_eq!(
+            ModelInventoryBroadcast::decode(&bytes)?,
+            many.clone(),
+            "a frame carrying many short names must decode within the frame bound"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn decode_rejects_a_wrong_discriminator_or_trailing_bytes() -> Result<(), Box<dyn std::error::Error>> {
         let broadcast = broadcasts(&inventory(1, &["a"]))?
             .pop()
@@ -1427,9 +1459,9 @@ mod tests {
         format!("{index:03}{}", "x".repeat(MAX_MODEL_NAME_BYTES - 3))
     }
 
-    /// The measured application payload budget of the test origin.
+    /// The measured relay-safe application payload budget.
     fn frame_budget() -> Result<usize, InventoryFrameError> {
-        crate::budget::site_payload_budget("site-a")
+        crate::budget::relay_safe_payload_budget()
             .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))
     }
 

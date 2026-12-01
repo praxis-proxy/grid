@@ -35,7 +35,7 @@ pub mod signing;
 /// State snapshot payloads for SWIM custom broadcasts.
 pub mod state_broadcast;
 
-pub use budget::{MAX_SWIM_PACKET_BYTES, site_payload_budget, state_broadcast_byte_budget};
+pub use budget::{MAX_SWIM_PACKET_BYTES, relay_safe_payload_budget, state_broadcast_byte_budget};
 pub use event::MemberEvent;
 pub use identity::NodeId;
 pub use model_inventory::{

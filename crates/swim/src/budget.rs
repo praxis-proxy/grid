@@ -16,10 +16,10 @@
 //! ```
 //!
 //! [`state_broadcast_byte_budget`] measures the header with the publishing
-//! node's own identity and a worst-case destination. [`site_payload_budget`]
-//! additionally reserves the worst-case address and generation for the
-//! publishing site, so an encoder can size a record from the site name alone
-//! and still be admissible from any process of that site.
+//! node's own identity and a worst-case destination. [`relay_safe_payload_budget`]
+//! instead reserves the longest source header any member can present, because a
+//! gossiped record is re-encoded beside the header of whichever node forwards
+//! it, not only beside the header of the site that framed it.
 
 use std::{
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
@@ -65,19 +65,22 @@ pub fn state_broadcast_byte_budget(local_id: &NodeId) -> Result<usize, bincode::
     payload_budget(local_id)
 }
 
-/// Compute the payload budget an encoder may assume for records published by
-/// `origin_site`.
+/// Compute the payload budget for a record any member may relay.
 ///
-/// The result reserves the worst-case address and generation a process of that
-/// site can present, so a record sized from this budget is admissible from any
-/// process of the site and not just the one that framed it.
+/// Foca re-encodes a gossiped record beside the header of the node that forwards
+/// it and only puts the item in a packet that holds it whole, so a record packed
+/// close to the publishing node's own budget strands at a forwarding node whose
+/// site name is longer: the item stays queued and is retried without ever
+/// fitting. Sizing against this budget reserves the longest source header any
+/// member can present, so a record within it is deliverable from every node in
+/// the grid and not just from the site that framed it.
 ///
 /// # Errors
 ///
 /// Returns an encode error if the synthetic header cannot be serialized with
 /// the configured foca codec.
-pub fn site_payload_budget(origin_site: &str) -> Result<usize, bincode::error::EncodeError> {
-    payload_budget(&worst_case_identity(origin_site))
+pub fn relay_safe_payload_budget() -> Result<usize, bincode::error::EncodeError> {
+    payload_budget(&worst_case_identity(&"r".repeat(MAX_SITE_NAME_BYTES)))
 }
 
 /// Return the largest foca packet size that keeps an encrypted datagram inside
@@ -89,19 +92,22 @@ pub fn foca_packet_size() -> NonZeroUsize {
 
 /// Compute one payload budget from the serialized foca header for `local_id`.
 fn payload_budget(local_id: &NodeId) -> Result<usize, bincode::error::EncodeError> {
+    Ok(MAX_FOCA_PACKET_BYTES
+        .saturating_sub(header_bytes(local_id)?)
+        .saturating_sub(CUSTOM_BROADCAST_LENGTH_PREFIX_BYTES))
+}
+
+/// Measure the widest foca header a node with `local_id` can put on the wire.
+fn header_bytes(local_id: &NodeId) -> Result<usize, bincode::error::EncodeError> {
     // A node states its own identity but addresses an arbitrary peer, which may
     // be the longest supported site name at a dual-stack or IPv6 address.
-    let worst_case_dst = worst_case_identity(&"x".repeat(MAX_SITE_NAME_BYTES));
     let header = foca::Header {
         src: local_id.clone(),
         src_incarnation: u16::MAX,
-        dst: worst_case_dst,
+        dst: worst_case_identity(&"d".repeat(MAX_SITE_NAME_BYTES)),
         message: foca::Message::Broadcast,
     };
-    let header_length = bincode::serde::encode_to_vec(header, bincode::config::standard())?.len();
-    Ok(MAX_FOCA_PACKET_BYTES
-        .saturating_sub(header_length)
-        .saturating_sub(CUSTOM_BROADCAST_LENGTH_PREFIX_BYTES))
+    Ok(bincode::serde::encode_to_vec(header, bincode::config::standard())?.len())
 }
 
 /// Return the widest identity a process of `site_name` can present.
@@ -132,43 +138,57 @@ mod tests {
     }
 
     #[test]
-    fn a_maximum_site_name_identity_keeps_a_positive_budget() {
-        let budget = site_payload_budget(&"s".repeat(MAX_SITE_NAME_BYTES)).unwrap_or_else(|_| std::process::abort());
+    fn a_relayed_record_fits_every_members_packet() {
+        let budget = relay_safe_payload_budget().unwrap_or_else(|_| std::process::abort());
 
         assert!(
             budget > 0 && budget < MAX_FOCA_PACKET_BYTES,
-            "a maximum-length site name must still leave record bytes inside the packet, got {budget}"
+            "a relay must still have record bytes inside the packet, got {budget}"
         );
-    }
-
-    #[test]
-    fn site_budget_never_exceeds_the_budget_a_real_node_is_admitted_with() {
-        let address = SocketAddr::from(([127, 0, 0, 1], 7946));
         for site in ["a", "site-a", &"s".repeat(63), &"s".repeat(MAX_SITE_NAME_BYTES)] {
-            let node = NodeId::new(site.to_owned(), address);
-            let admitted = state_broadcast_byte_budget(&node).unwrap_or_else(|_| std::process::abort());
-            let framed = site_payload_budget(site).unwrap_or_else(|_| std::process::abort());
+            let header = header_bytes(&worst_case_identity(site)).unwrap_or_else(|_| std::process::abort());
+            let packet = header
+                .saturating_add(CUSTOM_BROADCAST_LENGTH_PREFIX_BYTES)
+                .saturating_add(budget);
 
             assert!(
-                framed <= admitted,
-                "{site:?}: framing {framed} must fit the {admitted} bytes a published frame is admitted with"
+                packet <= MAX_FOCA_PACKET_BYTES,
+                "{site:?}: a header of {header} bytes beside a relayed {budget}-byte record must fit {MAX_FOCA_PACKET_BYTES} bytes, got {packet}"
             );
             assert_eq!(
-                site_payload_budget(site).unwrap_or_else(|_| std::process::abort()),
-                framed,
-                "framing budgets must be deterministic"
+                relay_safe_payload_budget().unwrap_or_else(|_| std::process::abort()),
+                budget,
+                "relay budgets must be deterministic"
             );
         }
     }
 
     #[test]
-    fn a_longer_site_name_leaves_less_payload() {
-        let short = site_payload_budget("a").unwrap_or_else(|_| std::process::abort());
-        let long = site_payload_budget(&"s".repeat(MAX_SITE_NAME_BYTES)).unwrap_or_else(|_| std::process::abort());
+    fn the_longest_source_header_sets_the_relay_budget() {
+        let relay = relay_safe_payload_budget().unwrap_or_else(|_| std::process::abort());
+        let longest = payload_budget(&worst_case_identity(&"s".repeat(MAX_SITE_NAME_BYTES)))
+            .unwrap_or_else(|_| std::process::abort());
+
+        assert_eq!(
+            relay, longest,
+            "the relay budget must be what the longest possible member can forward"
+        );
+    }
+
+    #[test]
+    fn a_short_named_member_can_publish_more_than_it_can_relay() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 7946));
+        let node = NodeId::new("site-a".to_owned(), address);
+        let admitted = state_broadcast_byte_budget(&node).unwrap_or_else(|_| std::process::abort());
+        let relay = relay_safe_payload_budget().unwrap_or_else(|_| std::process::abort());
 
         assert!(
-            long < short,
-            "the longer source identity must consume payload space, {long} vs {short}"
+            relay < admitted,
+            "the relay budget of {relay} must stay below the {admitted} bytes a short-named member is admitted with"
+        );
+        assert!(
+            relay > 0,
+            "reserving the longest source header must leave record bytes for every member"
         );
     }
 }

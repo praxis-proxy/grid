@@ -322,17 +322,19 @@ modes and full exchange.
 Every Grid record is measured against the SWIM payload budget derived from the
 1,400-byte UDP datagram, so `foca`'s packet limit stays where it is and no
 broadcast depends on IP fragmentation. The signed provider inventory is split
-into frames that each fit the budget computed for the publishing site, which
-also reserves the worst-case source address and generation any process of that
-site can present. Frames carry the inventory digest, revision, expiry, and
-their position in the frame count, so a receiver installs the inventory only
-after every frame arrives. A record too large to fit one frame fails before
-signing with the measured frame size and the budget it missed rather than
-being dropped by the transport. That refusal is reachable only at the extreme
-edge of the accepted identity limits: an origin, grid, provider, and UID that
-together fill their byte limits leave less room than one frame needs for its
-signature and digest, so the operator logs which provider was refused instead
-of gossiping a partial inventory.
+into frames sized for the longest source header any member can present, not for
+the origin's own header, because a gossiped frame is re-encoded beside the
+header of whichever node forwards it; a frame packed to the origin's own limit
+would fit there and strand at a longer-named relay, staying queued while peers
+that are not directly reached never install the inventory. Frames carry the
+inventory digest, revision, expiry, and their position in the frame count, so a
+receiver installs the inventory only after every frame arrives. A record too
+large to fit one frame fails before signing with the measured frame size and
+the budget it missed rather than being dropped by the transport. That refusal
+is reachable only at the extreme edge of the accepted identity limits: an
+origin, grid, provider, and UID that together fill their byte limits leave less
+room than one frame needs for its signature and digest, so the operator logs
+which provider was refused instead of gossiping a partial inventory.
 
 ## Single-Site and Combined Deployments
 

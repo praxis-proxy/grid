@@ -1132,35 +1132,6 @@ mod tests {
     ///
     /// Returns a) everything A generated during the exchange so callers can continue
     /// processing timers, and b) the most recent set of messages A received from B.
-    /// Publish the signed provider metadata an inventory frame is bound to.
-    fn publish_inventory_metadata(
-        source: &mut SwimNode,
-        receiver: &mut SwimNode,
-        private_key: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut snapshot = provider_snap("site-a", 0.2);
-        for provider in snapshot.providers.values_mut() {
-            provider.models.clear();
-        }
-        let mut state = StateBroadcast::new("site-a".to_owned(), 1, snapshot, None)
-            .with_grid_id(Some("grid-a".to_owned()))
-            .with_provider_uids(vec![crate::ProviderUid {
-                identity: crate::ProviderIdentity {
-                    network: "net".to_owned(),
-                    site: "site-a".to_owned(),
-                    provider: "provider-1".to_owned(),
-                },
-                uid: "uid-a".to_owned(),
-            }])
-            .with_signed_at(Some(now_ms()));
-        state.signature = Some(crate::signing::sign_ecdsa_p256(private_key, &state.signable_bytes()?)?);
-        source.publish_state_broadcast(&state)?;
-        for message in source.broadcast().messages {
-            drop(receiver.handle_data(&message.data));
-        }
-        Ok(())
-    }
-
     fn establish_membership(
         node_a: &mut SwimNode,
         node_b: &mut SwimNode,
@@ -1550,6 +1521,97 @@ mod tests {
         assert!(
             node_b.model_inventories().is_empty(),
             "changed policy purges old inventory and UID history"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_the_origin_sized_survives_relay_by_a_longer_named_site() -> Result<(), Box<dyn std::error::Error>> {
+        let origin = "site-a";
+        let relay = "a-relay-site-with-a-longer-name-than-the-origin";
+        let far = "f".repeat(crate::budget::MAX_SITE_NAME_BYTES);
+        let id_origin = local_id(origin, 19_260);
+        let id_relay = local_id(relay, 19_261);
+        let id_far = NodeId::new(far, "[::1]:19262".parse().unwrap_or_else(|_| std::process::abort()));
+        let (mut node_origin, _) = make_node(origin, 19_260);
+        let (mut node_relay, _) = make_node(relay, 19_261);
+        let (mut node_far, _) = (SwimNode::new(id_far.clone()), ());
+        establish_membership(&mut node_origin, &mut node_relay, &id_origin, &id_relay);
+        establish_membership(&mut node_relay, &mut node_far, &id_relay, &id_far);
+        let (private_key, public_key) = generate_signing_key_and_pubkey();
+        node_origin.enforce_signed_grid("grid-a", "net");
+        node_relay.enforce_signed_grid("grid-a", "net");
+        node_far.enforce_signed_grid("grid-a", "net");
+        for node in [&mut node_origin, &mut node_relay, &mut node_far] {
+            node.pin_origin_for_grid("grid-a", origin.to_owned(), vec![public_key.clone()])?;
+        }
+        publish_inventory_metadata(&mut node_origin, &mut node_relay, &private_key)?;
+        for _ in 0..4 {
+            for message in node_relay.broadcast().messages {
+                drop(node_far.handle_data(&message.data));
+            }
+        }
+        assert!(
+            !node_far.state_snapshot().providers.is_empty(),
+            "the far site needs the provider metadata a frame is bound to"
+        );
+
+        let expected = ModelInventory {
+            origin_site: origin.to_owned(),
+            grid_id: "grid-a".to_owned(),
+            network_id: "net".to_owned(),
+            provider_id: "provider-1".to_owned(),
+            provider_uid: "uid-a".to_owned(),
+            revision: 1,
+            expires_at_ms: now_ms().saturating_add(60_000),
+            models: (0..200).map(|index| format!("m{index:04}")).collect(),
+        };
+        let frames = expected.frames()?;
+        assert!(frames.len() > 1, "the inventory must span several frames");
+
+        // Each frame travels one hop at a time: the origin broadcasts it, the
+        // relay accepts and re-broadcasts it, and only then does the next frame
+        // follow. A short-named origin packs frames close to its own header
+        // budget, so a frame only reaches the far site if the relay can encode
+        // it beside its own, longer source header.
+        let mut relayed = 0_usize;
+        for frame in frames {
+            let signed = frame.sign(origin, "grid-a", &private_key, now_ms())?;
+            let broadcast = ModelInventoryBroadcast::new(origin.to_owned(), "grid-a".to_owned(), signed);
+            assert!(
+                broadcast.encode()?.len() <= state_broadcast_byte_budget(&id_relay)?,
+                "a frame must fit the budget the relaying site is admitted with"
+            );
+            node_origin.publish_model_inventory_broadcast(&broadcast)?;
+            for _ in 0..2 {
+                for message in node_origin.broadcast().messages {
+                    assert!(
+                        message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES,
+                        "the origin must never hand an over-budget frame to the transport"
+                    );
+                    drop(node_relay.handle_data(&message.data));
+                }
+            }
+            for _ in 0..2 {
+                for message in node_relay.broadcast().messages {
+                    assert!(
+                        message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES,
+                        "a frame the relay cannot fit must never reach the wire"
+                    );
+                    relayed = relayed.saturating_add(1);
+                    drop(node_far.handle_data(&message.data));
+                }
+            }
+        }
+
+        assert!(
+            relayed > 0,
+            "a frame packed for the origin must still leave the relay's queue"
+        );
+        assert_eq!(
+            node_far.model_inventories(),
+            [expected],
+            "the far site must install the whole inventory through the longer-named relay"
         );
         Ok(())
     }
@@ -2001,6 +2063,35 @@ mod tests {
     }
 
     // Test Utilities
+
+    /// Publish the signed provider metadata an inventory frame is bound to.
+    fn publish_inventory_metadata(
+        source: &mut SwimNode,
+        receiver: &mut SwimNode,
+        private_key: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = provider_snap("site-a", 0.2);
+        for provider in snapshot.providers.values_mut() {
+            provider.models.clear();
+        }
+        let mut state = StateBroadcast::new("site-a".to_owned(), 1, snapshot, None)
+            .with_grid_id(Some("grid-a".to_owned()))
+            .with_provider_uids(vec![crate::ProviderUid {
+                identity: crate::ProviderIdentity {
+                    network: "net".to_owned(),
+                    site: "site-a".to_owned(),
+                    provider: "provider-1".to_owned(),
+                },
+                uid: "uid-a".to_owned(),
+            }])
+            .with_signed_at(Some(now_ms()));
+        state.signature = Some(crate::signing::sign_ecdsa_p256(private_key, &state.signable_bytes()?)?);
+        source.publish_state_broadcast(&state)?;
+        for message in source.broadcast().messages {
+            drop(receiver.handle_data(&message.data));
+        }
+        Ok(())
+    }
 
     /// An inventory matching the signed provider test advertisement.
     fn grid_provider_inventory(grid: &str, network: &str) -> ModelInventory {
