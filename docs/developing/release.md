@@ -112,7 +112,7 @@ Before opening a release preparation pull request:
 - [ ] Review pull request labels so generated release notes are useful.
 
 The first-class integration qualifications are documented in
-[the documentation index](../README.md#integration-qualifications). They build
+[the evaluation and end-to-end guide](ci-kind-e2e.md#choose-a-scenario). They build
 isolated Kind environments, exercise runtime behavior, record evidence, and
 clean up their resources.
 
