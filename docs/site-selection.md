@@ -19,7 +19,8 @@ sites with room, then sites not marked full. If none remain, all healthy sites
 are eligible. Entirely missing telemetry stays a fallback. Affinity narrows
 only within the selected tier.
 Within the preferred queue-free tier, a finite `rho` crossing `1` alone does
-not remove a non-full site. When every remaining site has fresh, finite rho,
+not remove a non-full site. At or above that threshold, the preferred tier requires
+an observed queue below the backlog threshold. A missing queue reading leaves the site eligible for fallback. When every remaining site has fresh, finite rho,
 measured saturation is a soft preference. A site marked full or backlogged
 remains in the established fallback tier while an eligible queue-free site
 exists.
@@ -29,7 +30,9 @@ fresh, finite rho, even if capacity is unknown. A site's pressure preference is
 `1 / (1 + rho)`, so a larger rho reduces but does not zero its share. With three
 or more sites, the gateway draws two by configured capacity and weight, then
 uses their relative pressure preferences to decide whether to move the request
-to the second site. With two sites, it weights each by configured capacity and
+to the second site. For example, with three equal-capacity, equally weighted sites at
+pressures 0.95, 0 and 0, the first site receives about 17% of requests
+(its one-third initial draw times a retention probability of 1/1.95). With two sites, it weights each by configured capacity and
 weight times `1 / (1 + rho)`, with each share bounded to 10–90 percent. Unknown
 capacity receives the mean known capacity, or equal weights when all capacities
 are unknown. Missing or unusable rho uses the existing capacity/score fallback.

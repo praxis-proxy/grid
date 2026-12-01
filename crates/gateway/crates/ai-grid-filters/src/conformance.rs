@@ -1901,8 +1901,8 @@ mod tests {
                                 let draws = routed_to(&snapshot, &candidate.site);
                                 if waiting {
                                     assert_eq!(draws, 0, "backlog remains excluded beside a clear pool");
-                                } else if queue.is_none() && kv.is_none() {
-                                    assert_eq!(draws, 0, "no telemetry remains a fallback beside a clear pool");
+                                } else if queue.is_none() && comparator.is_none_or(|rho| rho >= 1.0) {
+                                    assert_eq!(draws, 0, "unknown queue and no observed room beside a clear pool");
                                 } else {
                                     assert!(
                                         draws > 0,
