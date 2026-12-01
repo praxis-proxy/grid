@@ -484,6 +484,21 @@ spec:
 EOF
 }
 
+# Retry the final log snapshot while a container in the Pod is starting.
+snapshot_pod_logs() {
+  local ctx=$1 ns=$2 pod=$3 label=$4 log=$5 attempt
+  for attempt in {1..6}; do
+    if kubectl --context "$ctx" -n "$ns" logs "$pod" --all-containers --prefix >"$log" 2>&1; then
+      return 0
+    fi
+    if [[ $label != final || $attempt == 6 ]] ||
+      ! grep -Eq '^Error from server \(BadRequest\): container .* is waiting to start: (PodInitializing|ContainerCreating)$' "$log"; then
+      return 1
+    fi
+    sleep 2
+  done
+}
+
 # snapshot_logs <context> <label>: every container, init and hook pods included.
 # Returns nonzero when any listing or log fetch fails.
 snapshot_logs() {
@@ -492,7 +507,7 @@ snapshot_logs() {
   for ns in "$NS" "$ENS"; do
     pods=$(kubectl --context "$1" -n "$ns" get pods -o jsonpath='{.items[*].metadata.name}') || { rc=1; continue; }
     for pod in $pods; do
-      kubectl --context "$1" -n "$ns" logs "$pod" --all-containers --prefix >"$dir/$2-$pod.log" 2>&1 || rc=1
+      snapshot_pod_logs "$1" "$ns" "$pod" "$2" "$dir/$2-$pod.log" || rc=1
     done
   done
   return "$rc"
