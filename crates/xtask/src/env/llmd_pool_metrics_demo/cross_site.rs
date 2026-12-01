@@ -9,7 +9,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process::Command,
+    io::{Read as _, Write as _},
+    process::{Command, Stdio},
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -23,9 +24,9 @@ use super::{
     CLUSTERS, CONSUMER_TLS_SECRET, CurlProbeDiagnostic, DemoContext, GRID_NETWORK_NAME, GRID_SERVING_CONFIGMAP,
     GRID_SERVING_GATEWAY, GRID_SERVING_GATEWAY_PORT, GRID_SERVING_METRICS_PORT, GRID_SERVING_SITE, GRID_SYSTEM_NS,
     MetricsTransport, OPERATOR_METRICS_PORT, OVERLAY_CONFIGMAP, PROVIDER_GATEWAY_PORT, PortForwardGuard, ProofResult,
-    VCR_MODEL, curl_probe_diagnostics, find_free_port, format_utc_iso, get_configmap_data_key, kind_context, kubectl,
-    run_cluster_prefix, send_inference_request, set_simulator_fake_metrics_with_endpoint_kv,
-    set_simulator_waiting_requests, split_image_reference,
+    ScoringFlavor, VCR_MODEL, curl_probe_diagnostics, find_free_port, format_utc_iso, get_configmap_data_key,
+    kind_context, kubectl, run_cluster_prefix, send_inference_probe, send_inference_request,
+    set_simulator_fake_metrics_with_endpoint_kv, set_simulator_waiting_requests, split_image_reference,
 };
 
 /// One live peer is sufficient for the two-site topology used by this proof.
@@ -773,58 +774,17 @@ fn run(
         ),
     );
 
-    verify_weighted_site_distribution(
-        gateway_http_port,
-        gateway_metrics_port,
-        "pool-a",
-        false,
-        "lower-pressure-baseline",
-        attribution,
-        Duration::from_secs(120),
-    )
-    .map(|distribution| record(observations, format!("lower-pressure baseline: {distribution}")))?;
-    let gateway_uid = gateway_pod_uid(&local_context)?;
-    let gateway_reloads_before_shift = applied_gateway_reload_count(gateway_metrics_port)?;
-
-    set_cross_site_waiting_requests(
-        "pool-a",
-        CROSS_SITE_HIGHER_WAITING_REQUESTS,
+    prove_live_pressure_shift(
         context.scoring_flavor,
         mtls,
-    )?;
-    set_cross_site_waiting_requests("pool-b", 0, context.scoring_flavor, mtls)?;
-    wait_for_pressure_order_recorded(
-        operator_metrics_port,
-        "pool-b",
-        context.scoring_flavor,
-        Duration::from_secs(120),
-        observations,
-        "pool-a operator observed the post-shift pressure order",
-    )?;
-    verify_weighted_site_distribution(
+        &local_context,
         gateway_http_port,
         gateway_metrics_port,
-        "pool-b",
-        true,
-        "live-pressure-shift",
+        operator_metrics_port,
         attribution,
-        Duration::from_secs(120),
-    )
-    .map(|distribution| record(observations, format!("live pressure shift: {distribution}")))?;
-    let gateway_uid_after_shift = gateway_pod_uid(&local_context)?;
-    if gateway_uid != gateway_uid_after_shift {
-        return Err(format!(
-            "Grid Gateway pod changed during the A-to-B signal shift: {gateway_uid} -> {gateway_uid_after_shift}"
-        )
-        .into());
-    }
-    if (applied_gateway_reload_count(gateway_metrics_port)? - gateway_reloads_before_shift).abs() > f64::EPSILON {
-        return Err("Grid Gateway reloaded serving configuration during the signal-only pressure shift".into());
-    }
-    record(
         observations,
-        format!("Grid Gateway pod UID remained {gateway_uid}; its serving-config reload count stayed unchanged"),
-    );
+    )?;
+    let gateway_uid = gateway_pod_uid(&local_context)?;
 
     let metrics_before_signal_loss = read_gateway_metrics(gateway_metrics_port)?;
     let active_site_metrics = require_active_signal_gauges(&metrics_before_signal_loss, "pool-a", POOL_A_PROVIDER)?;
@@ -908,6 +868,7 @@ fn run(
     )?;
     wait_for_relay_samples(operator_metrics_port, context.scoring_flavor, Duration::from_secs(120))?;
     verify_weighted_site_distribution(
+        context.scoring_flavor,
         gateway_http_port,
         gateway_metrics_port,
         "pool-a",
@@ -938,6 +899,7 @@ fn run(
         "pool-a operator observed the restored pressure order",
     )?;
     let pre_pin_route = verify_weighted_site_distribution(
+        context.scoring_flavor,
         gateway_http_port,
         gateway_metrics_port,
         "pool-a",
@@ -1195,6 +1157,7 @@ fn run(
         "pool-a operator observed the recovered pressure order",
     )?;
     verify_weighted_site_distribution(
+        context.scoring_flavor,
         gateway_http_port,
         gateway_metrics_port,
         "pool-b",
@@ -1242,6 +1205,94 @@ fn run(
                 "grid_route_decisions_total",
                 &[("site", "pool-b"), ("reason", "routed")]
             )
+        ),
+    );
+    Ok(())
+}
+
+/// Prove a live A-to-B pressure shift without changing Gateway process or topology.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the live proof needs its explicit ports, scoring contract, and evidence sinks"
+)]
+fn prove_live_pressure_shift(
+    scoring_flavor: ScoringFlavor,
+    mtls: bool,
+    local_context: &str,
+    gateway_http_port: u16,
+    gateway_metrics_port: u16,
+    operator_metrics_port: u16,
+    attribution: &mut RoutingAttributionDiagnostics,
+    observations: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    verify_weighted_site_distribution(
+        scoring_flavor,
+        gateway_http_port,
+        gateway_metrics_port,
+        "pool-a",
+        false,
+        "lower-pressure-baseline",
+        attribution,
+        Duration::from_secs(120),
+    )
+    .map(|distribution| record(observations, format!("lower-pressure baseline: {distribution}")))?;
+    let gateway_uid = gateway_pod_uid(local_context)?;
+    let serving_config_before_shift = get_configmap_data_key(
+        local_context,
+        GRID_SYSTEM_NS,
+        GRID_SERVING_CONFIGMAP,
+        "serving-config.json",
+    )?;
+    let gateway_reloads_before_shift = applied_gateway_reload_count(gateway_metrics_port)?;
+
+    set_cross_site_waiting_requests("pool-a", CROSS_SITE_HIGHER_WAITING_REQUESTS, scoring_flavor, mtls)?;
+    set_cross_site_waiting_requests("pool-b", 0, scoring_flavor, mtls)?;
+    wait_for_pressure_order_recorded(
+        operator_metrics_port,
+        "pool-b",
+        scoring_flavor,
+        Duration::from_secs(120),
+        observations,
+        "pool-a operator observed the post-shift pressure order",
+    )?;
+    verify_weighted_site_distribution(
+        scoring_flavor,
+        gateway_http_port,
+        gateway_metrics_port,
+        "pool-b",
+        true,
+        "live-pressure-shift",
+        attribution,
+        Duration::from_secs(120),
+    )
+    .map(|distribution| record(observations, format!("live pressure shift: {distribution}")))?;
+    let gateway_uid_after_shift = gateway_pod_uid(local_context)?;
+    if gateway_uid != gateway_uid_after_shift {
+        return Err(format!(
+            "Grid Gateway pod changed during the A-to-B signal shift: {gateway_uid} -> {gateway_uid_after_shift}"
+        )
+        .into());
+    }
+    let serving_config_after_shift = get_configmap_data_key(
+        local_context,
+        GRID_SYSTEM_NS,
+        GRID_SERVING_CONFIGMAP,
+        "serving-config.json",
+    )?;
+    if serving_config_before_shift != serving_config_after_shift {
+        return Err(format!(
+            "Grid Gateway serving configuration changed during the A-to-B signal shift: before_sha256={}, after_sha256={}",
+            hex::encode(Sha256::digest(serving_config_before_shift.as_bytes())),
+            hex::encode(Sha256::digest(serving_config_after_shift.as_bytes())),
+        )
+        .into());
+    }
+    let gateway_reload_delta = applied_gateway_reload_count(gateway_metrics_port)? - gateway_reloads_before_shift;
+    record(
+        observations,
+        format!(
+            "Grid Gateway pod UID remained {gateway_uid}; serving-config SHA-256 stayed {}; applied serving-config reload delta={gateway_reload_delta:.0} while simulator ConfigMaps rolled",
+            hex::encode(Sha256::digest(serving_config_after_shift.as_bytes())),
         ),
     );
     Ok(())
@@ -1466,12 +1517,18 @@ fn set_regional_policy_geography(original: &mut Vec<RegionalSiteState>) -> Resul
 /// Restore exactly the regional metadata present before the qualification.
 fn restore_regional_policy_geography(original: &[RegionalSiteState]) -> Result<(), Box<dyn std::error::Error>> {
     let context = kind_context(GRID_SERVING_SITE);
+    let mut errors = Vec::new();
     for site in original {
-        kubectl_patch_json(
+        if let Err(error) = kubectl_patch_json(
             &context,
             &format!("gridsite/{}", site.resource),
             &serde_json::json!({"spec": {"region": site.region}}),
-        )?;
+        ) {
+            errors.push(format!("{}: {error}", site.resource));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("regional geography restoration failed: {}", errors.join("; ")).into());
     }
     Ok(())
 }
@@ -1518,32 +1575,16 @@ fn wait_for_regional_consumer_publication(
     let deadline = Instant::now() + timeout;
     let mut last = String::from("consumer configurations unavailable");
     while Instant::now() < deadline {
-        let overlay_result = get_configmap_data_key(&context, GRID_SYSTEM_NS, OVERLAY_CONFIGMAP, "routing-config.json");
-        let serving_result =
-            get_configmap_data_key(&context, GRID_SYSTEM_NS, GRID_SERVING_CONFIGMAP, "serving-config.json");
-        match (overlay_result, serving_result) {
-            (Ok(overlay_config), Ok(serving_config)) => {
-                let overlay_groups = regional_candidate_groups(&overlay_config);
-                let serving_groups = regional_candidate_groups(&serving_config);
-                last = format!("overlay={overlay_groups:?}, serving={serving_groups:?}");
-                if matches!(
-                    (&overlay_groups, &serving_groups),
-                    (Ok(overlay), Ok(serving)) if overlay == &expected_overlay && serving == &expected_serving
-                ) {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let overlay_revision = regional_overlay_revision(&context)?;
-                    wait_for_ai_consumer_revision(&context, &overlay_revision, remaining)?;
-                    wait_for_grid_serving_revision(&serving_config, remaining)?;
-                    return Ok(format!(
-                        "regional candidate groups published and served: intelligent_route={expected_overlay:?} revision={overlay_revision}, grid_site_route={expected_serving:?}"
-                    ));
-                }
+        match regional_consumer_publication(&context, &expected_overlay, &expected_serving, deadline) {
+            Ok(revision) if Instant::now() < deadline => {
+                return Ok(format!(
+                    "regional candidate groups published and served: intelligent_route={expected_overlay:?} revision={revision}, grid_site_route={expected_serving:?}"
+                ));
             },
-            (overlay, serving) => {
-                last = format!("overlay={:?}, serving={:?}", overlay.err(), serving.err());
-            },
+            Ok(_) => "publication was observed after the deadline".clone_into(&mut last),
+            Err(error) => last = error.to_string(),
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())));
     }
     Err(format!(
         "regional consumer publication did not converge within {timeout:?}: expected overlay={expected_overlay:?}, serving={expected_serving:?}; {last}"
@@ -1551,70 +1592,139 @@ fn wait_for_regional_consumer_publication(
     .into())
 }
 
-/// Read the content-addressed overlay revision that Praxis must load before routing is probed.
-fn regional_overlay_revision(context: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let config_map = kubectl_json(context, "get", &format!("configmap/{OVERLAY_CONFIGMAP}"))?;
-    config_map
+/// One ConfigMap value and the API identity that supplied it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConfigMapSnapshot {
+    /// Immutable ConfigMap identity.
+    uid: String,
+    /// Version that changes on every ConfigMap update.
+    resource_version: String,
+    /// Requested data key value.
+    value: String,
+}
+
+/// Routing payload, semantic revision, and ConfigMap identity from one API read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RegionalOverlaySnapshot {
+    /// ConfigMap metadata and routing configuration.
+    config_map: ConfigMapSnapshot,
+    /// Content-addressed overlay revision.
+    revision: String,
+}
+
+/// Read one ConfigMap data key and its API identity within the shared deadline.
+fn config_map_snapshot(
+    context: &str,
+    name: &str,
+    key: &str,
+    deadline: Instant,
+) -> Result<ConfigMapSnapshot, Box<dyn std::error::Error>> {
+    let config_map = kubectl_json_until(context, &format!("configmap/{name}"), deadline)?;
+    Ok(ConfigMapSnapshot {
+        uid: config_map
+            .pointer("/metadata/uid")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("ConfigMap {name} has no UID"))?
+            .to_owned(),
+        resource_version: config_map
+            .pointer("/metadata/resourceVersion")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("ConfigMap {name} has no resourceVersion"))?
+            .to_owned(),
+        value: config_map
+            .pointer(&format!("/data/{key}"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("ConfigMap {name} has no {key} data key"))?
+            .to_owned(),
+    })
+}
+
+/// Read the routing payload and semantic revision from the same API response.
+fn regional_overlay_snapshot(
+    context: &str,
+    deadline: Instant,
+) -> Result<RegionalOverlaySnapshot, Box<dyn std::error::Error>> {
+    let config_map = kubectl_json_until(context, &format!("configmap/{OVERLAY_CONFIGMAP}"), deadline)?;
+    let value = config_map
+        .pointer("/data/routing-config.json")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("regional overlay ConfigMap has no routing configuration")?;
+    let revision = config_map
         .pointer("/metadata/annotations/grid.praxis.fast~1overlay-revision")
         .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "regional overlay ConfigMap has no semantic revision annotation".into())
+        .ok_or("regional overlay ConfigMap has no semantic revision annotation")?
+        .to_owned();
+    let uid = config_map
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("regional overlay ConfigMap has no UID")?
+        .to_owned();
+    let resource_version = config_map
+        .pointer("/metadata/resourceVersion")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("regional overlay ConfigMap has no resourceVersion")?
+        .to_owned();
+    Ok(RegionalOverlaySnapshot {
+        config_map: ConfigMapSnapshot {
+            uid,
+            resource_version,
+            value: value.to_owned(),
+        },
+        revision,
+    })
 }
 
-/// Wait for the Praxis intelligent-route consumer to accept and serve one exact overlay revision.
-fn wait_for_ai_consumer_revision(
+/// Check both receipts once; superseded snapshots are retried by the shared deadline.
+fn regional_consumer_publication(
     context: &str,
-    revision: &str,
-    timeout: Duration,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + timeout;
-    let mut accepted = None;
-    let mut serving = None;
-    while Instant::now() < deadline {
-        let logs = consumer_gateway_logs(context)?;
-        accepted = latest_log_field(&logs, "accepted_revision");
-        serving = latest_log_field(&logs, "serving_revision");
-        if accepted.as_deref() == Some(revision) && serving.as_deref() == Some(revision) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_secs(2));
+    expected_overlay: &BTreeMap<String, u32>,
+    expected_serving: &BTreeMap<String, u32>,
+    deadline: Instant,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let overlay = regional_overlay_snapshot(context, deadline)?;
+    let serving = config_map_snapshot(context, GRID_SERVING_CONFIGMAP, "serving-config.json", deadline)?;
+    let overlay_groups = regional_candidate_groups(&overlay.config_map.value)?;
+    let serving_groups = regional_candidate_groups(&serving.value)?;
+    if &overlay_groups != expected_overlay || &serving_groups != expected_serving {
+        return Err(format!("candidate groups differ: overlay={overlay_groups:?}, serving={serving_groups:?}").into());
     }
-    Err(format!(
-        "consumer gateway did not serve overlay revision {} within {timeout:?}: accepted={accepted:?}, serving={serving:?}",
-        &revision[..revision.len().min(16)]
-    )
-    .into())
-}
-
-/// Wait for Grid Gateway to report the hash of the exact serving configuration it must route with.
-fn wait_for_grid_serving_revision(config: &str, timeout: Duration) -> Result<(), Box<dyn std::error::Error>> {
-    let expected = hex::encode(Sha256::digest(config.as_bytes()));
-    let context = kind_context(GRID_SERVING_SITE);
-    let deadline = Instant::now() + timeout;
-    let mut observed = None;
-    while Instant::now() < deadline {
-        let logs = grid_serving_gateway_logs(&context)?;
-        observed = latest_grid_serving_revision(&logs);
-        if observed.as_deref() == Some(expected.as_str()) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_secs(2));
+    let logs = consumer_gateway_logs(context, deadline)?;
+    let accepted_revision = latest_log_field(&logs, "accepted_revision");
+    let serving_revision = latest_log_field(&logs, "serving_revision");
+    if accepted_revision.as_deref() != Some(&overlay.revision) || serving_revision.as_deref() != Some(&overlay.revision)
+    {
+        return Err(format!(
+            "overlay revision {} is not served: accepted={accepted_revision:?}, serving={serving_revision:?}",
+            overlay.revision
+        )
+        .into());
     }
-    Err(format!(
-        "Grid Gateway did not serve config revision {} within {timeout:?}: observed={observed:?}",
-        &expected[..16]
-    )
-    .into())
+    let expected = hex::encode(Sha256::digest(serving.value.as_bytes()));
+    let observed = latest_grid_serving_revision(&grid_serving_gateway_logs(context, deadline)?);
+    if observed.as_deref() != Some(&expected) {
+        return Err(format!("Grid Gateway has not served {expected}: observed={observed:?}").into());
+    }
+    if regional_overlay_snapshot(context, deadline)? != overlay
+        || config_map_snapshot(context, GRID_SERVING_CONFIGMAP, "serving-config.json", deadline)? != serving
+    {
+        return Err("regional consumer configuration changed while checking receipts".into());
+    }
+    Ok(overlay.revision)
 }
 
 /// Read bounded intelligent-route gateway logs after removing terminal colour sequences.
-fn consumer_gateway_logs(context: &str) -> Result<String, Box<dyn std::error::Error>> {
-    bounded_gateway_logs(context, "deployment/consumer-gateway", "praxis")
+fn consumer_gateway_logs(context: &str, deadline: Instant) -> Result<String, Box<dyn std::error::Error>> {
+    bounded_gateway_logs(context, "deployment/consumer-gateway", "praxis", deadline)
 }
 
 /// Read bounded Grid Gateway logs after removing terminal colour sequences.
-fn grid_serving_gateway_logs(context: &str) -> Result<String, Box<dyn std::error::Error>> {
-    bounded_gateway_logs(context, &format!("deployment/{GRID_SERVING_GATEWAY}"), "praxis")
+fn grid_serving_gateway_logs(context: &str, deadline: Instant) -> Result<String, Box<dyn std::error::Error>> {
+    bounded_gateway_logs(
+        context,
+        &format!("deployment/{GRID_SERVING_GATEWAY}"),
+        "praxis",
+        deadline,
+    )
 }
 
 /// Read the selected container's bounded logs for a run-owned gateway.
@@ -1622,20 +1732,23 @@ fn bounded_gateway_logs(
     context: &str,
     deployment: &str,
     container: &str,
+    deadline: Instant,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let output = Command::new("kubectl")
-        .args([
-            "--context",
-            context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "logs",
-            deployment,
-            "-c",
-            container,
-            "--tail=300",
-        ])
-        .output()?;
+    let request_timeout = kubectl_request_timeout(deadline)?;
+    let mut command = Command::new("kubectl");
+    command.args([
+        &request_timeout,
+        "--context",
+        context,
+        "-n",
+        GRID_SYSTEM_NS,
+        "logs",
+        deployment,
+        "-c",
+        container,
+        "--tail=300",
+    ]);
+    let output = run_kubectl_until(command, deadline)?;
     if !output.status.success() {
         return Err(format!(
             "read {deployment} logs: {}",
@@ -1730,15 +1843,20 @@ fn wait_for_ai_route(expected_site: &str, phase: &str) -> Result<String, Box<dyn
 /// Wait for the AI consumer to fail closed rather than select a disallowed fallback.
 fn wait_for_ai_no_route(phase: &str) -> Result<(), Box<dyn std::error::Error>> {
     let context = kind_context(GRID_SERVING_SITE);
-    match send_inference_request(&context, VCR_MODEL, phase) {
-        Ok(response) => Err(format!(
-            "AI consumer routed a request that should fail closed: provider_gateway={}, attribution={}",
-            response.provider_gateway, response.demo_attribution
-        )
-        .into()),
-        Err(error) if error.to_string().contains("404") => Ok(()),
-        Err(error) => Err(format!("AI consumer did not return the expected 404 for {phase}: {error}").into()),
+    let (probe, _) = send_inference_probe(&context, VCR_MODEL, phase)?;
+    if ai_probe_failed_closed(&probe) {
+        Ok(())
+    } else {
+        Err(format!("AI consumer did not fail closed for {phase}: status={}, curl_exit={}, stderr={}, provider_gateway={}, attribution={}", probe.status, probe.curl_exit_code, probe.curl_stderr, probe.provider_gateway, probe.demo_attribution).into())
     }
+}
+
+/// Accept only a completed no-route response without provider attribution.
+fn ai_probe_failed_closed(probe: &super::CurlProbeOutput) -> bool {
+    probe.status == 404
+        && probe.curl_exit_code == 0
+        && probe.provider_gateway.is_empty()
+        && probe.demo_attribution.is_empty()
 }
 
 /// Wait for the embedded consumer to route an attributed new request to `expected_site`.
@@ -1791,8 +1909,106 @@ fn wait_for_site_policy_no_route(port: u16, phase: &str) -> Result<(), Box<dyn s
     }
 }
 
+/// Ready process identity that owns a provider gateway's monotonic counters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProviderGatewayIdentity {
+    /// Exact pod used for the metrics port-forward.
+    name: String,
+    /// Immutable Kubernetes pod identifier.
+    uid: String,
+    /// Runtime identity of the current Praxis container.
+    container_id: String,
+    /// Restart generation within the pod.
+    restarts: u64,
+}
+
+/// A POST total bound to the process that exported it.
+#[derive(Debug, Eq, PartialEq)]
+struct ProviderPostSnapshot {
+    /// Counter owner; a reset cannot be mistaken for no traffic.
+    pod: ProviderGatewayIdentity,
+    /// Sum of provider POST request counters.
+    total: u64,
+}
+
+/// Require exactly one ready provider gateway process in the run-owned cluster.
+fn regional_provider_gateway_identity(context: &str) -> Result<ProviderGatewayIdentity, Box<dyn std::error::Error>> {
+    let deployment = kubectl_json(context, "get", "deployment/provider-gateway")?;
+    let labels = deployment
+        .pointer("/spec/selector/matchLabels")
+        .and_then(serde_json::Value::as_object)
+        .filter(|labels| !labels.is_empty())
+        .ok_or("provider gateway deployment has no label selector")?;
+    let pods = kubectl_json(context, "get", "pods")?;
+    let matching = pods
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("pod list has no items")?
+        .iter()
+        .filter(|pod| {
+            pod.pointer("/metadata/deletionTimestamp").is_none()
+                && labels.iter().all(|(name, value)| {
+                    pod.pointer("/metadata/labels")
+                        .and_then(|pod_labels| pod_labels.get(name))
+                        == Some(value)
+                })
+        })
+        .collect::<Vec<_>>();
+    let [pod] = matching.as_slice() else {
+        return Err(format!(
+            "provider gateway needs exactly one active pod, found {}",
+            matching.len()
+        )
+        .into());
+    };
+    provider_gateway_identity_from_pod(pod)
+}
+
+/// Reject missing or unready process identity instead of treating its counters as stable.
+fn provider_gateway_identity_from_pod(
+    pod: &serde_json::Value,
+) -> Result<ProviderGatewayIdentity, Box<dyn std::error::Error>> {
+    let status = pod
+        .pointer("/status/containerStatuses")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|statuses| {
+            statuses
+                .iter()
+                .find(|status| status.get("name").and_then(serde_json::Value::as_str) == Some("praxis"))
+        })
+        .ok_or("provider gateway has no Praxis container status")?;
+    if status.get("ready").and_then(serde_json::Value::as_bool) != Some(true)
+        || status.pointer("/state/running").is_none()
+    {
+        return Err("provider gateway Praxis process is not running and ready".into());
+    }
+    Ok(ProviderGatewayIdentity {
+        name: pod
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("provider gateway has no pod name")?
+            .to_owned(),
+        uid: pod
+            .pointer("/metadata/uid")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("provider gateway has no pod UID")?
+            .to_owned(),
+        container_id: status
+            .get("containerID")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or("provider gateway has no container ID")?
+            .to_owned(),
+        restarts: status
+            .get("restartCount")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("provider gateway has no restart count")?,
+    })
+}
+
 /// Read provider-gateway POST totals from both regional provider sites.
-fn read_regional_provider_gateway_post_counts() -> Result<BTreeMap<String, u64>, Box<dyn std::error::Error>> {
+fn read_regional_provider_gateway_post_counts()
+-> Result<BTreeMap<String, ProviderPostSnapshot>, Box<dyn std::error::Error>> {
     CLUSTERS
         .iter()
         .map(|cluster| {
@@ -1807,12 +2023,22 @@ fn read_regional_provider_gateway_post_counts() -> Result<BTreeMap<String, u64>,
 /// Wait for both provider ingress counters to stop changing before or after a measured window.
 fn wait_for_regional_provider_gateway_quiescence(
     timeout: Duration,
-) -> Result<BTreeMap<String, u64>, Box<dyn std::error::Error>> {
+) -> Result<BTreeMap<String, ProviderPostSnapshot>, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
     let mut previous = read_regional_provider_gateway_post_counts()?;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(2));
         let current = read_regional_provider_gateway_post_counts()?;
+        if current.iter().any(|(cluster, snapshot)| {
+            previous
+                .get(cluster)
+                .is_none_or(|old| old.pod != snapshot.pod || snapshot.total < old.total)
+        }) {
+            return Err(format!(
+                "provider gateway counters reset or changed process during quiescence: {previous:?} -> {current:?}"
+            )
+            .into());
+        }
         if current == previous {
             return Ok(current);
         }
@@ -1822,8 +2048,19 @@ fn wait_for_regional_provider_gateway_quiescence(
 }
 
 /// Read the provider gateway's POST ingress counter through a run-scoped port-forward.
-fn read_regional_provider_gateway_post_count(cluster: &str) -> Result<u64, Box<dyn std::error::Error>> {
-    let metrics = read_regional_workload_metrics(cluster, "deployment/provider-gateway", 9901)?;
+fn read_regional_provider_gateway_post_count(
+    cluster: &str,
+) -> Result<ProviderPostSnapshot, Box<dyn std::error::Error>> {
+    let context = kind_context(cluster);
+    let pod = regional_provider_gateway_identity(&context)?;
+    let metrics = read_regional_workload_metrics(cluster, &format!("pod/{}", pod.name), 9901)?;
+    let after = regional_provider_gateway_identity(&context)?;
+    if after != pod {
+        return Err(format!(
+            "{cluster}: provider gateway process changed during its counter scrape: {pod:?} -> {after:?}"
+        )
+        .into());
+    }
     let mut found = false;
     let mut total = 0_u64;
     for line in metrics
@@ -1843,7 +2080,7 @@ fn read_regional_provider_gateway_post_count(cluster: &str) -> Result<u64, Box<d
     if !found {
         return Err(format!("{cluster}: provider gateway did not expose a POST request counter").into());
     }
-    Ok(total)
+    Ok(ProviderPostSnapshot { pod, total })
 }
 
 /// Fetch metrics from a run-owned workload without exposing it beyond loopback.
@@ -1912,7 +2149,7 @@ fn restore_gateway_default_queue_threshold(image: &str) -> Result<(), Box<dyn st
 fn set_cross_site_waiting_requests(
     cluster: &str,
     waiting_requests: u32,
-    scoring_flavor: super::ScoringFlavor,
+    scoring_flavor: ScoringFlavor,
     mtls: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (waiting_requests, kv_cache_usage) = cross_site_simulator_metrics(waiting_requests, scoring_flavor);
@@ -1920,15 +2157,12 @@ fn set_cross_site_waiting_requests(
 }
 
 /// Set a local pressure strictly between the trusted and changed peer readings.
-fn set_wrong_pin_local_pressure(
-    scoring_flavor: super::ScoringFlavor,
-    mtls: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn set_wrong_pin_local_pressure(scoring_flavor: ScoringFlavor, mtls: bool) -> Result<(), Box<dyn std::error::Error>> {
     match scoring_flavor {
-        super::ScoringFlavor::QueueDepth => {
+        ScoringFlavor::QueueDepth => {
             set_cross_site_waiting_requests("pool-a", WRONG_PIN_LOCAL_WAITING_REQUESTS, scoring_flavor, mtls)
         },
-        super::ScoringFlavor::KvCachePressure => set_simulator_fake_metrics_with_endpoint_kv(
+        ScoringFlavor::KvCachePressure => set_simulator_fake_metrics_with_endpoint_kv(
             "pool-a",
             0,
             0,
@@ -1940,7 +2174,7 @@ fn set_wrong_pin_local_pressure(
 }
 
 /// Keep the EPP queue signal and Gateway saturation signal distinct and deterministic.
-fn cross_site_simulator_metrics(waiting_requests: u32, scoring_flavor: super::ScoringFlavor) -> (u32, f64) {
+fn cross_site_simulator_metrics(waiting_requests: u32, scoring_flavor: ScoringFlavor) -> (u32, f64) {
     let (waiting_requests, kv_cache_usage) = super::simulator_metrics(waiting_requests, scoring_flavor);
     // Either flavor's pressure stays below full, or the selector loses its two-site draw.
     let kv_cache_usage = if waiting_requests > 0 || kv_cache_usage > 0.0 {
@@ -2022,6 +2256,7 @@ fn prove_network_partition(
         "pool-a operator observed the pre-partition pressure order",
     )?;
     verify_weighted_site_distribution(
+        context.scoring_flavor,
         gateway_port,
         gateway_metrics_port,
         "pool-b",
@@ -2095,6 +2330,7 @@ fn prove_network_partition(
         Duration::from_secs(90),
     )?;
     verify_weighted_site_distribution(
+        context.scoring_flavor,
         gateway_port,
         gateway_metrics_port,
         "pool-b",
@@ -2630,6 +2866,7 @@ fn wait_for_gateway_config_observed(port: u16, timeout: Duration) -> Result<(), 
     let mut applied = 0.0;
     let mut reused = 0.0;
     let mut initial_revision_seen = false;
+    let mut last_log_error = None;
     while Instant::now() < deadline {
         if let Ok(metrics) = read_gateway_metrics(port) {
             applied = applied_gateway_reload_count_from_text(&metrics);
@@ -2638,32 +2875,37 @@ fn wait_for_gateway_config_observed(port: u16, timeout: Duration) -> Result<(), 
                 return Ok(());
             }
         }
-        initial_revision_seen |= gateway_logs_report_serving_revision()?;
+        match gateway_logs_report_serving_revision(deadline) {
+            Ok(seen) => initial_revision_seen |= seen,
+            Err(error) => last_log_error = Some(error.to_string()),
+        }
         if initial_revision_seen {
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     Err(format!(
-        "Grid Gateway watcher did not observe its serving config; initial_revision_seen={initial_revision_seen}, applied reloads={applied}, reused configs={reused}"
+        "Grid Gateway watcher did not observe its serving config; initial_revision_seen={initial_revision_seen}, applied reloads={applied}, reused configs={reused}, last log error={last_log_error:?}"
     )
     .into())
 }
 
 /// Return whether the active Gateway process accepted an initial serving revision.
-fn gateway_logs_report_serving_revision() -> Result<bool, Box<dyn std::error::Error>> {
+fn gateway_logs_report_serving_revision(deadline: Instant) -> Result<bool, Box<dyn std::error::Error>> {
     let context = kind_context(GRID_SERVING_SITE);
-    let output = Command::new("kubectl")
-        .args([
-            "--context",
-            &context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "logs",
-            &format!("deployment/{GRID_SERVING_GATEWAY}"),
-            "--tail=200",
-        ])
-        .output()?;
+    let request_timeout = kubectl_request_timeout(deadline)?;
+    let mut command = Command::new("kubectl");
+    command.args([
+        &request_timeout,
+        "--context",
+        &context,
+        "-n",
+        GRID_SYSTEM_NS,
+        "logs",
+        &format!("deployment/{GRID_SERVING_GATEWAY}"),
+        "--tail=200",
+    ]);
+    let output = run_kubectl_until(command, deadline)?;
     if !output.status.success() {
         return Err(format!(
             "read Grid Gateway serving receipt: {}",
@@ -2756,7 +2998,7 @@ fn record(observations: &mut Vec<String>, message: impl Into<String>) {
 /// Wait until the local operator exports the active pressure signal from both sites.
 fn wait_for_relay_samples(
     port: u16,
-    scoring_flavor: super::ScoringFlavor,
+    scoring_flavor: ScoringFlavor,
     timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
@@ -2859,6 +3101,7 @@ fn weighted_selector_sample_delta(
 
 /// Wait for Gateway pressure metrics, then compare one attributed sample to the merged weighted selector.
 fn verify_weighted_site_distribution(
+    flavor: ScoringFlavor,
     gateway_port: u16,
     metrics_port: u16,
     expected_site: &str,
@@ -2880,7 +3123,8 @@ fn verify_weighted_site_distribution(
     let mut metric_observations = 0_u32;
     while Instant::now() < deadline {
         match read_gateway_metrics(metrics_port).and_then(|metrics| {
-            weighted_route_metrics(&metrics, expected_site, require_strict_pressure_preference).map_err(Into::into)
+            weighted_route_metrics(&metrics, expected_site, require_strict_pressure_preference, flavor)
+                .map_err(Into::into)
         }) {
             Ok(current) => {
                 metric_observations = metric_observations.saturating_add(1);
@@ -2894,9 +3138,13 @@ fn verify_weighted_site_distribution(
                 if stable_samples >= 2 {
                     let before_snapshot: Result<_, Box<dyn std::error::Error>> = read_gateway_metrics(metrics_port)
                         .and_then(|metrics| {
-                            let state =
-                                weighted_route_metrics(&metrics, expected_site, require_strict_pressure_preference)
-                                    .map_err(Box::<dyn std::error::Error>::from)?;
+                            let state = weighted_route_metrics(
+                                &metrics,
+                                expected_site,
+                                require_strict_pressure_preference,
+                                flavor,
+                            )
+                            .map_err(Box::<dyn std::error::Error>::from)?;
                             let counts =
                                 route_selection_counts(&metrics).map_err(Box::<dyn std::error::Error>::from)?;
                             Ok((state, counts))
@@ -2940,8 +3188,12 @@ fn verify_weighted_site_distribution(
                     while requests_remaining > 0 {
                         let batch_requests = requests_remaining.min(WEIGHTED_ROUTE_SAMPLE_BATCH_REQUESTS);
                         let before_metrics = read_gateway_metrics(metrics_port)?;
-                        let before_batch =
-                            weighted_route_metrics(&before_metrics, expected_site, require_strict_pressure_preference)?;
+                        let before_batch = weighted_route_metrics(
+                            &before_metrics,
+                            expected_site,
+                            require_strict_pressure_preference,
+                            flavor,
+                        )?;
                         let batch = route_distribution(gateway_port, batch_requests, phase, attribution)?;
                         distribution.merge(batch);
                         let current_metrics = read_gateway_metrics(metrics_port)?;
@@ -2949,6 +3201,7 @@ fn verify_weighted_site_distribution(
                             &current_metrics,
                             expected_site,
                             require_strict_pressure_preference,
+                            flavor,
                         )?;
                         expected_share_windows.push((
                             batch_requests,
@@ -3031,6 +3284,7 @@ fn weighted_route_metrics(
     metrics: &str,
     preferred_site: &str,
     require_strict_pressure_preference: bool,
+    flavor: ScoringFlavor,
 ) -> Result<WeightedRouteMetrics, String> {
     let other_site = match preferred_site {
         "pool-a" => "pool-b",
@@ -3061,11 +3315,14 @@ fn weighted_route_metrics(
     // `grid_route_site_score` is queue-derived. A KV-cache strategy can therefore
     // legitimately leave both scores tied while the selected KV signal changes the
     // Gateway's saturation (`rho`) and weighted route share. A reversed score still
-    // contradicts the expected route, but equality does not.
-    let score_order_invalid = preferred_score > other_score;
+    // contradicts the expected route. Strict queue-depth proofs also reject ties.
+    let score_order_invalid = preferred_score > other_score
+        || (require_strict_pressure_preference
+            && flavor == ScoringFlavor::QueueDepth
+            && preferred_score >= other_score);
     if score_order_invalid {
         return Err(format!(
-            "Gateway route score for {preferred_site} is higher than the other site: score={preferred_score}, {other_site} score={other_score}"
+            "Gateway route score for {preferred_site} does not satisfy {flavor:?} preference (strict={require_strict_pressure_preference}): score={preferred_score}, {other_site} score={other_score}"
         ));
     }
     if preferred_weight <= 0.0 || other_weight <= 0.0 || preferred_rho < 0.0 || other_rho < 0.0 {
@@ -3192,7 +3449,7 @@ fn wait_for_site_distribution(
 fn wait_for_pressure_order(
     port: u16,
     lower_pressure_site: &str,
-    scoring_flavor: super::ScoringFlavor,
+    scoring_flavor: ScoringFlavor,
     timeout: Duration,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
@@ -3227,7 +3484,7 @@ fn wait_for_pressure_order(
 fn wait_for_pressure_order_recorded(
     port: u16,
     lower_pressure_site: &str,
-    scoring_flavor: super::ScoringFlavor,
+    scoring_flavor: ScoringFlavor,
     timeout: Duration,
     observations: &mut Vec<String>,
     description: &str,
@@ -3238,15 +3495,15 @@ fn wait_for_pressure_order_recorded(
 }
 
 /// Select the signal that the configured strategy uses to rank llm-d sites.
-fn active_pressure_metric(scoring_flavor: super::ScoringFlavor) -> &'static str {
+fn active_pressure_metric(scoring_flavor: ScoringFlavor) -> &'static str {
     match scoring_flavor {
-        super::ScoringFlavor::QueueDepth => "grid_provider_in_flight_requests",
-        super::ScoringFlavor::KvCachePressure => "grid_provider_kv_cache_utilization",
+        ScoringFlavor::QueueDepth => "grid_provider_in_flight_requests",
+        ScoringFlavor::KvCachePressure => "grid_provider_kv_cache_utilization",
     }
 }
 
 /// Read a provider's active scoring signal from operator exposition.
-fn provider_pressure_value(metrics: &str, site: &str, scoring_flavor: super::ScoringFlavor) -> Option<f64> {
+fn provider_pressure_value(metrics: &str, site: &str, scoring_flavor: ScoringFlavor) -> Option<f64> {
     let provider = format!("llmd-{site}-provider");
     sample_value(
         metrics,
@@ -3260,7 +3517,7 @@ fn wait_for_signal_decrease(
     port: u16,
     site: &str,
     previous: f64,
-    scoring_flavor: super::ScoringFlavor,
+    scoring_flavor: ScoringFlavor,
     timeout: Duration,
 ) -> Result<f64, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
@@ -3289,7 +3546,7 @@ fn wait_for_wrong_pin_signal_window(
     peer: &str,
     previous_origin: f64,
     trusted_sample: f64,
-    scoring_flavor: super::ScoringFlavor,
+    scoring_flavor: ScoringFlavor,
     timeout: Duration,
 ) -> WrongPinSignalWindow {
     let deadline = Instant::now() + timeout;
@@ -3756,10 +4013,27 @@ fn read_metrics_url(
         let url = format!("{scheme}://127.0.0.1:{port}/metrics");
         let mut command = Command::new("curl");
         command.args(["--silent", "--show-error", "--fail", "--insecure", "--max-time", "5"]);
-        if let Some(token) = bearer_token {
-            command.args(["--header", &format!("Authorization: Bearer {token}")]);
+        if bearer_token.is_some() {
+            command.args(["--header", "@-"]).stdin(Stdio::piped());
         }
-        let output = command.arg(&url).output()?;
+        let mut child = command
+            .arg(&url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(token) = bearer_token {
+            let write_result = child
+                .stdin
+                .take()
+                .ok_or("metrics curl has no stdin")?
+                .write_all(format!("Authorization: Bearer {token}\n").as_bytes());
+            if let Err(error) = write_result {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("write metrics authorization header: {error}").into());
+            }
+        }
+        let output = child.wait_with_output()?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
@@ -3814,11 +4088,76 @@ pub(super) fn metric_counter(text: &str, name: &str, labels: &[(&str, &str)]) ->
 #[cfg(test)]
 mod serving_peer_tests {
     use super::{
-        MEASURED_SITE_GAUGES, POOL_A_PROVIDER, applied_gateway_reload_count_from_text,
-        gateway_logs_contain_serving_revision, is_expected_local_operator_peer, latest_grid_serving_revision,
-        latest_log_field, measured_site_gauges_are_cleared, require_active_signal_gauges,
-        reused_gateway_config_count_from_text,
+        MEASURED_SITE_GAUGES, POOL_A_PROVIDER, ProviderPostSnapshot, ai_probe_failed_closed,
+        applied_gateway_reload_count_from_text, gateway_logs_contain_serving_revision, is_expected_local_operator_peer,
+        latest_grid_serving_revision, latest_log_field, measured_site_gauges_are_cleared,
+        provider_gateway_identity_from_pod, require_active_signal_gauges, reused_gateway_config_count_from_text,
     };
+
+    #[test]
+    fn ai_no_route_requires_exact_status_and_successful_transport() {
+        let mut probe = super::super::CurlProbeOutput {
+            status: 503,
+            provider_gateway: String::new(),
+            demo_attribution: String::new(),
+            curl_exit_code: 0,
+            curl_stderr: "request id 404 observed at 12:04:04".to_owned(),
+        };
+        assert!(
+            !ai_probe_failed_closed(&probe),
+            "404 inside diagnostics must not classify a 503 as no-route"
+        );
+        probe.status = 404;
+        assert!(ai_probe_failed_closed(&probe));
+        probe.curl_exit_code = 28;
+        assert!(
+            !ai_probe_failed_closed(&probe),
+            "a transfer timeout after headers is not a completed rejection"
+        );
+        probe.curl_exit_code = 0;
+        probe.provider_gateway = "pool-b".to_owned();
+        assert!(
+            !ai_probe_failed_closed(&probe),
+            "a provider-attributed rejection is not consumer no-route"
+        );
+    }
+
+    #[test]
+    fn provider_counter_identity_detects_restarts_and_pod_replacements() -> Result<(), Box<dyn std::error::Error>> {
+        let mut pod = serde_json::json!({"metadata": {"name": "provider-gateway-a", "uid": "uid-a"}, "status": {"containerStatuses": [{"name": "praxis", "ready": true, "state": {"running": {}}, "containerID": "container-a", "restartCount": 0}]}});
+        let before = ProviderPostSnapshot {
+            pod: provider_gateway_identity_from_pod(&pod)?,
+            total: 5,
+        };
+        *pod.pointer_mut("/status/containerStatuses/0/restartCount")
+            .ok_or("missing restart count fixture")? = 1.into();
+        let restarted = ProviderPostSnapshot {
+            pod: provider_gateway_identity_from_pod(&pod)?,
+            total: 5,
+        };
+        assert_ne!(
+            before, restarted,
+            "equal totals from restarted processes do not prove no contact"
+        );
+        *pod.pointer_mut("/status/containerStatuses/0/restartCount")
+            .ok_or("missing restart count fixture")? = 0.into();
+        *pod.pointer_mut("/metadata/uid").ok_or("missing UID fixture")? = "uid-b".into();
+        let replaced = ProviderPostSnapshot {
+            pod: provider_gateway_identity_from_pod(&pod)?,
+            total: 5,
+        };
+        assert_ne!(
+            before, replaced,
+            "equal totals from replacement pods do not prove no contact"
+        );
+        *pod.pointer_mut("/status/containerStatuses/0/ready")
+            .ok_or("missing readiness fixture")? = false.into();
+        assert!(
+            provider_gateway_identity_from_pod(&pod).is_err(),
+            "an unready pod cannot own a valid counter snapshot"
+        );
+        Ok(())
+    }
 
     #[test]
     fn serving_peer_must_target_the_local_operator_over_its_verified_mtls_path() {
@@ -4108,6 +4447,98 @@ fn restart_operator(site: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Convert an absolute proof deadline into a bounded Kubernetes API request.
+fn kubectl_request_timeout(deadline: Instant) -> Result<String, Box<dyn std::error::Error>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(1) {
+        return Err("regional consumer publication deadline exhausted".into());
+    }
+    Ok(format!("--request-timeout={}ms", remaining.as_millis()))
+}
+
+/// Run one bounded kubectl process and retain its diagnostics without pipe backpressure.
+fn run_kubectl_until(
+    mut command: Command,
+    deadline: Instant,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut stdout_capture = tempfile::NamedTempFile::new()?;
+    let mut stderr_capture = tempfile::NamedTempFile::new()?;
+    command
+        .stdout(Stdio::from(stdout_capture.reopen()?))
+        .stderr(Stdio::from(stderr_capture.reopen()?));
+    if Instant::now() >= deadline {
+        return Err("regional consumer publication deadline exhausted before kubectl startup".into());
+    }
+    let mut child = command.spawn()?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::park_timeout(
+                    Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+                );
+            },
+            Ok(None) => {
+                drop(child.kill());
+                break child.wait()?;
+            },
+            Err(error) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(error.into());
+            },
+        }
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    stdout_capture
+        .as_file_mut()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut stdout)?;
+    stderr_capture
+        .as_file_mut()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut stderr)?;
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "regional consumer publication kubectl command exceeded its deadline: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )
+        .into());
+    }
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+/// Get one Kubernetes JSON object before the shared proof deadline.
+fn kubectl_json_until(
+    context: &str,
+    resource: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let request_timeout = kubectl_request_timeout(deadline)?;
+    let mut command = Command::new("kubectl");
+    command.args([
+        &request_timeout,
+        "--context",
+        context,
+        "-n",
+        GRID_SYSTEM_NS,
+        "get",
+        resource,
+        "-o",
+        "json",
+    ]);
+    let output = run_kubectl_until(command, deadline)?;
+    if !output.status.success() {
+        return Err(format!(
+            "kubectl get {resource}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
 /// Get one Kubernetes JSON object.
 fn kubectl_json(context: &str, verb: &str, resource: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let output = Command::new("kubectl")
@@ -4180,28 +4611,28 @@ mod tests {
 
     #[test]
     fn cross_site_pressure_keeps_queue_depth_and_gateway_saturation_explicit() {
-        let queue_pressure = cross_site_simulator_metrics(2, super::super::ScoringFlavor::QueueDepth);
+        let queue_pressure = cross_site_simulator_metrics(2, ScoringFlavor::QueueDepth);
         assert_eq!(
             queue_pressure,
             (2, CROSS_SITE_HIGHER_KV_CACHE),
             "queue-depth pressure must preserve queue count and use the paired saturation signal"
         );
 
-        let queue_clear = cross_site_simulator_metrics(0, super::super::ScoringFlavor::QueueDepth);
+        let queue_clear = cross_site_simulator_metrics(0, ScoringFlavor::QueueDepth);
         assert_eq!(
             queue_clear,
             (0, 0.0),
             "clearing queue-depth pressure must clear both simulator signals"
         );
 
-        let kv_pressure = cross_site_simulator_metrics(2, super::super::ScoringFlavor::KvCachePressure);
+        let kv_pressure = cross_site_simulator_metrics(2, ScoringFlavor::KvCachePressure);
         assert_eq!(
             kv_pressure,
             (0, CROSS_SITE_HIGHER_KV_CACHE),
             "KV-cache pressure must use saturation without introducing queue depth"
         );
 
-        let kv_clear = cross_site_simulator_metrics(0, super::super::ScoringFlavor::KvCachePressure);
+        let kv_clear = cross_site_simulator_metrics(0, ScoringFlavor::KvCachePressure);
         assert_eq!(
             kv_clear,
             (0, 0.0),
@@ -4230,7 +4661,7 @@ mod tests {
                        grid_route_site_weight{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 18\n\
                        grid_route_site_rho{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 0.9999842224617964\n";
 
-        let route = weighted_route_metrics(metrics, "pool-a", true);
+        let route = weighted_route_metrics(metrics, "pool-a", true, ScoringFlavor::KvCachePressure);
 
         assert!(route.is_ok(), "both sites must expose complete Gateway route metrics");
         let route = route.unwrap_or_else(|_| std::process::abort());
@@ -4257,7 +4688,7 @@ mod tests {
                        grid_route_site_weight{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 18\n\
                        grid_route_site_rho{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 0.5\n";
 
-        let route = weighted_route_metrics(metrics, "pool-a", false);
+        let route = weighted_route_metrics(metrics, "pool-a", false, ScoringFlavor::QueueDepth);
 
         assert!(
             route.is_ok(),
@@ -4280,11 +4711,15 @@ grid_route_site_weight{site="pool-b",cluster="llmd-pool-b-provider"} 18
 grid_route_site_rho{site="pool-b",cluster="llmd-pool-b-provider"} 0.5
 "#;
 
-        let route = weighted_route_metrics(metrics, "pool-a", true);
+        let route = weighted_route_metrics(metrics, "pool-a", true, ScoringFlavor::KvCachePressure);
 
         assert!(
             route.is_ok(),
             "KV pressure is conveyed through rho, so tied queue-derived scores remain valid"
+        );
+        assert!(
+            weighted_route_metrics(metrics, "pool-a", true, ScoringFlavor::QueueDepth).is_err(),
+            "strict queue qualification must reject tied scores even with different rho"
         );
     }
 
@@ -4333,7 +4768,7 @@ grid_route_site_weight{site="pool-b",cluster="llmd-pool-b-provider"} 18
 grid_route_site_rho{site="pool-b",cluster="llmd-pool-b-provider"} 0
 "#;
 
-        let route = weighted_route_metrics(metrics, "pool-a", true);
+        let route = weighted_route_metrics(metrics, "pool-a", true, ScoringFlavor::KvCachePressure);
 
         assert!(
             route.is_err_and(|error| error.contains("rho for pool-a is not strictly lower")),
@@ -4349,7 +4784,7 @@ grid_route_site_rho{site="pool-b",cluster="llmd-pool-b-provider"} 0
                        grid_route_site_score{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 9\n\
                        grid_route_site_weight{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 18\n\
                        grid_route_site_rho{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 0.5\n";
-        let Err(error) = weighted_route_metrics(metrics, "pool-a", false) else {
+        let Err(error) = weighted_route_metrics(metrics, "pool-a", false, ScoringFlavor::QueueDepth) else {
             std::process::abort();
         };
 
@@ -4388,7 +4823,7 @@ grid_route_site_rho{site="pool-b",cluster="llmd-pool-b-provider"} 0
                        grid_route_site_rho{site=\"pool-b\",cluster=\"llmd-pool-b-provider\"} 0\n";
 
         assert!(
-            weighted_route_metrics(metrics, "pool-a", false).is_err(),
+            weighted_route_metrics(metrics, "pool-a", false, ScoringFlavor::QueueDepth).is_err(),
             "the test must fail while Gateway metrics prefer the opposite pressure order"
         );
     }
@@ -4584,12 +5019,12 @@ grid_route_site_rho{site="pool-b",cluster="llmd-pool-b-provider"} 0
         let exposition = "grid_provider_in_flight_requests{grid_site=\"pool-a\",grid_provider=\"llmd-pool-a-provider\"} 2\n\
                           grid_provider_kv_cache_utilization{grid_site=\"pool-a\",grid_provider=\"llmd-pool-a-provider\"} 0.6\n";
         assert_eq!(
-            provider_pressure_value(exposition, "pool-a", super::super::ScoringFlavor::QueueDepth),
+            provider_pressure_value(exposition, "pool-a", ScoringFlavor::QueueDepth),
             Some(2.0),
             "queue-depth qualification must inspect the resolved in-flight signal"
         );
         assert_eq!(
-            provider_pressure_value(exposition, "pool-a", super::super::ScoringFlavor::KvCachePressure),
+            provider_pressure_value(exposition, "pool-a", ScoringFlavor::KvCachePressure),
             Some(0.6),
             "KV-cache qualification must inspect the relayed KV utilization signal"
         );
