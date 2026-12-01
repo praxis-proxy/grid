@@ -207,11 +207,11 @@ support before this Grid version is deployed. The paired AI change and a
 compatible image release are prerequisites for the next Grid release.
 
 For discovered models, set `GatewayRef.modelDiscoveryContractVersion: v1`
-only after the running Praxis image implements the model-discovery contract. Without that
-declaration, Grid withholds discovered candidates from that gateway. The `v1`
-model-discovery contract carries `expires_at` as RFC 3339 UTC and expires the route
-when gateway UTC reaches the deadline minus 30 seconds, covering up to 30
-seconds of clock lag.
+only after the running Praxis image implements the model-discovery contract.
+Without that declaration, Grid withholds discovered candidates from that
+gateway. The `v1` model-discovery contract carries `expires_at` as RFC 3339 UTC
+and expires the route when gateway UTC reaches the deadline minus 30 seconds,
+covering up to 30 seconds of clock lag.
 
 The project-owned `grid-gateway` implements this contract for `grid_site_route`.
 Its serving config carries the deadline as `expires_at_ms`, Unix milliseconds,
@@ -222,10 +222,15 @@ instead of publishing it without a deadline. A malformed serving file leaves
 the gateway on its previous snapshot. Request selection and pinned requests
 check the deadline even when the gateway retains an older snapshot or follows a
 stored-state pin.
+
 This does not declare support for the separately released Praxis AI
 `intelligent_route` filter, which must add the same deadline check to its
-overlay candidates before a gateway can declare the contract; until then, Grid
-withholds discovered candidates from that gateway.
+overlay candidates. Grid cannot verify that support when it publishes: the gate
+is the operator's `modelDiscoveryContractVersion: v1` declaration, so a gateway
+whose image ignores the deadline while declaring `v1` still receives discovered
+candidates, and only the operator's expiry requeue then withdraws them. Declare
+the contract only after the running image enforces the deadline; until then,
+Grid withholds discovered candidates from that gateway.
 
 The embedded gateway's filter chain and upstream cluster definitions remain in
 its startup Praxis configuration, but its changing candidate list is not a
