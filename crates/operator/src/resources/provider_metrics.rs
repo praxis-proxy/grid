@@ -182,12 +182,19 @@ fn record_scrape(
     );
     let missing = count_scrape(crate::readiness::provider_of(key), plan, pool, ready);
     let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
-    let kv_cache = kv_cache_observation(&parsed, pool, plan.identity);
     let latency = readiness.record_latency(key, &parsed, Instant::now());
-    let observations = parsed
+    let gauges = parsed
         .into_iter()
         .zip(republishable)
         .filter_map(|(o, republishable)| republishable.then_some(o))
+        // Invalid raw KV aliases would also invalidate the peer's complete batch.
+        .filter(|o| {
+            !KV_CACHE_METRICS.contains(&o.metric.as_str()) || (o.value.is_finite() && (0.0..=1.0).contains(&o.value))
+        })
+        .collect::<Vec<_>>();
+    let kv_cache = kv_cache_observation(&gauges, pool, plan.identity);
+    let observations = gauges
+        .into_iter()
         .filter(|o| relayed(&o.metric))
         .filter(|o| o.metric != grid_signals::revision::METRIC)
         .filter(|o| {
@@ -237,6 +244,9 @@ fn kv_cache_observation(
                 })
         })?
         .value;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return None;
+    }
     tracing::debug!(
         provider = identity,
         kv_cache = value,
@@ -1160,6 +1170,74 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
             Some(0.6),
             "the normalized provider signal must preserve llm-d's selected pool"
         );
+    }
+
+    #[test]
+    fn kv_cache_counters_are_not_republished_as_normalized_gauges() {
+        for alias in KV_CACHE_METRICS {
+            let readiness = crate::readiness::ReadinessStore::default();
+            let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+            metrics.pool_name = Some("a".to_owned());
+            let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+            let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+            record_scrape(
+                &readiness,
+                "net/p",
+                &provider,
+                &plan,
+                &format!(
+                    "# TYPE {alias} counter\n{alias}{{name=\"a\"}} 0.6\nllm_d_epp_average_queue_size{{name=\"a\"}} 2\n"
+                ),
+            );
+            let observations = readiness.take_fresh("net/p").unwrap_or_default();
+            assert!(
+                !observations
+                    .iter()
+                    .any(|sample| sample.metric == crate::readiness::KV_CACHE_SIGNAL || sample.metric == alias),
+                "counter alias {alias} must not bypass the gauge-only relay contract"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|sample| sample.metric == "llm_d_epp_average_queue_size"),
+                "other gauges must survive"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_kv_cache_gauges_do_not_poison_other_provider_signals() {
+        for alias in KV_CACHE_METRICS {
+            for value in ["-0.01", "1.01", "NaN", "+Inf"] {
+                let readiness = crate::readiness::ReadinessStore::default();
+                let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+                metrics.pool_name = Some("a".to_owned());
+                let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+                let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+                record_scrape(
+                    &readiness,
+                    "net/p",
+                    &provider,
+                    &plan,
+                    &format!(
+                        "# TYPE {alias} gauge\n{alias}{{name=\"a\"}} {value}\nllm_d_epp_average_queue_size{{name=\"a\"}} 2\n"
+                    ),
+                );
+                let observations = readiness.take_fresh("net/p").unwrap_or_default();
+                assert!(
+                    !observations
+                        .iter()
+                        .any(|sample| sample.metric == crate::readiness::KV_CACHE_SIGNAL || sample.metric == alias),
+                    "{alias}={value} must not create an invalid normalized signal"
+                );
+                assert!(
+                    observations
+                        .iter()
+                        .any(|sample| sample.metric == "llm_d_epp_average_queue_size"),
+                    "other gauges must survive an invalid KV alias"
+                );
+            }
+        }
     }
 
     fn mc_with_queue(metric_name: &str) -> MetricsConfig {
