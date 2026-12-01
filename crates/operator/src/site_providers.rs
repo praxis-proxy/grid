@@ -382,7 +382,7 @@ pub struct PeerProviders(Arc<PeerCatalogs>);
 #[derive(Debug, Default)]
 struct PeerCatalogs {
     /// Each peer's catalog, in name order since the records a round returns are read in it.
-    held: RwLock<BTreeMap<String, Vec<WireProvider>>>,
+    held: RwLock<BTreeMap<String, Vec<crdt::ProviderState>>>,
     /// Marked whenever a catalog arrives, changes or is forgotten.
     changed: tokio::sync::watch::Sender<()>,
     /// When each held peer's catalog first arrived, as an order: what the overlay's ceiling
@@ -454,8 +454,22 @@ struct Shared {
 }
 
 impl PeerProviders {
-    /// Replace what `site` serves.
+    /// Replace what `site` serves, rejecting invalid records before caching them.
     pub fn replace(&self, site: &str, providers: Vec<WireProvider>) {
+        self.replace_reporting(site, providers, crate::metrics::record_peer_model_catalog_rejection);
+    }
+
+    /// Cache validated records, reporting each rejected model catalog once on receipt.
+    fn replace_reporting(
+        &self,
+        site: &str,
+        providers: Vec<WireProvider>,
+        mut report: impl FnMut(&crate::resources::model_discovery::ServedModelsError) -> &'static str,
+    ) {
+        let providers: Vec<_> = providers
+            .into_iter()
+            .filter_map(|provider| provider.into_state_reporting(site, &mut report))
+            .collect();
         let changed = {
             let mut held = self.0.held.write().unwrap_or_else(PoisonError::into_inner);
             let changed = held.get(site) != Some(&providers);
@@ -538,7 +552,7 @@ impl PeerProviders {
     #[must_use]
     pub fn admit(&self, network: &str, reserved: &HashSet<String>, hops: &ClusterSites) -> Vec<crdt::ProviderState> {
         let held = self.0.held.read().unwrap_or_else(PoisonError::into_inner);
-        let in_network: Vec<(&String, &WireProvider)> = held
+        let in_network: Vec<(&String, &crdt::ProviderState)> = held
             .iter()
             .flat_map(|(site, providers)| {
                 providers
@@ -576,7 +590,7 @@ impl PeerProviders {
     /// arrived. A peer is never refused for its size: past what it may contribute, the rest of
     /// its catalog waits, so one peer serving a thousand models after a restart cannot leave
     /// the rest with nothing, and arrives degraded rather than refused when they come.
-    fn share_ceiling(&self, records: &[(&String, &WireProvider)]) -> Shared {
+    fn share_ceiling(&self, records: &[(&String, &crdt::ProviderState)]) -> Shared {
         const CEILING: usize = crate::resources::routing_overlay::MAX_OVERLAY_CANDIDATES;
         let mut counts = HashMap::<&str, usize>::new();
         for (site, provider) in records {
@@ -598,7 +612,7 @@ impl PeerProviders {
 }
 
 /// The candidates `provider` contributes: one per model, and one for a record with none.
-fn candidates(provider: &WireProvider) -> usize {
+fn candidates(provider: &crdt::ProviderState) -> usize {
     provider.models.len().max(1)
 }
 
@@ -713,12 +727,12 @@ impl<'shared> Budgets<'shared> {
 /// peer is then cut to what it may contribute, records in id order. Returns what routes and,
 /// by peer, how many candidates of how many were left out.
 fn routed<'shared>(
-    records: &[(&String, &WireProvider)],
+    records: &[(&String, &crdt::ProviderState)],
     shared: &'shared Shared,
     (reserved, hops, claims): (&HashSet<String>, &ClusterSites, &Claims<'_>),
     verdicts: &mut HashMap<String, Verdict>,
 ) -> (Vec<crdt::ProviderState>, Short<'shared>) {
-    let mut routable: Vec<&(&String, &WireProvider)> = Vec::with_capacity(records.len());
+    let mut routable: Vec<&(&String, &crdt::ProviderState)> = Vec::with_capacity(records.len());
     for record @ (site, provider) in records {
         let cluster = provider.routing_cluster.as_str();
         if let Some((reason, why)) = refusal(cluster, site, (reserved, hops, claims)) {
@@ -734,10 +748,7 @@ fn routed<'shared>(
     let mut budgets = Budgets::new(shared);
     let mut kept = Vec::new();
     for (site, provider) in routable {
-        let Some(record) = (*provider).clone().into_state(site) else {
-            continue;
-        };
-        kept.extend(budgets.cut(site, record));
+        kept.extend(budgets.cut(site, (*provider).clone()));
     }
     (kept, budgets.short())
 }
@@ -842,7 +853,7 @@ type Claims<'held> = HashMap<&'held str, Claim<'held>>;
 /// refused before any claim, so they are left out.
 fn claimants<'held, Records>(records: Records, reserved: &HashSet<String>, hops: &ClusterSites) -> Claims<'held>
 where
-    Records: Iterator<Item = (&'held String, &'held WireProvider)>,
+    Records: Iterator<Item = (&'held String, &'held crdt::ProviderState)>,
 {
     // A set in name order, so a message lists the same peers the same way each round.
     let mut named = HashMap::<&str, BTreeSet<&str>>::new();
@@ -1412,6 +1423,60 @@ mod tests {
     }
 
     #[test]
+    fn invalid_peer_records_leave_shared_capacity_for_valid_peers() {
+        let peers = east_west_north();
+        let mut east = catalog("e", 9, 64);
+        for record in &mut east {
+            record.models.push("bad\nmodel".to_owned());
+        }
+        peers.replace("east", east);
+
+        assert_eq!(
+            routed_candidates(&peers),
+            BTreeMap::from([("west".to_owned(), 640), ("north".to_owned(), 1)]),
+            "rejected east records must leave west enough shared capacity for its entire catalog"
+        );
+        assert!(
+            !peers.verdicts().contains_key("west"),
+            "west must not be reported as cut by rejected records"
+        );
+    }
+
+    #[test]
+    fn model_rejections_are_counted_on_receipt_without_recounting_on_admission() {
+        let peers = PeerProviders::default();
+        let counter = peer_rejection_counter();
+        let mut invalid = wire("invalid", &[]);
+        invalid.models = vec!["bad\nmodel".to_owned()];
+        peers.replace_reporting("east", vec![invalid, wire("valid", &[])], |error| {
+            crate::metrics::count_peer_model_catalog_rejection(&counter, error)
+        });
+
+        assert_eq!(
+            counter.with_label_values(&["control_char"]).get(),
+            1,
+            "receipt must count the rejected record once"
+        );
+        assert_eq!(
+            peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"].len(),
+            1,
+            "only validated records may enter the cache"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                peers.remote_for("net", &HashSet::new()).len(),
+                1,
+                "repeated admissions must preserve the valid sibling"
+            );
+        }
+        assert_eq!(
+            counter.with_label_values(&["control_char"]).get(),
+            1,
+            "admission must not recount cached catalog rejections"
+        );
+    }
+
+    #[test]
     fn a_budget_cut_cannot_hide_an_invalid_model_catalog() {
         for reason in ["control_char", "duplicate", "too_many"] {
             let peers = east_west_north();
@@ -1732,9 +1797,6 @@ mod tests {
             "a departed peer's providers go with it"
         );
     }
-    // ---------------------------------------------------------------------------
-    // Model Validation Test Utilities
-    // ---------------------------------------------------------------------------
 
     /// A fresh counter for exact rejection assertions independent of other tests.
     fn peer_rejection_counter() -> prometheus::IntCounterVec {
