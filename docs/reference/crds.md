@@ -192,8 +192,9 @@ canonical DER SHA-256 fingerprint to appear in that peer's
 `GridSite.spec.trust.canonicalFingerprints`. It still verifies the certificate
 against this grid's CA and expected site identity. `spiffe` also verifies the
 grid CA and site identity, requires the site's SPIFFE URI, and does not read
-fingerprints. See [Signed gossip trust](signed-gossip-trust.md) for how those
-identities gate signed CRDT state and how the certificate bootstrap works.
+fingerprints. See [Signed gossip trust](../architecture/signed-gossip-trust.md)
+for how those identities gate signed CRDT state and how the certificate
+bootstrap works.
 
 `peerTrust.signedState` gates that signing. `off` (the default) gossips state
 unsigned, as before. `enforce` signs this site's state and refuses peer state
@@ -414,10 +415,10 @@ Secret mounts and coordinated Deployment rollouts to Grid. This requires an
 explicitly annotated Deployment in `GatewayRef.namespace`, and a Role in that
 namespace letting the operator `get` and `patch` that one Deployment; the
 praxis-gateway chart renders it, see
-[Deployment access](operations.md#deployment-access). The operator manages
-only its reserved projected volumes and the selected container's mounts. Secret
-references must be in the gateway namespace. `praxisConfigStatus[].phase` of
-`Rendered` describes the ConfigMap; only
+[Deployment access](../operations/operations.md#deployment-access). The operator
+manages only its reserved projected volumes and the selected container's mounts.
+Secret references must be in the gateway namespace. `praxisConfigStatus[].phase`
+of `Rendered` describes the ConfigMap; only
 `mountReconciliationStatus[].phase: Ready` reports a ready gateway revision.
 With delegation disabled, the operator still publishes a reference-only
 `grid-mount-requirements-<hash>` ConfigMap with the document under
@@ -604,6 +605,33 @@ embedded gateway's startup upstream configuration must use that TLS identity.
 This field is independent of `praxisConfig`; absent or disabled generated
 consumer Praxis config cannot make embedded serving fail validation or change
 its provider-hop allowlist.
+
+### GatewayRef.regionalPolicy
+
+`spec.consumerGateways[].regionalPolicy` is an optional per-gateway contract
+for regional eligibility. It applies to every candidate in that gateway's
+overlay; omitting it preserves the existing routing behavior. Grid reads
+region and sovereignty only from trusted `GridSite` metadata. A caller cannot
+change policy eligibility with a request header.
+
+| Field | Applies to | Meaning |
+|---|---|---|
+| `mode: affinity` | affinity | Use `preferredRegions`, or the region of the trusted `siteName` `GridSite` when it is omitted. `crossRegionFallback` defaults to `deny`; `allow` creates a fallback group used only when no preferred candidate admits new work. |
+| `mode: locked` | locked | Requires non-empty `allowedRegions`; candidates outside the set never enter routing. `preferredRegions` and `crossRegionFallback` are invalid in this mode. |
+| `allowedSovereigntyZones` | both modes | Optional independent hard allowlist. A candidate must pass both this set and its regional rule; comparison uses the shared sovereignty-zone canonical form (trimmed, lowercased tokens). |
+
+`preferredRegions` and `allowedRegions` are unordered Kubernetes sets of 1–64
+non-empty values containing no whitespace, each at most 253 characters.
+`allowedSovereigntyZones` uses the shared sovereignty-zone token grammar: ASCII
+letters, digits, `.`, `_`, or `-`, at most 63 characters; values are compared
+case-insensitively, so `EU` and `eu` denote the same zone. A valid policy with
+unresolved required site metadata, or with no
+permitted candidate, publishes an authoritative empty revision and fails
+closed. An invalid policy update is rejected before it can
+replace the last-known-good revision. See the
+[regional-policy example](../../examples/gateway/regional-policy.yaml) and
+[routing guide](../routing.md#regional-policy-affinity-locking-and-sovereignty)
+for complete behavior, updates, sessions, and observability.
 
 ### GatewayRef.modelDiscoveryContractVersion
 
@@ -962,9 +990,9 @@ try to force the site `Active` - there is no second site to discover, and a lone
 operator legitimately runs a single-node mesh with zero peers. The `Active` phase
 and its mTLS gateway probe (`spec.gatewayEndpoint` + `spec.trust`) apply to reaching
 *remote* sites, or a manually-configured peer gateway endpoint. See
-[Architecture Overview -> Single-Site and Combined Deployments](overview.md#single-site-and-combined-deployments).
+[Architecture Overview -> Single-Site and Combined Deployments](../architecture/overview.md#single-site-and-combined-deployments).
 
-See [Routing eligibility](routing.md#routing-eligibility) for the full gating rule.
+See [Routing eligibility](../architecture/routing.md#routing-eligibility) for the full gating rule.
 
 ### Peer conditions under Local membership
 
@@ -1145,12 +1173,12 @@ says nothing about whether it serves now.
 | `True` | `Ready` | The latest scrape succeeded with at least one ready endpoint. |
 | `False` | `NoEndpointsReady` | Two consecutive scrapes counted zero ready endpoints, and the EPP recorded no engine answer in the last 30s. |
 | `True` | `NoLivenessCheck` | The scrape answered without the pool's ready-endpoint series (`llm_d_epp_ready_endpoints`, then `inference_pool_ready_pods`, for `poolName`). Routing serves the provider, so `Ready` reads `True`: a provider pointed at vLLM's own `/metrics` carries no such series. The message names what was missing. |
-| `False` | `ScrapeTimedOut` | No scrape succeeded within `staleMetricsSeconds` or the [readiness floor](polling-metrics.md#provider-readiness), if longer, and the latest timed out. |
+| `False` | `ScrapeTimedOut` | No scrape succeeded within `staleMetricsSeconds` or the [readiness floor](../architecture/polling-metrics.md#provider-readiness), if longer, and the latest timed out. |
 | `False` | `ScrapeUnauthorized` | As above, and the latest was refused with 401 or 403. |
 | `False` | `TLSHandshakeFailed` | As above, and the latest failed TLS, including the TLS material. |
 | `True` | `MetricsBodyTooLarge` | The endpoint answered, but its metrics HTTP response body passed the operator's 1 MiB budget. The provider remains a routing candidate, so `Ready` reads `True`, and `MetricsReachable` reports the failure. |
 | `False` | `ScrapeFailed` | As above, and the latest failed otherwise. The message names the class: `dns`, `connect`, `http`, `parse`, or `config`. |
-| `False` | `MetricsStale` | No scrape succeeded within `staleMetricsSeconds` or the [readiness floor](polling-metrics.md#provider-readiness), if longer, and none failed. |
+| `False` | `MetricsStale` | No scrape succeeded within `staleMetricsSeconds` or the [readiness floor](../architecture/polling-metrics.md#provider-readiness), if longer, and none failed. |
 | `False` | `ProviderUnavailable` | The provider is `Unavailable`. |
 | `Unknown` | `AwaitingFirstScrape` | No scrape has succeeded yet, within the grace window. |
 | `Unknown` | `NotEvaluated` | No metrics endpoint is set, so readiness is not evaluated. `MetricsAvailable` reads the same. |
@@ -1164,7 +1192,8 @@ of the last scrape with the ready-endpoint series.
 
 A provider whose `Ready` is `False` is excluded from routing: its site publishes
 `grid_provider_ready 0`, and its serving config entry carries `admission: none`.
-See [Polling Cross-Site Load Signals](polling-metrics.md#provider-readiness).
+See
+[Polling Cross-Site Load Signals](../architecture/polling-metrics.md#provider-readiness).
 
 **Roll-up**: `Available` is gated by `Accepted`, `ResolvedRefs` and
 `EndpointLive`, in that order, and a `MetricsReachable` failure sets `Degraded`.
@@ -1195,10 +1224,15 @@ qwen3-site-b   self_hosted   False       False         False      2m      3d
 ```
 
 `spec.capacityWeight` is an optional positive relative provider capacity from
-`1` through `1000`, used only with `GridNetwork.spec.selectionPolicy.mode:
-weightedRandom` and `placementPolicy.strategy: static`. If omitted, the
-effective weight is `1`. AGN copies this value to the overlay's
-`traffic_weight`; it does not represent a percentage.
+`1` through `1000`. When `intelligent_route` is selected,
+`GridNetwork.spec.selectionPolicy.mode: weightedRandom` with
+`placementPolicy.strategy: static` makes AGN copy it to the overlay's
+`traffic_weight`. It also reaches the embedded `grid_site_route` candidate's
+`weight`, independently of that selection policy; when the filter has no
+pressure reading, it scales the filter's capacity-weighted fallback. If
+omitted, both effective weights default to `1`. The value is relative and does
+not represent a percentage. See [Cross-site site selection](../site-selection.md)
+for the filter's selection algorithm.
 
 ### Backend kind
 
@@ -1262,15 +1296,15 @@ feeds the resulting `BackendMetrics` into overlay scoring.
 | `poolName` | absent | Selects samples whose Prometheus `name` label matches this pool. When set, the scrape must contain at least one configured signal for that pool. |
 | `queueCapacity` | absent | For raw queue-depth counts, divide by this positive capacity and clamp the normalized value to `0.0..1.0`. Without it, queue depth must already be normalized. |
 | `signalNames` | all unset | Mapping from scoring signals to Prometheus metric names. |
-| `staleMetricsSeconds` | absent | Maximum age in seconds for reusing the last successful sample after a failed scrape. Readiness uses this age or the [readiness floor](polling-metrics.md#provider-readiness), if longer. Minimum: `1`. For plaintext metrics, absence means immediate neutral fallback; when TLS is configured, an expired/absent sample makes the provider unhealthy and excluded. |
+| `staleMetricsSeconds` | absent | Maximum age in seconds for reusing the last successful sample after a failed scrape. Readiness uses this age or the [readiness floor](../architecture/polling-metrics.md#provider-readiness), if longer. Minimum: `1`. For plaintext metrics, absence means immediate neutral fallback; when TLS is configured, an expired/absent sample makes the provider unhealthy and excluded. |
 | `tls` | absent | Optional metrics-specific TLS override. Otherwise `spec.tls` applies. See [TLS and mTLS](#tls-and-mtls). |
 
 Providers without `metricsConfig` and signals without configured metric names
 use neutral metric scores. For scrape failures, plaintext configuration retains
 the neutral-scoring compatibility behavior; TLS-configured metrics fail closed
 after any configured stale-sample grace period expires. See
-[Stale metrics grace period](routing.md#stale-metrics-grace-period) in the
-routing architecture for full semantics.
+[Stale metrics grace period](../architecture/routing.md#stale-metrics-grace-period)
+in the routing architecture for full semantics.
 
 #### Signal names
 
