@@ -731,7 +731,7 @@ waiting and a hard bound from the least it held at a demonstrated limit. A reque
 against the lesser bound, never below the floor. Saturation is the nearer of that counted limit
 and the site's reported KV-cache fullness (mean plus spread across pods), smoothed per new sample.
 Among queue-free, non-full sites, a finite rho remains a soft preference above 1 as well as below
-it: the preference is `1 / (1 + rho)`. With two sites, the gateway weights configured capacity
+it: the preference is `1 / (1 + rho)`. At or above 1, a site with no queue reading enters only the fallback tiers. With two sites, the gateway weights configured capacity
 and declared weight by that preference, clamping each share to 10–90 percent. With three or more,
 it draws two by capacity and declared weight, then moves from the first to the second in proportion
 to their relative pressure preferences. A sustained-full or backlogged site retains its existing

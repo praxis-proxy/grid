@@ -1581,7 +1581,7 @@ pub(crate) fn select_spread<'snap>(
     let eligible = if room.len > 0 { room } else { overflow(sites) };
     let spread = eligible
         .iter()
-        .all(|(candidate, ..)| has_soft_pressure(candidate) || has_observed_room_without_rho(candidate));
+        .all(|(candidate, ..)| has_soft_pressure(candidate) || has_queue_without_rho(candidate));
     let kept = narrowed(&eligible, narrow);
     let pressure_known = kept.iter().all(|(candidate, ..)| candidate.rho.is_some());
     let pool = if !spread || kept.iter().all(|(candidate, ..)| candidate.rho.is_none()) {
@@ -1682,10 +1682,9 @@ fn has_room(candidate: &RouteCandidate) -> bool {
 
 /// Whether a fresh, non-full candidate can join the soft pressure spread, including at `rho >= 1`.
 fn has_soft_room(candidate: &RouteCandidate) -> bool {
-    let valid_rho = |rho: f64| rho.is_finite() && rho >= 0.0;
     candidate.full != Some(true)
         && candidate.backlog != Some(true)
-        && (candidate.rho.is_some_and(valid_rho) || (candidate.rho.is_none() && candidate.backlog == Some(false)))
+        && (has_soft_pressure(candidate) || (candidate.rho.is_none() && candidate.backlog == Some(false)))
 }
 
 /// Whether this candidate's pressure is known well enough to use the soft spread curve.
@@ -1693,12 +1692,12 @@ fn has_soft_pressure(candidate: &RouteCandidate) -> bool {
     candidate.full != Some(true)
         && candidate
             .rho
-            .is_some_and(|rho| rho.is_finite() && rho >= 0.0 && (rho < 1.0 || candidate.backlog != Some(true)))
+            .is_some_and(|rho| rho.is_finite() && rho >= 0.0 && (rho < 1.0 || candidate.backlog == Some(false)))
 }
 
-/// Keep a freshly observed empty queue in the ordinary capacity spread when `rho` is unknown.
-fn has_observed_room_without_rho(candidate: &RouteCandidate) -> bool {
-    candidate.full != Some(true) && candidate.rho.is_none() && candidate.backlog == Some(false)
+/// Preserve capacity spreading within the chosen tier when only queue telemetry is available.
+fn has_queue_without_rho(candidate: &RouteCandidate) -> bool {
+    candidate.full != Some(true) && candidate.rho.is_none() && candidate.backlog.is_some()
 }
 
 /// Positive, monotone preference retained on both sides of the saturation boundary.
@@ -3169,13 +3168,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn near_saturation_beside_two_idle_peers_keeps_a_reduced_share() {
+        let snapshot = reading(&[("busy", 0.95), ("a", 0.0), ("b", 0.0)]);
+        let taken = shares(&snapshot, 30_000, &KeepAll);
+        // The busy site must be drawn first (1/3), then retained (1/1.95).
+        assert!((4_800..=5_500).contains(&taken["busy"]), "{taken:?}");
+    }
+
+    #[test]
     fn three_site_spread_moves_by_relative_soft_pressure_preference() {
         let taken = shares(&reading(&[("a", 0.0), ("b", 0.5), ("c", 0.5)]), 3_000, &KeepAll);
         assert!((1_250..=1_450).contains(&taken["a"]), "a takes about 44%: {taken:?}");
         for site in ["b", "c"] {
             assert!((700..=950).contains(&taken[site]), "{site} keeps about 28%: {taken:?}");
         }
-        let near = shares(&reading(&[("a", 0.5), ("b", 0.9), ("c", 1.1)]), 30_000, &KeepAll);
+        let mut snapshot = reading(&[("a", 0.5), ("b", 0.9), ("c", 1.1)]);
+        for candidate in &mut snapshot.candidates {
+            candidate.backlog = Some(false);
+        }
+        let near = shares(&snapshot, 30_000, &KeepAll);
         assert!(
             near["a"] > near["b"] && near["b"] > near["c"] && near["c"] > 0,
             "near the ceiling the lighter takes more and none is shut out: {near:?}"
@@ -3558,6 +3569,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn queued_fallback_with_partial_pressure_keeps_both_candidates() {
+        let mut snapshot = loaded(&[("a", Some(3.0), Some(10.0)), ("b", None, None)]);
+        for candidate in &mut snapshot.candidates {
+            candidate.backlog = Some(true);
+        }
+        snapshot.scores = vec![2.0, 4.0];
+        let taken = shares(&snapshot, 300, &KeepAll);
+        assert_eq!(taken.len(), 2, "a queue-only candidate retains a capacity share");
+    }
+
+    #[test]
     fn unknown_capacity_gets_a_mean_weight_not_zero_load_or_a_unit_weight() {
         for count in [2, 3, MAX_SITES] {
             let sites: Vec<_> = (0..count).map(|index| format!("s{index}")).collect();
@@ -3830,7 +3852,7 @@ pub(crate) mod tests {
 
     #[test]
     fn soft_saturation_preserves_hard_pressure_tiers_pairwise() {
-        let states: Vec<_> = [None, Some(0.3), Some(1.0)]
+        let states: Vec<_> = [None, Some(0.3), Some(1.0), Some(2.0)]
             .into_iter()
             .flat_map(|rho| {
                 [None, Some(false), Some(true)].into_iter().flat_map(move |backlog| {
@@ -3844,7 +3866,7 @@ pub(crate) mod tests {
             let (rho, backlog, full) = *state;
             full != Some(true)
                 && backlog != Some(true)
-                && (rho.is_some_and(|rho| rho.is_finite() && rho >= 0.0) || (rho.is_none() && backlog == Some(false)))
+                && (rho.is_some_and(|rho| (0.0..1.0).contains(&rho)) || backlog == Some(false))
         };
         let fallback_room = |state: &(Option<f64>, Option<bool>, Option<bool>)| {
             let (rho, backlog, full) = *state;
