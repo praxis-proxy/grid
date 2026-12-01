@@ -10370,7 +10370,15 @@ mod tests {
 
         let broadcasts = sign_model_inventory_frames(&inventory, &private_key, now_ms).expect("signed frames");
 
-        assert_eq!(broadcasts.len(), 2, "one complete frame carries each model name");
+        assert_eq!(broadcasts.len(), 1, "the inventory fits one complete frame");
+        assert_eq!(
+            broadcasts
+                .first()
+                .map(|broadcast| broadcast.frame.models.clone())
+                .unwrap_or_default(),
+            vec!["model-a".to_owned(), "model-b".to_owned()],
+            "one complete frame carries every model name in sorted order"
+        );
         assert!(
             broadcasts.iter().all(|broadcast| {
                 broadcast.origin_site == "site-east"
@@ -10419,6 +10427,11 @@ mod tests {
                 .collect(),
             ..queued
         };
+        let expected_frames = inventory.frames().expect("framed maximum inventory").len();
+        assert!(
+            expected_frames < swim::MAX_INVENTORY_MODELS,
+            "the maximum inventory must share frames instead of queueing one per model"
+        );
         let publisher =
             tokio::spawn(async move { publish_model_inventory_frames(&handle, &inventory, &private_key).await });
         let first = timeout(Duration::from_secs(10), receiver.recv())
@@ -10426,8 +10439,8 @@ mod tests {
             .expect("prefilled queue drains")
             .expect("queued frame is present");
         assert_eq!(first.frame.inventory_revision, now_ms.saturating_sub(1));
-        let mut indexes = Vec::with_capacity(swim::MAX_INVENTORY_MODELS);
-        for _ in 0..swim::MAX_INVENTORY_MODELS {
+        let mut indexes = Vec::with_capacity(expected_frames);
+        for _ in 0..expected_frames {
             let frame = timeout(Duration::from_secs(10), receiver.recv())
                 .await
                 .expect("publisher waits only for bounded queue capacity")
@@ -10442,7 +10455,7 @@ mod tests {
 
         assert_eq!(
             indexes,
-            (0..swim::MAX_INVENTORY_MODELS)
+            (0..expected_frames)
                 .map(|index| u16::try_from(index).expect("frame index fits u16"))
                 .collect::<Vec<_>>(),
             "the bounded runtime queue must not strand any frame"

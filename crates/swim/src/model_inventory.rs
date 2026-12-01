@@ -22,6 +22,12 @@ pub const MAX_INVENTORY_MODELS: usize = 256;
 /// Maximum UTF-8 bytes in one model name.
 pub const MAX_MODEL_NAME_BYTES: usize = 256;
 
+/// Maximum DER bytes of one ECDSA P-256 signature.
+///
+/// A frame is measured before it is signed, so its layout must reserve the
+/// widest signature `sign` can attach.
+const MAX_SIGNATURE_BYTES: usize = 72;
+
 /// Maximum frames in one inventory.
 pub const MAX_INVENTORY_FRAMES: usize = 256;
 
@@ -210,8 +216,10 @@ impl ModelInventoryBroadcast {
             ));
         }
         let payload = bytes.get(MODEL_INVENTORY_BROADCAST_MAGIC.len()..).unwrap_or(&[]);
-        let (broadcast, consumed) =
-            bincode::serde::decode_from_slice::<Self, _>(payload, bincode::config::standard().with_limit::<1_400>())?;
+        let (broadcast, consumed) = bincode::serde::decode_from_slice::<Self, _>(
+            payload,
+            bincode::config::standard().with_limit::<{ crate::budget::MAX_SWIM_PACKET_BYTES }>(),
+        )?;
         if consumed != payload.len() || broadcast.version != MODEL_INVENTORY_FRAME_VERSION {
             return Err(bincode::error::DecodeError::Other("invalid model inventory broadcast"));
         }
@@ -314,6 +322,23 @@ pub enum InventoryFrameError {
     #[error("failed to compute model inventory digest: {0}")]
     DigestComputation(String),
 
+    /// The measured SWIM payload budget could not be computed.
+    #[error("failed to compute the SWIM payload budget: {0}")]
+    BudgetComputation(String),
+
+    /// One provider's inventory cannot fit a single signed SWIM frame.
+    #[error(
+        "model inventory for provider {provider_id} needs at least {frame_bytes} bytes, exceeding the {budget_bytes}-byte SWIM payload budget; shorten the origin, grid, provider, or model-name identities"
+    )]
+    FrameTooLarge {
+        /// Provider whose inventory cannot be framed.
+        provider_id: String,
+        /// Smallest encoded frame carrying one unsplittable record.
+        frame_bytes: usize,
+        /// Measured application payload budget for the publishing site.
+        budget_bytes: usize,
+    },
+
     /// The digest provider returned a value with an unexpected length.
     #[error("model inventory digest provider returned an unexpected output length")]
     InvalidDigestLength,
@@ -338,10 +363,6 @@ pub enum InventoryFrameError {
     #[error("model inventory identity is invalid or exceeds its byte limit")]
     InvalidIdentity,
 
-    /// A frame carries more than one model name.
-    #[error("model inventory frame exceeds its one-name payload limit")]
-    TooManyModelsInFrame,
-
     /// A duplicate frame number carried different content.
     #[error("duplicate model inventory frame conflicts with the held frame")]
     ConflictingDuplicate,
@@ -364,15 +385,38 @@ pub enum InventoryFrameError {
 }
 
 impl ModelInventory {
-    /// Split the complete inventory into one-name frames in sorted order.
+    /// Split the complete inventory into frames that each fit one SWIM payload.
     ///
-    /// An empty inventory produces one authoritative empty frame.
+    /// Names are packed in sorted order into as many frames as the measured
+    /// application payload budget allows, so a large inventory needs few
+    /// broadcasts and each signed frame stays admissible from any process of
+    /// the origin site. An empty inventory produces one authoritative empty
+    /// frame.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid identities, blank or duplicate names,
-    /// inventories that exceed the name or model limits, or digest failures.
+    /// inventories that exceed the name or model limits, digest failures, or a
+    /// record that cannot fit one frame at the measured budget.
     pub fn frames(&self) -> Result<Vec<ModelInventoryFrame>, InventoryFrameError> {
+        let budget = crate::budget::site_payload_budget(&self.origin_site)
+            .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))?;
+        self.frames_within(budget)
+    }
+
+    /// Split the complete inventory into frames of at most `max_frame_bytes`.
+    ///
+    /// `max_frame_bytes` bounds the complete signed broadcast: magic prefix,
+    /// wire version, origin and grid scope, every frame field, and room for the
+    /// widest signature. A frame that fits this bound therefore fits the
+    /// transport budget it was measured against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryFrameError::FrameTooLarge`] when one record cannot
+    /// fit `max_frame_bytes`, with the encoded size and the budget so the
+    /// caller can report which identity must shrink.
+    pub fn frames_within(&self, max_frame_bytes: usize) -> Result<Vec<ModelInventoryFrame>, InventoryFrameError> {
         let mut sorted = self.models.clone();
         sorted.sort();
         let digest = digest_models(&sorted)?;
@@ -383,32 +427,110 @@ impl ModelInventory {
         validate_complete(&canonical, digest)?;
         let scope = InventoryScope::from_inventory(self);
         scope.validate()?;
-        let frame_count = u16::try_from(sorted.len().max(1)).map_err(|_error| InventoryFrameError::TooManyFrames)?;
-        let names = if sorted.is_empty() {
-            vec![Vec::new()]
-        } else {
-            sorted.into_iter().map(|name| vec![name]).collect()
-        };
-        names
-            .into_iter()
-            .enumerate()
-            .map(|(index, models)| {
-                Ok(ModelInventoryFrame {
-                    version: MODEL_INVENTORY_FRAME_VERSION,
-                    network_id: self.network_id.clone(),
+        let groups = self.pack(&sorted, digest, max_frame_bytes)?;
+        let frame_count = u16::try_from(groups.len()).map_err(|_error| InventoryFrameError::TooManyFrames)?;
+        if usize::from(frame_count) > MAX_INVENTORY_FRAMES {
+            return Err(InventoryFrameError::TooManyFrames);
+        }
+        let mut frames = Vec::with_capacity(groups.len());
+        for (index, models) in groups.into_iter().enumerate() {
+            let frame = ModelInventoryFrame {
+                version: MODEL_INVENTORY_FRAME_VERSION,
+                network_id: self.network_id.clone(),
+                provider_id: self.provider_id.clone(),
+                provider_uid: self.provider_uid.clone(),
+                inventory_revision: self.revision,
+                expires_at_ms: self.expires_at_ms,
+                frame_index: u16::try_from(index).map_err(|_error| InventoryFrameError::TooManyFrames)?,
+                frame_count,
+                inventory_digest: digest,
+                models,
+                signed_at_ms: None,
+                signature: None,
+            };
+            let frame_bytes = self.encoded_frame_bytes(&frame, u64::MAX, MAX_SIGNATURE_BYTES)?;
+            if frame_bytes > max_frame_bytes {
+                return Err(InventoryFrameError::FrameTooLarge {
                     provider_id: self.provider_id.clone(),
-                    provider_uid: self.provider_uid.clone(),
-                    inventory_revision: self.revision,
-                    expires_at_ms: self.expires_at_ms,
-                    frame_index: u16::try_from(index).map_err(|_error| InventoryFrameError::TooManyFrames)?,
-                    frame_count,
-                    inventory_digest: digest,
-                    models,
-                    signed_at_ms: None,
-                    signature: None,
-                })
-            })
-            .collect()
+                    frame_bytes,
+                    budget_bytes: max_frame_bytes,
+                });
+            }
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
+    /// Pack sorted names into as few frames as `max_frame_bytes` allows.
+    ///
+    /// A name that does not fit beside its predecessor starts the next frame. A
+    /// name that cannot fit even alone keeps its own frame, so the exact
+    /// post-check in [`ModelInventory::frames_within`] reports its measured size
+    /// against the budget instead of a worst-case probe.
+    fn pack(
+        &self,
+        sorted: &[String],
+        digest: [u8; 32],
+        max_frame_bytes: usize,
+    ) -> Result<Vec<Vec<String>>, InventoryFrameError> {
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        for name in sorted {
+            let mut candidate = current.clone();
+            candidate.push(name.clone());
+            if self.probe_frame_bytes(&candidate, digest)? <= max_frame_bytes {
+                current = candidate;
+                continue;
+            }
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+            current.push(name.clone());
+        }
+        groups.push(current);
+        Ok(groups)
+    }
+
+    /// Measure one frame at the worst-case position, timestamp, and signature.
+    ///
+    /// Frame position and count reserve their widest encoding because the final
+    /// count is only known once packing finishes; every real frame is therefore
+    /// no larger than the probe that admitted it.
+    fn probe_frame_bytes(&self, models: &[String], digest: [u8; 32]) -> Result<usize, InventoryFrameError> {
+        let frame = ModelInventoryFrame {
+            version: MODEL_INVENTORY_FRAME_VERSION,
+            network_id: self.network_id.clone(),
+            provider_id: self.provider_id.clone(),
+            provider_uid: self.provider_uid.clone(),
+            inventory_revision: self.revision,
+            expires_at_ms: self.expires_at_ms,
+            frame_index: u16::MAX,
+            frame_count: u16::MAX,
+            inventory_digest: digest,
+            models: models.to_vec(),
+            signed_at_ms: None,
+            signature: None,
+        };
+        self.encoded_frame_bytes(&frame, u64::MAX, MAX_SIGNATURE_BYTES)
+    }
+
+    /// Encode `frame` as broadcast wire bytes with a placeholder signature.
+    fn encoded_frame_bytes(
+        &self,
+        frame: &ModelInventoryFrame,
+        signed_at_ms: u64,
+        signature_bytes: usize,
+    ) -> Result<usize, InventoryFrameError> {
+        let measured = ModelInventoryFrame {
+            signed_at_ms: Some(signed_at_ms),
+            signature: Some(vec![0_u8; signature_bytes]),
+            ..frame.clone()
+        };
+        let broadcast = ModelInventoryBroadcast::new(self.origin_site.clone(), self.grid_id.clone(), measured);
+        Ok(broadcast
+            .encode()
+            .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))?
+            .len())
     }
 }
 
@@ -736,9 +858,6 @@ fn validate_frame(frame: &ModelInventoryFrame, now_ms: u64) -> Result<(), Invent
     {
         return Err(InventoryFrameError::InvalidFramePosition);
     }
-    if frame.models.len() > 1 {
-        return Err(InventoryFrameError::TooManyModelsInFrame);
-    }
     if frame.expires_at_ms <= now_ms {
         return Err(InventoryFrameError::Expired);
     }
@@ -830,35 +949,186 @@ fn wall_ms() -> u64 {
 mod tests {
     use crate::model_inventory::{
         InventoryAssemblyResult, InventoryFrameError, MAX_IN_PROGRESS_FRAMES_PER_ORIGIN, MAX_INVENTORY_FRAMES,
-        MAX_INVENTORY_MODELS, MAX_MODEL_NAME_BYTES, MAX_ORIGIN_INVENTORY_NAME_BYTES, MAX_ORIGIN_MODEL_PAIRS,
-        ModelInventory, ModelInventoryAssembler, ModelInventoryBroadcast, digest_models,
+        MAX_INVENTORY_ID_BYTES, MAX_INVENTORY_MODELS, MAX_MODEL_NAME_BYTES, MAX_ORIGIN_INVENTORY_NAME_BYTES,
+        MAX_ORIGIN_MODEL_PAIRS, MAX_PROVIDER_UID_BYTES, MAX_SIGNATURE_BYTES, MODEL_INVENTORY_FRAME_VERSION,
+        ModelInventory, ModelInventoryAssembler, ModelInventoryBroadcast, ModelInventoryFrame, digest_models,
     };
 
     #[test]
-    fn frames_carry_one_sorted_name_and_share_a_digest() -> Result<(), InventoryFrameError> {
-        let inventory = inventory(1, &["z", "a"]);
+    fn frames_pack_sorted_names_and_share_a_digest() -> Result<(), InventoryFrameError> {
+        let inventory = inventory(1, &["z", "a", "m"]);
         let frames = inventory.frames()?;
         let names: Vec<_> = frames
             .iter()
             .flat_map(|frame| frame.models.iter().map(String::as_str))
             .collect();
-        assert_eq!(names, ["a", "z"]);
+        assert_eq!(names, ["a", "m", "z"], "packed frames keep the canonical order");
         for (index, frame) in frames.iter().enumerate() {
             assert_eq!(usize::from(frame.frame_index), index);
-            assert_eq!(frame.frame_count, 2);
-            assert_eq!(frame.models.len(), 1);
+            assert_eq!(
+                usize::from(frame.frame_count),
+                frames.len(),
+                "every frame of one inventory states the same count"
+            );
             assert_eq!(
                 frame.inventory_digest,
-                digest_models(&["a".to_owned(), "z".to_owned()])?
+                digest_models(&["a".to_owned(), "m".to_owned(), "z".to_owned()])?
+            );
+            assert!(
+                signed_frame_bytes(&inventory, frame)? <= frame_budget()?,
+                "every packed frame must fit the measured application payload budget"
             );
         }
         Ok(())
     }
 
     #[test]
+    fn a_tighter_budget_splits_the_inventory_into_more_frames() -> Result<(), InventoryFrameError> {
+        let models: Vec<String> = (0..12).map(long_name).collect();
+        let inventory = inventory_of(1, models.clone());
+        let roomy = inventory.frames()?;
+        let tight_budget = long_name(0).len().saturating_mul(2);
+        let tight = inventory.frames_within(tight_budget)?;
+
+        assert!(
+            roomy.len() < models.len(),
+            "names must share a frame when the budget allows"
+        );
+        assert!(
+            tight.len() > roomy.len(),
+            "a tighter budget must produce more frames, {} vs {}",
+            tight.len(),
+            roomy.len()
+        );
+        for frame in &tight {
+            assert!(
+                signed_frame_bytes(&inventory, frame)? <= tight_budget,
+                "a frame chosen for the tighter budget must fit it once signed"
+            );
+        }
+        let packed: Vec<&String> = tight.iter().flat_map(|frame| &frame.models).collect();
+        assert_eq!(
+            packed,
+            models.iter().collect::<Vec<_>>(),
+            "splitting must preserve every name in sorted order"
+        );
+        let mut assembler = ModelInventoryAssembler::default();
+        for broadcast in tight {
+            assembler.push(
+                ModelInventoryBroadcast::new("site-a".to_owned(), "grid-a".to_owned(), broadcast),
+                1,
+            )?;
+        }
+        assert_eq!(
+            assembler.inventories(1),
+            [inventory],
+            "a split inventory still installs atomically after every frame arrives"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_that_cannot_fit_one_frame_reports_the_measured_sizes() {
+        let inventory = ModelInventory {
+            origin_site: "s".repeat(MAX_INVENTORY_ID_BYTES),
+            grid_id: "g".repeat(MAX_INVENTORY_ID_BYTES),
+            network_id: "n".repeat(MAX_INVENTORY_ID_BYTES),
+            provider_id: "p".repeat(MAX_INVENTORY_ID_BYTES),
+            provider_uid: "u".repeat(MAX_PROVIDER_UID_BYTES),
+            revision: 1,
+            expires_at_ms: 1_000_000,
+            models: vec!["m".repeat(MAX_MODEL_NAME_BYTES)],
+        };
+        let measured = inventory
+            .frames_within(usize::MAX)
+            .unwrap_or_else(|_error| std::process::abort());
+        let single = measured.first().unwrap_or_else(|| std::process::abort());
+        let frame_bytes = signed_frame_bytes(&inventory, single).unwrap_or_else(|_error| std::process::abort());
+        let budget_bytes =
+            crate::budget::site_payload_budget(&inventory.origin_site).unwrap_or_else(|_error| std::process::abort());
+
+        let Err(error) = inventory.frames() else {
+            std::process::abort();
+        };
+        let InventoryFrameError::FrameTooLarge {
+            provider_id,
+            frame_bytes: reported_bytes,
+            budget_bytes: reported_budget,
+        } = error
+        else {
+            std::process::abort();
+        };
+        assert_eq!(
+            reported_bytes, frame_bytes,
+            "the error must report the encoded frame size"
+        );
+        assert_eq!(
+            reported_budget, budget_bytes,
+            "the error must report the measured budget"
+        );
+        assert_eq!(provider_id, inventory.provider_id);
+        assert!(
+            frame_bytes > budget_bytes,
+            "an unsplittable record must be larger than the budget it cannot fit"
+        );
+        let refused = InventoryFrameError::FrameTooLarge {
+            provider_id,
+            frame_bytes: reported_bytes,
+            budget_bytes: reported_budget,
+        };
+        assert!(
+            refused.to_string().contains("SWIM payload budget"),
+            "the error must name the budget, got {refused}"
+        );
+        assert!(
+            refused.to_string().contains("shorten"),
+            "the error must say what the caller can shorten, got {refused}"
+        );
+    }
+
+    #[test]
+    fn a_maximum_supported_inventory_packs_into_bounded_frames() -> Result<(), InventoryFrameError> {
+        let models: Vec<String> = (0..MAX_INVENTORY_MODELS)
+            .map(|index| format!("{index:03}{}", "m".repeat(MAX_MODEL_NAME_BYTES - 3)))
+            .collect();
+        let inventory = inventory_of(1, models.clone());
+        let frames = inventory.frames()?;
+        let budget = frame_budget()?;
+
+        assert!(
+            frames.len() < models.len(),
+            "a maximum inventory must share frames rather than queue one frame per model"
+        );
+        assert!(
+            frames.len() <= MAX_INVENTORY_FRAMES,
+            "the packed inventory must stay within the frame bound"
+        );
+        for frame in &frames {
+            assert!(
+                signed_frame_bytes(&inventory, frame)? <= budget,
+                "every maximum-inventory frame must fit the measured budget"
+            );
+        }
+        let mut assembler = ModelInventoryAssembler::default();
+        for frame in frames {
+            assembler.push(
+                ModelInventoryBroadcast::new("site-a".to_owned(), "grid-a".to_owned(), frame),
+                1,
+            )?;
+        }
+        assert_eq!(
+            assembler.inventories(1),
+            [inventory],
+            "the maximum inventory must assemble with every name, revision, and expiry preserved"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reverse_order_and_duplicates_publish_only_when_complete() -> Result<(), InventoryFrameError> {
-        let expected = inventory(1, &["a", "b", "c"]);
+        let expected = inventory_of(1, (0..12).map(long_name).collect());
         let mut frames = broadcasts(&expected)?;
+        assert!(frames.len() >= 3, "the test needs several frames, got {}", frames.len());
         let mut assembler = ModelInventoryAssembler::default();
         let first = frames.pop().unwrap_or_else(|| std::process::abort());
         assert_eq!(assembler.push(first.clone(), 1)?, InventoryAssemblyResult::Incomplete);
@@ -868,7 +1138,10 @@ mod tests {
             assembler.push(frames.pop().unwrap_or_else(|| std::process::abort()), 3)?,
             InventoryAssemblyResult::Incomplete
         );
-        let result = assembler.push(frames.pop().unwrap_or_else(|| std::process::abort()), 4)?;
+        let mut result = InventoryAssemblyResult::Incomplete;
+        for frame in frames {
+            result = assembler.push(frame, 3)?;
+        }
         assert_eq!(result, InventoryAssemblyResult::Complete(Box::new(expected.clone())));
         assert_eq!(assembler.inventories(4), [expected]);
         Ok(())
@@ -879,7 +1152,8 @@ mod tests {
         let mut assembler = ModelInventoryAssembler::default();
         let held = inventory(1, &["old"]);
         push_inventory(&mut assembler, &held)?;
-        let mut next = broadcasts(&inventory(2, &["a", "b"]))?;
+        let mut next = broadcasts(&inventory_of(2, (0..4).map(long_name).collect()))?;
+        assert!(next.len() > 1, "the test needs several frames");
         let first = next.pop().unwrap_or_else(|| std::process::abort());
         assembler.push(first.clone(), 2)?;
         let mut conflicting = first;
@@ -920,9 +1194,9 @@ mod tests {
         let mut previous = inventory(1, &["old"]);
         previous.expires_at_ms = 10;
         push_inventory(&mut assembler, &previous)?;
-        let frame = broadcasts(&inventory(2, &["a", "b"]))?
-            .pop()
-            .unwrap_or_else(|| std::process::abort());
+        let mut next = broadcasts(&inventory_of(2, (0..4).map(long_name).collect()))?;
+        assert!(next.len() > 1, "the test needs several frames");
+        let frame = next.pop().unwrap_or_else(|| std::process::abort());
         assert_eq!(assembler.push(frame, 9)?, InventoryAssemblyResult::Incomplete);
         assert_eq!(assembler.inventories(9), [previous]);
         assert!(assembler.inventories(10).is_empty());
@@ -933,18 +1207,19 @@ mod tests {
     fn pending_frame_limit_applies_when_adding_to_an_existing_inventory() -> Result<(), InventoryFrameError> {
         let mut assembler = ModelInventoryAssembler::default();
         push_inventory(&mut assembler, &inventory(1, &["old"]))?;
-        for revision in 2..=u64::try_from(MAX_IN_PROGRESS_FRAMES_PER_ORIGIN).unwrap_or(u64::MAX) + 1 {
-            let mut pending_inventory = inventory(revision, &["a", "b"]);
-            pending_inventory.provider_id = format!("provider-{revision}");
-            let frame = broadcasts(&pending_inventory)?
-                .pop()
-                .unwrap_or_else(|| std::process::abort());
+        for slot in 0..MAX_IN_PROGRESS_FRAMES_PER_ORIGIN {
+            let mut pending_inventory = inventory(2, &["pending"]);
+            pending_inventory.provider_id = format!("provider-{slot:03}");
+            let frame = pending_broadcast(&pending_inventory, 0, 2)?;
             assert_eq!(assembler.push(frame, 2)?, InventoryAssemblyResult::Incomplete);
         }
-        let frame = broadcasts(&inventory(2, &["a", "b"]))?
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(
+            assembler.pending_frames_for_origin("site-a"),
+            MAX_IN_PROGRESS_FRAMES_PER_ORIGIN
+        );
+        let mut overflowing = inventory(2, &["pending"]);
+        overflowing.provider_id = "provider-overflowing".to_owned();
+        let frame = pending_broadcast(&overflowing, 0, 2)?;
         assert_eq!(assembler.push(frame, 3), Err(InventoryFrameError::InProgressCapacity));
         assert!(
             assembler.inventories(3).is_empty(),
@@ -955,13 +1230,12 @@ mod tests {
 
     #[test]
     fn newer_revision_replaces_older_pending_frames_before_capacity_checks() -> Result<(), InventoryFrameError> {
-        let old_models: Vec<String> = (0..MAX_INVENTORY_FRAMES)
-            .map(|index| format!("old-{index:03}-{}", "x".repeat(240)))
-            .collect();
-        let old_names: Vec<&str> = old_models.iter().map(String::as_str).collect();
         let mut assembler = ModelInventoryAssembler::default();
-        let old_frames = broadcasts(&inventory(1, &old_names))?;
-        for frame in old_frames.into_iter().take(MAX_IN_PROGRESS_FRAMES_PER_ORIGIN - 1) {
+        let mut old = inventory(1, &[]);
+        let old_frame_count = u16::try_from(MAX_INVENTORY_FRAMES).unwrap_or(u16::MAX);
+        for index in 0..MAX_IN_PROGRESS_FRAMES_PER_ORIGIN - 1 {
+            old.models = vec![format!("old-{index:03}-{}", "x".repeat(240))];
+            let frame = pending_broadcast(&old, u16::try_from(index).unwrap_or(u16::MAX), old_frame_count)?;
             assert_eq!(assembler.push(frame, 2)?, InventoryAssemblyResult::Incomplete);
         }
         assert_eq!(
@@ -976,24 +1250,22 @@ mod tests {
             .sum();
         assert!(old_pending_bytes > MAX_ORIGIN_INVENTORY_NAME_BYTES / 4);
 
-        let mut new_frames = broadcasts(&inventory(2, &["new-a", "new-b"]))?.into_iter();
+        let newer = inventory(2, &["new-a", "new-b"]);
+        let new_frames = broadcasts(&newer)?;
+        assert_eq!(new_frames.len(), 1, "the newer revision fits one frame");
         assert_eq!(
-            assembler.push(new_frames.next().unwrap_or_else(|| std::process::abort()), 3)?,
-            InventoryAssemblyResult::Incomplete
+            assembler.push(
+                new_frames.into_iter().next().unwrap_or_else(|| std::process::abort()),
+                3
+            )?,
+            InventoryAssemblyResult::Complete(Box::new(newer.clone()))
         );
-        assert_eq!(assembler.pending_frames_for_origin("site-a"), 1);
-        let new_pending_bytes: usize = assembler
-            .pending
-            .values()
-            .flat_map(|pending| pending.frames.values().flatten())
-            .map(String::len)
-            .sum();
-        assert_eq!(new_pending_bytes, "new-a".len());
         assert_eq!(
-            assembler.push(new_frames.next().unwrap_or_else(|| std::process::abort()), 4)?,
-            InventoryAssemblyResult::Complete(Box::new(inventory(2, &["new-a", "new-b"])))
+            assembler.pending_frames_for_origin("site-a"),
+            0,
+            "the superseded revision releases every held frame before the capacity check"
         );
-        assert_eq!(assembler.inventories(4), [inventory(2, &["new-a", "new-b"])]);
+        assert_eq!(assembler.inventories(4), [newer]);
         Ok(())
     }
 
@@ -1073,8 +1345,7 @@ mod tests {
         for complete in [&grid_a, &grid_b] {
             let mut pending = complete.clone();
             pending.revision = 11;
-            pending.models = vec!["one".to_owned(), "two".to_owned()];
-            let frame = broadcasts(&pending)?.pop().unwrap_or_else(|| std::process::abort());
+            let frame = pending_broadcast(&pending, 0, 2)?;
             assert_eq!(assembler.push(frame, 1)?, InventoryAssemblyResult::Incomplete);
         }
         let mut other_origin = grid_a.clone();
@@ -1140,5 +1411,73 @@ mod tests {
             assembler.push(frame, 1)?;
         }
         Ok(())
+    }
+
+    /// Build an inventory from already-owned model names.
+    fn inventory_of(revision: u64, models: Vec<String>) -> ModelInventory {
+        ModelInventory {
+            revision,
+            models,
+            ..inventory(revision, &[])
+        }
+    }
+
+    /// Build a unique maximum-length model name for `index`.
+    fn long_name(index: usize) -> String {
+        format!("{index:03}{}", "x".repeat(MAX_MODEL_NAME_BYTES - 3))
+    }
+
+    /// The measured application payload budget of the test origin.
+    fn frame_budget() -> Result<usize, InventoryFrameError> {
+        crate::budget::site_payload_budget("site-a")
+            .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))
+    }
+
+    /// The wire size of `frame` once signed with the widest signature.
+    ///
+    /// The framer reserves this exact signature width, so a frame that measures
+    /// within a budget stays within it after real signing.
+    fn signed_frame_bytes(
+        inventory: &ModelInventory,
+        frame: &ModelInventoryFrame,
+    ) -> Result<usize, InventoryFrameError> {
+        let reserved = ModelInventoryFrame {
+            signed_at_ms: Some(u64::MAX),
+            signature: Some(vec![0_u8; MAX_SIGNATURE_BYTES]),
+            ..frame.clone()
+        };
+        Ok(
+            ModelInventoryBroadcast::new(inventory.origin_site.clone(), inventory.grid_id.clone(), reserved)
+                .encode()
+                .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))?
+                .len(),
+        )
+    }
+
+    /// Build one frame of a multi-frame inventory without encoding the whole set.
+    fn pending_broadcast(
+        inventory: &ModelInventory,
+        frame_index: u16,
+        frame_count: u16,
+    ) -> Result<ModelInventoryBroadcast, InventoryFrameError> {
+        let frame = ModelInventoryFrame {
+            version: MODEL_INVENTORY_FRAME_VERSION,
+            network_id: inventory.network_id.clone(),
+            provider_id: inventory.provider_id.clone(),
+            provider_uid: inventory.provider_uid.clone(),
+            inventory_revision: inventory.revision,
+            expires_at_ms: inventory.expires_at_ms,
+            frame_index,
+            frame_count,
+            inventory_digest: digest_models(&[])?,
+            models: inventory.models.clone(),
+            signed_at_ms: None,
+            signature: None,
+        };
+        Ok(ModelInventoryBroadcast::new(
+            inventory.origin_site.clone(),
+            inventory.grid_id.clone(),
+            frame,
+        ))
     }
 }

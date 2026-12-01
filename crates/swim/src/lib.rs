@@ -16,6 +16,8 @@
 
 #![deny(unsafe_code)]
 
+/// Measured SWIM payload budgets for bounded Grid records.
+pub mod budget;
 /// AES-256-GCM encryption/authentication for SWIM UDP packets.
 pub mod crypto;
 /// Membership events emitted by the SWIM runtime.
@@ -33,12 +35,14 @@ pub mod signing;
 /// State snapshot payloads for SWIM custom broadcasts.
 pub mod state_broadcast;
 
+pub use budget::{MAX_SWIM_PACKET_BYTES, site_payload_budget, state_broadcast_byte_budget};
 pub use event::MemberEvent;
 pub use identity::NodeId;
 pub use model_inventory::{
     FrameSigningError, InventoryFrameError, MAX_IN_PROGRESS_FRAMES_PER_ORIGIN, MAX_INVENTORY_FRAMES,
-    MAX_INVENTORY_MODELS, MAX_MODEL_NAME_BYTES, MAX_ORIGIN_INVENTORY_NAME_BYTES, MODEL_INVENTORY_FRAME_VERSION,
-    ModelInventory, ModelInventoryBroadcast, ModelInventoryFrame,
+    MAX_INVENTORY_ID_BYTES, MAX_INVENTORY_MODELS, MAX_MODEL_NAME_BYTES, MAX_ORIGIN_INVENTORY_NAME_BYTES,
+    MAX_PROVIDER_UID_BYTES, MODEL_INVENTORY_FRAME_VERSION, ModelInventory, ModelInventoryBroadcast,
+    ModelInventoryFrame,
 };
 pub use node::{PublishModelInventoryError, SwimNode};
 pub use runtime::{AccumulatedOutput, GridRuntime};
