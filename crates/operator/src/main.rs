@@ -3312,34 +3312,28 @@ async fn providers_handler(
         .into_response()
 }
 
-/// This site's own gateway's read: local site data, poller rounds, then peer data share one body
-/// under the gateway's read ceiling. Local signals have first claim on the budget.
+/// Reserve poll-round rows first so provider payloads cannot hide the evidence of a silent peer.
+/// Local provider batches then precede peer batches in the remaining bytes.
 fn local_relay(
     published: &Published,
     target: Option<&str>,
     collect: &[String],
     now: operator::signals::ClockReading,
 ) -> (String, std::time::Duration) {
-    let site = published
-        .site
-        .render_bounded(target, collect, operator::signals::MAX_RELAY_BYTES, now);
-    let rounds = published
-        .rounds
-        .render_bounded(operator::signals::MAX_RELAY_BYTES.saturating_sub(site.body.len()));
+    let rounds = published.rounds.render_bounded(operator::signals::MAX_RELAY_BYTES);
+    let remaining = operator::signals::MAX_RELAY_BYTES.saturating_sub(rounds.body.len());
+    let site = published.site.render_bounded(target, collect, remaining, now);
     // Peers relay only to Local, and the peers store carries no access map.
     // A Peer(Some) relay would need per-target scoping added here.
-    let peers = published.peers.render_bounded(
-        target,
-        collect,
-        operator::signals::MAX_RELAY_BYTES.saturating_sub(site.body.len().saturating_add(rounds.body.len())),
-        now,
-    );
+    let peers = published
+        .peers
+        .render_bounded(target, collect, remaining.saturating_sub(site.body.len()), now);
     operator::metrics::record_relay_truncated("site", &site);
     operator::metrics::record_relay_truncated("peers", &peers);
     operator::metrics::record_relay_poll_rounds_omitted(rounds.rows_omitted);
     published.relay_capacity.observe(&site, &peers, rounds.rows_omitted);
-    let mut body = site.body;
-    body.push_str(&rounds.body);
+    let mut body = rounds.body;
+    body.push_str(&site.body);
     body.push_str(&peers.body);
     (body, site.oldest.max(peers.oldest))
 }
@@ -7560,16 +7554,28 @@ mod tests {
         assert!(body.len() <= operator::signals::MAX_RELAY_BYTES);
         assert!(
             body.contains("grid_site=\"pool-b\""),
-            "poll-round metadata uses the remaining bounded response budget"
+            "the relay carries the peer poll-round row"
         );
         assert!(
             body.contains("grid_provider=\"local-provider\""),
-            "the local batch gets budget first"
+            "local batches have priority over peer batches"
         );
         assert!(
             !body.contains("grid_provider=\"peer-provider\""),
             "the peer batch is omitted whole"
         );
+        assert_eq!(published.relay_capacity.exceeded(), Some(true));
+
+        // These rounds fit by themselves, but the local batch would displace some of them.
+        let peers: Vec<_> = (0..2_048).map(|index| format!("peer-{index:05}")).collect();
+        published.rounds.record(&peers, UNIX_EPOCH);
+        let rounds = published.rounds.render_bounded(operator::signals::MAX_RELAY_BYTES);
+        assert_eq!(rounds.rows_omitted, 0);
+        let (body, _) = local_relay(&published, None, &[], operator::signals::ClockReading::now());
+        assert!(body.starts_with(&rounds.body));
+        assert!(!body.contains("grid_provider=\"local-provider\""));
+        assert!(body.contains("grid_provider=\"peer-provider\""));
+        assert!(body.len() <= operator::signals::MAX_RELAY_BYTES);
         assert_eq!(published.relay_capacity.exceeded(), Some(true));
     }
 
@@ -7606,10 +7612,9 @@ mod tests {
             "poll-round metadata and provider rows must remain under the response cap, got {} bytes",
             body.len()
         );
-        assert!(
-            body.contains("grid_provider=\"pool-a\""),
-            "large poll-round metadata must not starve this site's own signal batch"
-        );
+        let rounds = published.rounds.render_bounded(operator::signals::MAX_RELAY_BYTES);
+        assert!(rounds.rows_omitted > 0);
+        assert!(body.starts_with(&rounds.body));
         assert_eq!(
             published.relay_capacity.exceeded(),
             Some(true),

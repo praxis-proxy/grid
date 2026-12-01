@@ -471,7 +471,7 @@ impl PeerRounds {
         }
     }
 
-    /// Render whole poll-round rows within the response bytes left after local signals.
+    /// Render whole poll-round rows within the supplied response budget.
     #[must_use]
     pub fn render_bounded(&self, budget: usize) -> RenderedPeerRounds {
         let Ok(rounds) = self.0.read() else {
@@ -4487,8 +4487,8 @@ mod tests {
             .collect();
         let rounds = PeerRounds::default();
         rounds.record(&round_sites, now.wall);
-        let rendered = store.render_bounded(None, &[], MAX_RELAY_BYTES, now);
-        let round_metadata = rounds.render_bounded(MAX_RELAY_BYTES.saturating_sub(rendered.body.len()));
+        let round_metadata = rounds.render_bounded(MAX_RELAY_BYTES);
+        let rendered = store.render_bounded(None, &[], MAX_RELAY_BYTES - round_metadata.body.len(), now);
         let parsed = parse(&rendered.body);
         let emitted: ProviderSet<_> = parsed
             .iter()
@@ -4529,7 +4529,7 @@ mod tests {
         );
         assert_eq!(
             round_metadata.rows_omitted, 0,
-            "all peer round metadata fits in the remaining budget"
+            "all peer round metadata fits in the response budget"
         );
         assert_eq!(rendered.targets_dropped, 0);
         assert_eq!(rendered.lines_cut, 0);
