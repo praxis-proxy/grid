@@ -564,6 +564,23 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_serving_deadline_fails_closed_instead_of_loading_without_one() {
+        for deadline in [
+            "expires_at_ms: not-a-number",
+            "expires_at_ms: -1",
+            "expires_at: 2030-01-01T00:00:00Z",
+        ] {
+            let yaml = format!(
+                "admission: new_and_existing\ncluster: c\n{deadline}\nfresh: true\nkind: inference_model\nname: m\npublishes_load: true\nsite: s\nstable_id: null\n"
+            );
+            assert!(
+                serde_yaml::from_str::<CandidateConfig>(&yaml).is_err(),
+                "{deadline} must be refused, never loaded as a candidate without a deadline"
+            );
+        }
+    }
+
+    #[test]
     fn empty_candidates_are_an_authoritative_no_route_snapshot() {
         let candidates = validate_serving_candidates(vec![]).expect("versioned serving can withdraw every candidate");
         assert!(candidates.is_empty(), "the empty serving revision is authoritative");

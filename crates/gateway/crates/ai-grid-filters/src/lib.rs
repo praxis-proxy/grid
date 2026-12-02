@@ -80,7 +80,7 @@ const COUNTER_HELP: [(&str, &str); 16] = [
     ("grid_serving_config_reload_total", "Serving-config reloads by result."),
     (
         "grid_route_series_withheld_total",
-        "Site pairs and candidate models first seen past the series cap; counted once per key, not once per snapshot. They still route. An increase means a new key joined the withheld set.",
+        "Site pairs and candidate models first seen past the series cap; counted once per key, not once per snapshot. The tracking set is bounded at 2048 keys each; once full, new withheld keys are not counted, so the counter may undercount under extreme churn. The gauge remains accurate. An increase means a new key joined the withheld set.",
     ),
     (
         "grid_route_site_silent_transitions_total",

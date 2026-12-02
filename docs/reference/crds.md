@@ -629,7 +629,7 @@ unresolved required site metadata, or with no
 permitted candidate, publishes an authoritative empty revision and fails
 closed. An invalid policy update is rejected before it can
 replace the last-known-good revision. See the
-[regional-policy example](../../examples/gateway/regional-policy.yaml) and
+[regional-policy example](https://github.com/praxis-proxy/grid/blob/main/examples/gateway/regional-policy.yaml) and
 [routing guide](../routing.md#regional-policy-affinity-locking-and-sovereignty)
 for complete behavior, updates, sessions, and observability.
 
@@ -1521,6 +1521,12 @@ conservative allowance covers gateways whose clocks are up to 30 seconds behind
 the operator; a gateway with a clock ahead may withdraw the route early. The
 gateway must never extend the deadline or apply a grace period after it.
 Gateways without the declaration receive no discovered candidates.
+
+The requirement covers every router mode that consumes discovered candidates:
+Praxis `intelligent_route` reads the overlay, and the embedded `grid_site_route`
+reads the serving config. A discovered candidate whose `expires_at` does not
+parse, or lies outside the representable range, must be treated as unroutable
+rather than as a static candidate without a deadline.
 
 The embedded gateway carries the same deadline in its watched serving config as
 `expires_at_ms`. It checks the deadline during route selection and pinned

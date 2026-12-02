@@ -1136,6 +1136,26 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_discovered_deadline_drops_the_candidate() {
+        for deadline in ["", "2030-13-01T00:00:00Z", "tomorrow"] {
+            let mut discovered = cand("llama", "site-b", "pool-b", None);
+            discovered.expires_at = Some(deadline.to_owned());
+            let rendered = render(
+                &overlay(vec![discovered, cand("static", "site-a", "pool-a", None)]),
+                &INPUTS,
+            );
+            assert!(
+                rendered.candidates.iter().all(|candidate| candidate.name != "llama"),
+                "{deadline:?} must not publish a candidate without a deadline"
+            );
+            assert!(
+                rendered.candidates.iter().any(|candidate| candidate.name == "static"),
+                "an invalid deadline on one candidate must not drop the others"
+            );
+        }
+    }
+
+    #[test]
     fn past_the_cap_candidates_taking_new_requests_are_kept_first() {
         let excluded: Vec<_> = (0..MAX_CANDIDATES)
             .map(|i| cand("llama", "site-a", &format!("down-{i:04}"), Some("none")))

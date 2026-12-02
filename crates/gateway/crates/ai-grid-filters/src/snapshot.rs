@@ -55,6 +55,9 @@ pub struct RouteSnapshot {
     /// Why each candidate has no score, parallel to `candidates`.
     score_unavailable: Vec<Option<ScoreUnavailable>>,
 
+    /// (site, cluster) pairs within the series cap; over-cap pairs get noop decision counters.
+    admitted_pairs: BTreeSet<SitePair>,
+
     /// Each candidate's site decision counters, parallel to `candidates`.
     pub decisions: Vec<SiteDecisions>,
 
@@ -94,14 +97,19 @@ impl RouteSnapshot {
     pub fn from_static(candidates: Vec<RouteCandidate>, local_site: Arc<str>) -> Self {
         let scores = vec![f64::INFINITY; candidates.len()];
         let score_unavailable = vec![None; candidates.len()];
+        let admitted_pairs: BTreeSet<SitePair> = candidates
+            .iter()
+            .map(|candidate| (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster)))
+            .collect();
         Self {
-            decisions: decisions_for(&candidates),
+            decisions: decisions_for(&candidates, &admitted_pairs),
             candidates,
             local_site,
             scores,
             score_unavailable,
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
+            admitted_pairs,
         }
     }
 
@@ -129,12 +137,14 @@ impl RouteSnapshot {
         // Score each candidate once, then sort the pairs: load_of allocates a
         // store key and scans a window, too costly to repeat inside sort_by.
         let mut reset_pairs = BTreeSet::new();
+        let mut admitted_pairs: BTreeSet<SitePair> = BTreeSet::new();
         let mut ranked: Vec<_> = candidates
             .into_iter()
             .map(|candidate| {
                 let local = *candidate.site == *local_site;
                 let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
                 if inputs.learned.series.admit_pair(&key) {
+                    admitted_pairs.insert(key);
                     Self::resolve(candidate, local, inputs, &mut reset_pairs)
                 } else {
                     // Past the cap the pair still routes; only its series are withheld.
@@ -148,6 +158,7 @@ impl RouteSnapshot {
         Self::ranked(
             Self::explore_floor(ranked, inputs.availability.explore_floor),
             local_site,
+            admitted_pairs,
         )
     }
 
@@ -448,7 +459,8 @@ impl RouteSnapshot {
                 (demoted, candidate, score_unavailable)
             })
             .collect();
-        let mut ordered = Self::ranked(ranked, self.local_site);
+        let admitted_pairs = self.admitted_pairs;
+        let mut ordered = Self::ranked(ranked, self.local_site, admitted_pairs);
         ordered.provider_hop_clusters = self.provider_hop_clusters;
         ordered
     }
@@ -552,7 +564,11 @@ impl RouteSnapshot {
     }
 
     /// Sort `ranked` ascending by score, stable among equals, and wrap it.
-    fn ranked(mut ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>)>, local_site: Arc<str>) -> Self {
+    fn ranked(
+        mut ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>)>,
+        local_site: Arc<str>,
+        admitted_pairs: BTreeSet<SitePair>,
+    ) -> Self {
         ranked.sort_by(|(left, ..), (right, ..)| left.total_cmp(right));
         let mut scores = Vec::with_capacity(ranked.len());
         let mut ordered = Vec::with_capacity(ranked.len());
@@ -563,22 +579,33 @@ impl RouteSnapshot {
             score_unavailable.push(unavailable);
         }
         Self {
-            decisions: decisions_for(&ordered),
+            decisions: decisions_for(&ordered, &admitted_pairs),
             candidates: ordered,
             scores,
             score_unavailable,
             local_site,
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
+            admitted_pairs,
         }
     }
 }
 
 /// Decision counters for each of `candidates`, in order.
-pub(crate) fn decisions_for(candidates: &[RouteCandidate]) -> Vec<SiteDecisions> {
+///
+/// Pairs present in `admitted` get real counters; pairs past the series cap get
+/// [`SiteDecisions::noop`] so their `grid_route_decisions_total` series are never registered.
+pub(crate) fn decisions_for(candidates: &[RouteCandidate], admitted: &BTreeSet<SitePair>) -> Vec<SiteDecisions> {
     candidates
         .iter()
-        .map(|candidate| SiteDecisions::new(&candidate.site, &candidate.cluster))
+        .map(|candidate| {
+            let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
+            if admitted.contains(&key) {
+                SiteDecisions::new(&candidate.site, &candidate.cluster)
+            } else {
+                SiteDecisions::noop()
+            }
+        })
         .collect()
 }
 
@@ -893,7 +920,9 @@ pub(crate) const MAX_SERIES_KEYS: usize = 2 * crate::descriptor::MAX_CANDIDATES;
 /// a departed one stays as a tombstone; this set is what bounds them. Past the cap a new pair
 /// or triple still routes but publishes nothing. `grid_route_series_withheld` gauges the
 /// current count; `grid_route_series_withheld_total` counts each distinct key the first time
-/// it crosses the cap.
+/// it crosses the cap. The withheld tracking sets are themselves bounded at [`MAX_SERIES_KEYS`];
+/// once full, new withheld keys are not counted, so the counter may undercount under extreme
+/// churn while the gauge remains accurate.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Series {
     /// Pairs with per-site gauges.
@@ -2829,6 +2858,51 @@ mod tests {
                 recorder.counter("grid_route_series_withheld_total{}"),
                 after_first,
                 "counter must not grow when already-withheld keys reappear"
+            );
+        });
+    }
+
+    #[test]
+    fn over_cap_pairs_name_no_decision_counter_series() {
+        let recorder = Keyed::default();
+        metrics::with_local_recorder(&recorder, || {
+            let mut gauged = Gauged::new();
+            let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+            for round in 0..rounds {
+                drop(RouteSnapshot::from_static(renamed("east", round), Arc::from("hub")).published(&mut gauged));
+            }
+            let store = LoadStore::new(Duration::from_secs(60));
+            let overcap = renamed("east", rounds);
+            let snapshot = RouteSnapshot::from_store(
+                overcap,
+                Arc::from("hub"),
+                &mut Inputs {
+                    signals: &store,
+                    now_ms: 1_000,
+                    window_ms: 60_000,
+                    horizon_ms: 60_000,
+                    availability: &AvailabilitySettings::default(),
+                    learned: &mut gauged.learned,
+                },
+            );
+            assert_eq!(
+                snapshot.candidates.len(),
+                crate::descriptor::MAX_CANDIDATES,
+                "over-cap pairs still route"
+            );
+            let renamed_late = format!("-{rounds}-");
+            let decision_series: Vec<_> = recorder
+                .0
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .keys()
+                .filter(|k| k.starts_with("grid_route_decisions_total{") && k.contains(&renamed_late))
+                .cloned()
+                .collect();
+            assert_eq!(
+                decision_series,
+                Vec::<String>::new(),
+                "over-cap pairs must not register decision counter series"
             );
         });
     }
