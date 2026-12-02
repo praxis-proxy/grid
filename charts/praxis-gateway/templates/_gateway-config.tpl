@@ -6,6 +6,7 @@ The data of the chart-rendered gateway ConfigMap, also hashed into checksum/conf
 {{- $provider := eq ($cfg.role | default "consumer") "provider" }}
 {{- $providerFile := and $provider ($cfg.gridServing).enabled }}
 {{- $apiKey := and (not $provider) (eq ($cfg.auth.mode | default "none") "api-key") }}
+{{- $clientCert := and (not $provider) (eq ($cfg.auth.mode | default "none") "client-certificate") }}
 {{- $telemetry := $cfg.telemetry | default dict }}
 {{- $hasSamplingRate := and (hasKey $telemetry "samplingRate") (ne $telemetry.samplingRate nil) }}
 {{- $hasBatchInterval := and (hasKey $telemetry "batchIntervalSecs") (ne $telemetry.batchIntervalSecs nil) }}
@@ -92,6 +93,12 @@ The data of the chart-rendered gateway ConfigMap, also hashed into checksum/conf
           certificates:
             - cert_path: {{ printf "%s/tls.crt" $.Values.listenerTls.mountPath | quote }}
               key_path: {{ printf "%s/tls.key" $.Values.listenerTls.mountPath | quote }}
+          {{- if $clientCert }}
+          # Callers present a certificate from their own CA, never the Grid CA.
+          client_ca:
+            ca_path: {{ printf "%s/%s" ($cfg.auth.clientCertificate.mountPath | default "/etc/praxis/client-ca") ($cfg.auth.clientCertificate.caKey | default "ca.crt") | quote }}
+          client_cert_mode: require
+          {{- end }}
         {{- end }}
         filter_chains: [main]
     {{- if $cfg.backends }}

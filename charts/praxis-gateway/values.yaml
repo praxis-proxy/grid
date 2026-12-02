@@ -291,9 +291,24 @@ praxisConfig:
       # consumer caller's key against validateUrl and needs an image whose policy engine
       # registers identity/api-key (praxis-policy 0.4 or later); provider role rejects it
       # because providers authenticate peers by Grid identity. The render refuses it on
-      # the legacy ai:0.4.0 image. none
-      # renders no policy filter and belongs only behind an authenticating front.
+      # the legacy ai:0.4.0 image. client-certificate makes the listener require a
+      # client certificate from the caller CA in clientCertificate.caSecretName; it needs
+      # listenerTls.secretName and the grid-gateway image. none renders no policy filter and belongs only behind an
+      # authenticating front.
       mode: ""
+      # -- client-certificate mode: how the listener verifies callers. The handshake
+      # refuses any other certificate, so no request reaches the filters without one.
+      clientCertificate:
+        # -- Secret holding the caller CA bundle. Every certificate it signs is admitted, so
+        # give callers a CA of their own. It must not be the Grid CA, which identifies sites
+        # to each other. The render refuses the gridIdentity Secret names here but compares
+        # names only, so a bundle under another name must still hold a different CA.
+        # Required in client-certificate mode.
+        caSecretName: ""
+        # -- Key in caSecretName holding the bundle.
+        caKey: ca.crt
+        # -- Mount path for the caller CA bundle.
+        mountPath: /etc/praxis/client-ca
       # -- With mode none, allow a LoadBalancer or NodePort Service. Without it the render
       # fails, since that exposes unauthenticated inference. The guard only sees this chart's
       # Service; see networkPolicy for exposure created outside the chart.
