@@ -92,6 +92,8 @@ The `grid_peer_catalog_total` outcomes describe acceptance steps:
 - `replaced`: a staged catalog was promoted, or an unversioned legacy catalog
   was accepted immediately. A scheduled legacy read can count here even when
   its records have not changed.
+- `ranked_promoted`: a source-ranked catalog was promoted after its signals matched.
+  The same promotion also increments `replaced`.
 - `staged`: a catalog is waiting for a matching signals response. This can
   include a versioned legacy catalog; it does not establish ranked admission.
 - `unchanged`: the contract, digest, and records match the accepted catalog.

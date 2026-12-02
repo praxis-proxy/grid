@@ -7065,9 +7065,6 @@ fn local_wire_providers(
         .filter(|provider| provider.spec.grid_network_ref == network_name)
         .filter_map(|provider| {
             let state = tool_provider_state_from_kube(provider, network_name, "")?;
-            if state.tools.is_empty() {
-                return None;
-            }
             let wire = site_providers::WireProvider::from(state);
             Some(
                 match (
@@ -7075,6 +7072,7 @@ fn local_wire_providers(
                     provider_spec_generation(&provider.metadata),
                 ) {
                     (Some(rank), Some(generation)) => wire.ranked(rank).with_spec_generation(generation),
+                    _ if wire.tools.is_empty() => return None,
                     _ => wire,
                 },
             )
@@ -15626,6 +15624,22 @@ mod tests {
             ["pool-a", "tool/mcp"],
             "another network's provider and a tool provider with no discovered tools are not served"
         );
+    }
+
+    #[test]
+    fn local_wire_retains_rank_while_tool_discovery_is_stale() {
+        let mut provider = make_agent_tool_provider_with_discovered("mcp", "net", &[], &["search"]);
+        provider.metadata.uid = Some("tool-uid".to_owned());
+        provider.metadata.generation = Some(2);
+        provider.metadata.creation_timestamp = Some(
+            serde_json::from_value(serde_json::json!("2026-01-01T00:00:00Z")).unwrap_or_else(|_| std::process::abort()),
+        );
+        let catalog = local_wire_providers("net", &[], &[provider], &served_models::ServedModelStore::new());
+        assert_eq!(catalog.len(), 1);
+        let wire = catalog.first().unwrap_or_else(|| std::process::abort());
+        assert!(wire.tools.is_empty(), "stale tools are not advertised");
+        assert!(wire.admission_rank.is_some(), "the provider retains its rank");
+        assert_eq!(wire.spec_generation, Some(2));
     }
 
     #[test]

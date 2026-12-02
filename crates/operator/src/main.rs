@@ -3827,6 +3827,9 @@ impl PeerSignalApply<'_> {
     fn promote(&mut self, peer: &str, candidate: PendingProviderCatalog) {
         self.catalogs.replace(peer, candidate.providers);
         operator::metrics::record_peer_catalog(peer, "replaced");
+        if candidate.admission_contract.is_some() {
+            operator::metrics::record_peer_catalog(peer, "ranked_promoted");
+        }
         match candidate.version {
             Some(version) => self.catalog_versions.insert(peer.to_owned(), version),
             None => self.catalog_versions.remove(peer),

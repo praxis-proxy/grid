@@ -454,7 +454,7 @@ pub struct PeerProviders(Arc<PeerCatalogs>);
 #[derive(Debug, Default)]
 struct PeerCatalogs {
     /// Each peer's catalog, in name order since the records a round returns are read in it.
-    held: RwLock<BTreeMap<String, Vec<crdt::ProviderState>>>,
+    held: RwLock<BTreeMap<String, HeldPeerCatalog>>,
     /// Marked whenever a catalog arrives, changes or is forgotten.
     changed: tokio::sync::watch::Sender<()>,
     /// When each held peer's catalog first arrived, as an order: what the overlay's ceiling
@@ -466,6 +466,15 @@ struct PeerCatalogs {
     /// The verdicts of the last admission, by peer. One operator serves one `GridNetwork`,
     /// so one admission's verdicts are the whole picture.
     verdicts: std::sync::Mutex<HashMap<String, Verdict>>,
+}
+
+/// A peer's validated catalog and original records used for ranked admission.
+#[derive(Debug, PartialEq)]
+struct HeldPeerCatalog {
+    /// Original catalog records, including source ranks and generations.
+    wire: Vec<WireProvider>,
+    /// Validated records for routing.
+    states: Vec<crdt::ProviderState>,
 }
 
 /// What the last admission said of a peer's catalog, when it said anything.
@@ -538,15 +547,20 @@ impl PeerProviders {
         providers: Vec<WireProvider>,
         mut report: impl FnMut(&crate::resources::model_discovery::ServedModelsError) -> &'static str,
     ) {
-        let providers: Vec<_> = providers
-            .into_iter()
+        let states = providers
+            .iter()
+            .cloned()
             .filter_map(|provider| provider.into_state_reporting(site, &mut report))
             .collect();
+        let catalog = HeldPeerCatalog {
+            wire: providers,
+            states,
+        };
         let changed = {
             let mut held = self.0.held.write().unwrap_or_else(PoisonError::into_inner);
-            let changed = held.get(site) != Some(&providers);
+            let changed = held.get(site) != Some(&catalog);
             if changed {
-                held.insert(site.to_owned(), providers);
+                held.insert(site.to_owned(), catalog);
             }
             changed
         };
@@ -614,7 +628,7 @@ impl PeerProviders {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(site)
-            .cloned()
+            .map(|catalog| catalog.wire.clone())
     }
 
     /// [`Self::admit`] with no cluster bound to a site.
@@ -637,8 +651,9 @@ impl PeerProviders {
         let held = self.0.held.read().unwrap_or_else(PoisonError::into_inner);
         let in_network: Vec<(&String, &crdt::ProviderState)> = held
             .iter()
-            .flat_map(|(site, providers)| {
-                providers
+            .flat_map(|(site, catalog)| {
+                catalog
+                    .states
                     .iter()
                     .filter(|provider| provider.network_id == network)
                     .map(move |provider| (site, provider))
@@ -1681,7 +1696,9 @@ mod tests {
             "receipt must count the rejected record once"
         );
         assert_eq!(
-            peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"].len(),
+            peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"]
+                .states
+                .len(),
             1,
             "only validated records may enter the cache"
         );

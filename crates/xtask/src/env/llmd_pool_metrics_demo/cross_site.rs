@@ -1955,7 +1955,7 @@ fn source_ranked_catalog_pair_counts(metrics: &str, peer: &str) -> Option<(f64, 
     let replaced = metric_counter(
         metrics,
         "grid_peer_catalog_total",
-        &[("peer", peer), ("outcome", "replaced")],
+        &[("peer", peer), ("outcome", "ranked_promoted")],
     );
     (staged >= 1.0 && replaced >= 1.0).then_some((staged, replaced))
 }
@@ -1979,9 +1979,9 @@ fn wait_for_source_ranked_catalog_pair(
                 let promoted_before = metric_counter(
                     &metrics,
                     "grid_peer_catalog_total",
-                    &[("peer", peer), ("outcome", "replaced")],
+                    &[("peer", peer), ("outcome", "ranked_promoted")],
                 );
-                last = format!("staged={staged_before}, replaced={promoted_before}");
+                last = format!("staged={staged_before}, ranked_promoted={promoted_before}");
                 if let Some((staged_total, promoted_total)) = source_ranked_catalog_pair_counts(&metrics, peer) {
                     return Ok(format!("staged={staged_total}, promoted={promoted_total}"));
                 }
@@ -3362,8 +3362,12 @@ mod serving_peer_tests {
         let only_staged = "grid_peer_catalog_total{peer=\"pool-b\",outcome=\"staged\"} 1\n";
         assert_eq!(source_ranked_catalog_pair_counts(only_staged, "pool-b"), None);
 
+        let legacy = "grid_peer_catalog_total{peer=\"pool-b\",outcome=\"staged\"} 2\n\
+                      grid_peer_catalog_total{peer=\"pool-b\",outcome=\"replaced\"} 1\n";
+        assert_eq!(source_ranked_catalog_pair_counts(legacy, "pool-b"), None);
+
         let matched = "grid_peer_catalog_total{peer=\"pool-b\",outcome=\"staged\"} 2\n\
-                       grid_peer_catalog_total{peer=\"pool-b\",outcome=\"replaced\"} 1\n";
+                       grid_peer_catalog_total{peer=\"pool-b\",outcome=\"ranked_promoted\"} 1\n";
         assert_eq!(source_ranked_catalog_pair_counts(matched, "pool-b"), Some((2.0, 1.0)));
         assert_eq!(source_ranked_catalog_pair_counts(matched, "another-peer"), None);
     }
