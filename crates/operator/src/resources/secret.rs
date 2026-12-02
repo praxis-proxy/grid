@@ -244,7 +244,12 @@ pub(crate) fn swim_key_from_secret_bytes(bytes: &[u8]) -> Result<swim::crypto::S
 }
 
 /// Decode 64 hex characters into a 32-byte SWIM key, trimming surrounding whitespace.
-fn parse_swim_key_hex(hex: &str) -> Result<swim::crypto::SwimKey, &'static str> {
+///
+/// # Errors
+///
+/// Returns a `&'static str` describing the problem if `hex` is not exactly 64 hex characters
+/// after trimming, or contains a non-hex character.
+pub fn parse_swim_key_hex(hex: &str) -> Result<swim::crypto::SwimKey, &'static str> {
     let hex = hex.trim();
     if hex.len() != 64 {
         return Err("must be 32 raw bytes or 64 hex characters");

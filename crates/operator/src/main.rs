@@ -1657,33 +1657,11 @@ fn parse_swim_key_env(name: &str) -> Result<Option<swim::crypto::SwimKey>, Strin
     let Ok(hex) = std::env::var(name) else {
         return Ok(None);
     };
-    let key = parse_swim_key(&hex).map_err(|reason| format!("{name} {reason}"))?;
+    let key = operator::resources::secret::parse_swim_key_hex(&hex).map_err(|reason| format!("{name} {reason}"))?;
     tracing::info!(env = name, "SWIM encryption key loaded from environment");
     Ok(Some(key))
 }
 
-/// Decode 64 hex characters into a 32-byte key.
-fn parse_swim_key(hex: &str) -> Result<swim::crypto::SwimKey, &'static str> {
-    let hex = hex.trim();
-    if hex.len() != 64 {
-        return Err("must be 64 hex characters (32 bytes)");
-    }
-    // to_digit(16) yields 0..=15, so the cast to u8 cannot truncate.
-    let nibbles: Vec<u8> = hex
-        .chars()
-        .filter_map(|c| c.to_digit(16).and_then(|n| u8::try_from(n).ok()))
-        .collect();
-    if nibbles.len() != 64 {
-        return Err("contains a character that is not hex");
-    }
-    let mut key = [0_u8; 32];
-    for (byte, pair) in key.iter_mut().zip(nibbles.chunks_exact(2)) {
-        if let [hi, lo] = pair {
-            *byte = (hi << 4) | lo;
-        }
-    }
-    Ok(key)
-}
 
 /// What startup does about the site's name and its records.
 ///
@@ -6214,10 +6192,14 @@ mod tests {
     #[test]
     fn a_malformed_env_key_is_an_error_not_plaintext() {
         let good = "ab".repeat(32);
-        assert_eq!(parse_swim_key(&good), Ok([0xAB; 32]));
-        assert_eq!(parse_swim_key(&format!(" {good}\n")), Ok([0xAB; 32]), "trimmed");
+        assert_eq!(operator::resources::secret::parse_swim_key_hex(&good), Ok([0xAB; 32]));
+        assert_eq!(
+            operator::resources::secret::parse_swim_key_hex(&format!(" {good}\n")),
+            Ok([0xAB; 32]),
+            "trimmed"
+        );
         for bad in ["", "ab", &"zz".repeat(32), &"ab".repeat(33)] {
-            assert!(parse_swim_key(bad).is_err(), "{bad:?}");
+            assert!(operator::resources::secret::parse_swim_key_hex(bad).is_err(), "{bad:?}");
         }
     }
 
