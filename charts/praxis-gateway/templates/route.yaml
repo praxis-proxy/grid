@@ -21,6 +21,9 @@
 {{- if and $provider (eq $termination "reencrypt") }}
 {{- fail "route.tls.termination reencrypt drops the peer client certificate a provider requires; use passthrough" }}
 {{- end }}
+{{- if and (not $provider) (eq .Values.praxisConfig.render.auth.mode "client-certificate") (eq $termination "reencrypt") }}
+{{- fail "route.tls.termination reencrypt drops the caller certificate auth.mode client-certificate requires; use passthrough" }}
+{{- end }}
 {{- if and (not $provider) (eq .Values.praxisConfig.render.auth.mode "none") (not .Values.praxisConfig.render.auth.allowUnauthenticatedExposure) }}
 {{- fail "praxisConfig.render.auth.mode none with a Route exposes unauthenticated inference; use api-key or set praxisConfig.render.auth.allowUnauthenticatedExposure" }}
 {{- end }}
