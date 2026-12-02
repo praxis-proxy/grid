@@ -175,14 +175,15 @@ fn contains_private_key_marker(pem: &str) -> bool {
 /// the Secret's `data` map defaults to `"key"` when `SecretRef::key` is
 /// `None`.
 ///
-/// Returns `Ok(Some(key))` when the Secret exists and contains a valid 32-byte
-/// value, `Ok(None)` when the Secret does not exist or the key field is absent
-/// or has the wrong length, and `Err` on Kubernetes API failures.
+/// Returns `Ok(Some(key))` when the Secret exists and contains a SWIM key as
+/// 32 raw bytes or 64 hex characters, `Ok(None)` when the Secret does not
+/// exist or the key field is absent or holds neither form, and `Err` on
+/// Kubernetes API failures.
 ///
 /// # Errors
 ///
 /// Returns [`kube::Error`] on Kubernetes API failures (e.g. network errors,
-/// RBAC denial).  Key-length and missing-field issues return `Ok(None)`, not
+/// RBAC denial).  Key-format and missing-field issues return `Ok(None)`, not
 /// `Err`.
 ///
 /// # Security invariant
@@ -209,19 +210,60 @@ pub async fn read_swim_key(
         );
         return Ok(None);
     };
-    if bytes.0.len() != 32 {
-        tracing::warn!(
-            secret = %secret_ref.name,
-            namespace = %secret_ref.namespace,
-            key_field = %key_field,
-            len = bytes.0.len(),
-            "swimKeySecretRef key must be exactly 32 bytes; SWIM key not applied"
-        );
-        return Ok(None);
+    match swim_key_from_secret_bytes(&bytes.0) {
+        Ok(key) => Ok(Some(key)),
+        Err(reason) => {
+            tracing::warn!(
+                secret = %secret_ref.name,
+                namespace = %secret_ref.namespace,
+                key_field = %key_field,
+                len = bytes.0.len(),
+                reason,
+                "swimKeySecretRef key is not 32 raw bytes or 64 hex characters; SWIM key not applied"
+            );
+            Ok(None)
+        },
+    }
+}
+
+/// Decode a SWIM key from Secret bytes.
+///
+/// Accepts the same 32 raw bytes the field has always required, or the
+/// 64-character hex string `GRID_SWIM_ENCRYPT_KEY` already takes, so a Secret
+/// can store either form.  A value of exactly 32 bytes is always raw key
+/// material, even when those bytes are ASCII hex, so existing Secrets keep
+/// their meaning.  Surrounding whitespace is trimmed only when decoding hex.
+pub(crate) fn swim_key_from_secret_bytes(bytes: &[u8]) -> Result<swim::crypto::SwimKey, &'static str> {
+    if bytes.len() == 32 {
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(bytes);
+        return Ok(key);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_utf8| "must be 32 raw bytes or 64 hex characters")?;
+    parse_swim_key_hex(text)
+}
+
+/// Decode 64 hex characters into a 32-byte SWIM key, trimming surrounding whitespace.
+fn parse_swim_key_hex(hex: &str) -> Result<swim::crypto::SwimKey, &'static str> {
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return Err("must be 32 raw bytes or 64 hex characters");
+    }
+    // to_digit(16) yields 0..=15, so the cast to u8 cannot truncate.
+    let nibbles: Vec<u8> = hex
+        .chars()
+        .filter_map(|c| c.to_digit(16).and_then(|n| u8::try_from(n).ok()))
+        .collect();
+    if nibbles.len() != 64 {
+        return Err("contains a character that is not hex");
     }
     let mut key = [0_u8; 32];
-    key.copy_from_slice(&bytes.0);
-    Ok(Some(key))
+    for (byte, pair) in key.iter_mut().zip(nibbles.chunks_exact(2)) {
+        if let [hi, lo] = pair {
+            *byte = (hi << 4) | lo;
+        }
+    }
+    Ok(key)
 }
 
 /// Build Secret data for a site certificate.
@@ -445,5 +487,117 @@ mod tests {
             public_cert_pem_from_secret(&secret).is_none(),
             "oversized public certificate must not enter SWIM state"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // swim_key_from_secret_bytes: 32 raw bytes or 64 hex characters
+    // ---------------------------------------------------------------------------
+
+    const RAW: [u8; 32] = [0xAB; 32];
+    const HEX: &str = "abababababababababababababababababababababababababababababababab";
+
+    #[test]
+    fn a_32_byte_secret_is_raw_key_material() {
+        assert_eq!(swim_key_from_secret_bytes(&RAW), Ok(RAW));
+    }
+
+    #[test]
+    fn a_64_character_hex_secret_matches_the_env_var_form() {
+        assert_eq!(swim_key_from_secret_bytes(HEX.as_bytes()), Ok(RAW));
+        assert_eq!(
+            swim_key_from_secret_bytes(format!(" {HEX}\n").as_bytes()),
+            Ok(RAW),
+            "surrounding whitespace is trimmed for the hex form"
+        );
+        assert_eq!(
+            swim_key_from_secret_bytes(HEX.to_ascii_uppercase().as_bytes()),
+            Ok(RAW),
+            "hex is case-insensitive, as in GRID_SWIM_ENCRYPT_KEY"
+        );
+    }
+
+    #[test]
+    fn thirty_two_ascii_hex_digits_stay_raw_bytes() {
+        let raw = *b"0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            swim_key_from_secret_bytes(&raw),
+            Ok(raw),
+            "a 32-byte value is never decoded as 16 bytes of hex"
+        );
+    }
+
+    #[test]
+    fn a_secret_that_is_neither_raw_nor_hex_is_refused() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"", "must be 32 raw bytes or 64 hex characters"),
+            (b"short", "must be 32 raw bytes or 64 hex characters"),
+            (
+                b"not-hex-not-hex-not-hex-not-hex-not-hex-not-hex-not-hex-not-hex-",
+                "contains a character that is not hex",
+            ),
+            (&[0_u8; 64], "contains a character that is not hex"),
+            (&[0xFF_u8; 64], "must be 32 raw bytes or 64 hex characters"),
+            (&[0xAB_u8; 31], "must be 32 raw bytes or 64 hex characters"),
+            (&[0xAB_u8; 33], "must be 32 raw bytes or 64 hex characters"),
+        ];
+        for (bad, expected_reason) in cases {
+            assert_eq!(
+                swim_key_from_secret_bytes(bad),
+                Err(*expected_reason),
+                "len {} input must be refused with the expected reason",
+                bad.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_swim_key_accepts_hex_secret() {
+        let mut data = BTreeMap::new();
+        data.insert("key".to_owned(), ByteString(HEX.as_bytes().to_vec()));
+        let client = mock_kube_client_with_secrets(HashMap::from([(
+            "swim-key",
+            Secret {
+                data: Some(data),
+                ..Default::default()
+            },
+        )]));
+        let result = read_swim_key(&client, &secret_ref("swim-key"))
+            .await
+            .expect("mock API call must not fail");
+        assert_eq!(result, Some(RAW), "64-char hex Secret must decode to raw key bytes");
+    }
+
+    #[tokio::test]
+    async fn read_swim_key_accepts_raw_secret() {
+        let mut data = BTreeMap::new();
+        data.insert("key".to_owned(), ByteString(RAW.to_vec()));
+        let client = mock_kube_client_with_secrets(HashMap::from([(
+            "swim-key",
+            Secret {
+                data: Some(data),
+                ..Default::default()
+            },
+        )]));
+        let result = read_swim_key(&client, &secret_ref("swim-key"))
+            .await
+            .expect("mock API call must not fail");
+        assert_eq!(result, Some(RAW), "32-byte raw Secret must pass through unchanged");
+    }
+
+    #[tokio::test]
+    async fn read_swim_key_refuses_invalid_value() {
+        let mut data = BTreeMap::new();
+        data.insert("key".to_owned(), ByteString(b"bad".to_vec()));
+        let client = mock_kube_client_with_secrets(HashMap::from([(
+            "swim-key",
+            Secret {
+                data: Some(data),
+                ..Default::default()
+            },
+        )]));
+        let result = read_swim_key(&client, &secret_ref("swim-key"))
+            .await
+            .expect("mock API call must not fail");
+        assert_eq!(result, None, "a malformed Secret value must return None, not an error");
     }
 }

@@ -544,8 +544,9 @@ that fail authentication before it announces CRD seeds or publishes
 certificate/provider state for that reconcile.
 
 The Secret must contain a `"key"` field (or the field named by `swimKeySecretRef.key`)
-with exactly 32 bytes.  If the Secret is absent, unreadable, or has the wrong
-length, the reconcile fails before CRD seed announcement and state broadcast.
+with either exactly 32 raw bytes or a 64-character hex string, the same form
+`GRID_SWIM_ENCRYPT_KEY` already takes.  If the Secret is absent, unreadable, or
+has neither form, the reconcile fails before CRD seed announcement and state broadcast.
 The process-global SWIM runtime keeps any previously loaded key until restart;
 it does not switch to plaintext for that configured reconcile.
 
