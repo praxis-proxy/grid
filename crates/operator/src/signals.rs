@@ -2432,8 +2432,13 @@ impl PeerSlots {
                 .get(grid_signals::revision::SAMPLES_LABEL)
                 .and_then(|value| value.parse::<usize>().ok());
             if samples == Some(0) {
-                // Keep trusted ordering fences even when their provider has left the catalog.
-                kept.push(metadata.clone());
+                let known_uid = metadata
+                    .labels
+                    .get(grid_signals::revision::UID_LABEL)
+                    .is_some_and(|uid| history.identities.contains_key(&(provider, uid.clone())));
+                if uid_matches || known_uid {
+                    kept.push(metadata.clone());
+                }
             } else if uid_matches && generation_matches {
                 if let Some(uid) = metadata.labels.get(grid_signals::revision::UID_LABEL) {
                     accepted_payloads.push((provider, uid.clone()));
@@ -3821,6 +3826,13 @@ mod tests {
                 .bound_source_ranked("retail", source_fence("unknown", "old-uid", 3), &replacement)
                 .is_empty(),
             "a UID alone does not authorize a different provider"
+        );
+        let same_name_replacement = source_uids("pool", "new-uid");
+        assert!(
+            cloned
+                .bound_source_ranked("retail", source_fence("pool", "forged-uid", 3), &same_name_replacement)
+                .is_empty(),
+            "a current provider name does not authorize an unknown UID"
         );
         let fence = cloned.bound_source_ranked("retail", source_fence("pool", "old-uid", 4), &replacement);
         assert_eq!(

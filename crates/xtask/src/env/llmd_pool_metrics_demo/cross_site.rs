@@ -3237,7 +3237,10 @@ fn create_gateway_metrics_token(context: &str) -> Result<String, Box<dyn std::er
 }
 
 /// Initialize the process-local scrape token without keeping it in the proof's large stack frame.
-fn initialize_gateway_metrics_token(context: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn initialize_gateway_metrics_token(context: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if GATEWAY_METRICS_BEARER_TOKEN.get().is_some() {
+        return Ok(());
+    }
     let token = create_gateway_metrics_token(context)?;
     GATEWAY_METRICS_BEARER_TOKEN
         .set(token)
