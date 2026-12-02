@@ -186,7 +186,8 @@ fn receive(
         Ok((length, _)) => {
             let bytes = buffer.get(..length).ok_or("invalid UDP receive length")?;
             let plaintext = crypto::decrypt(mesh_key, bytes)?;
-            transmit(socket, node.handle_data(&plaintext), mesh_key, target)?;
+            let output = node.handle_data(&plaintext)?;
+            transmit(socket, output, mesh_key, target)?;
         },
         Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {},
         Err(error) => return Err(error.into()),

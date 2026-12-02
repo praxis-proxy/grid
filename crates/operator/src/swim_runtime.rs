@@ -1826,8 +1826,22 @@ async fn run_loop(
                             },
                         };
 
-                        let output = node.handle_data(&data);
                         tracing::trace!(from = %from, bytes = n, "SWIM UDP received");
+                        let output = match node.handle_data(&data) {
+                            Ok(output) => output,
+                            Err(err) => {
+                                tracing::warn!(error = %err, from = %from, bytes = n, "SWIM packet rejected by foca");
+                                // foca rejects a frame it cannot decode. Under a plain key a GRID-magic
+                                // frame can only be an encrypted frame of an unrecognized version, so
+                                // count it to keep the encrypted_without_key_drops signal.
+                                if matches!(key, KeyState::Plain)
+                                    && raw.starts_with(&swim::crypto::MAGIC)
+                                {
+                                    encrypted_without_key_drops.dropped(from, n, Instant::now());
+                                }
+                                continue;
+                            },
+                        };
                         drain_output(
                             output,
                             &socket,
