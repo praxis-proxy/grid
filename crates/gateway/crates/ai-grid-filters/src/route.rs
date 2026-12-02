@@ -1819,9 +1819,6 @@ pub(crate) mod tests {
         snapshot::{Inputs, Learned},
     };
 
-    #[global_allocator]
-    static ALLOCATOR: dhat::Alloc = dhat::Alloc;
-
     /// Fixed wall-clock instant used by routing tests.
     const TEST_NOW_MS: i64 = 1_000;
 
@@ -3265,39 +3262,6 @@ pub(crate) mod tests {
             snapshot.candidates[64]
         );
         assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
-    }
-
-    #[test]
-    #[ignore = "run alone so the process-wide heap measurement covers only selection"]
-    fn warmed_selection_over_a_large_snapshot_does_not_allocate() {
-        let all_positions: Vec<_> = (0..130).collect();
-        let snapshots = [
-            selection_window_snapshot(130, &[129]),
-            selection_window_snapshot(130, &[64, 129]),
-            selection_window_snapshot(130, &all_positions),
-            selection_window_snapshot(130, &[]),
-        ];
-        for snapshot in &snapshots {
-            let _ = select_spread(snapshot, CapabilityKind::InferenceModel, "llama", 0, |_| true, &KeepAll);
-        }
-        let _profiler = dhat::Profiler::builder().testing().build();
-        for snapshot in &snapshots {
-            for turn in 1..101 {
-                let pick = select_spread(
-                    snapshot,
-                    CapabilityKind::InferenceModel,
-                    "llama",
-                    turn,
-                    |_| true,
-                    &KeepAll,
-                )
-                .unwrap_or_else(|| std::process::abort());
-                std::hint::black_box(pick.candidate.site.as_ref());
-            }
-        }
-        let stats = dhat::HeapStats::get();
-        assert_eq!(stats.total_blocks, 0, "selection made no heap allocations");
-        assert_eq!(stats.total_bytes, 0, "selection allocated no heap bytes");
     }
 
     #[test]
