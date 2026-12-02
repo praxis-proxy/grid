@@ -2558,6 +2558,13 @@ fn in_range(observation: &Observation) -> bool {
         && (observation.value <= 1.0 || !UNIT_SIGNALS.contains(&observation.metric.as_str()))
 }
 
+/// Whether every recognized peer signal in `observations` passes the receiver's value rules.
+pub(crate) fn peer_signal_values_in_range(observations: &[Observation]) -> bool {
+    observations
+        .iter()
+        .all(|observation| !PEER_SIGNAL_NAMES.contains(&observation.metric.as_str()) || in_range(observation))
+}
+
 /// Most bytes in a `grid_provider` label a hub keeps, as a routing cluster name is bounded.
 const MAX_PROVIDER_LABEL_LEN: usize = 253;
 

@@ -717,14 +717,21 @@ pub async fn refresh_signals(ctx: &OperatorCtx, client: &Client, network_name: &
         ctx.signals.set_access(signal_access(&providers));
         Box::pin(register_peers(ctx, client)).await?;
     }
-    Box::pin(scrape_providers(ctx, client, &providers, network_name)).await;
+    let invalid_sources = Box::pin(scrape_providers(ctx, client, &providers, network_name)).await;
     let mut collected = resolve_readiness(ctx, client, &providers, network_name);
     if polling && !ctx.signal_fenced.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(publisher) = publisher {
             let Some((epoch, sequence)) = publication_order(ctx, client, publisher).await? else {
                 return Ok(());
             };
-            crate::provider_revision::qualify(&mut collected, &providers, network_name, epoch, sequence);
+            crate::provider_revision::qualify(
+                &mut collected,
+                &providers,
+                network_name,
+                epoch,
+                sequence,
+                &invalid_sources,
+            );
         }
         publish_signals(ctx, collected, collected_at);
     }
@@ -732,9 +739,14 @@ pub async fn refresh_signals(ctx: &OperatorCtx, client: &Client, network_name: &
 }
 
 /// Scrape `providers` once into the readiness store and record how long the pass took.
-async fn scrape_providers(ctx: &OperatorCtx, client: &Client, providers: &[InferenceProvider], network_name: &str) {
+async fn scrape_providers(
+    ctx: &OperatorCtx,
+    client: &Client,
+    providers: &[InferenceProvider],
+    network_name: &str,
+) -> BTreeSet<String> {
     let scrape_started = Instant::now();
-    Box::pin(provider_metrics::collect_provider_signals(
+    let invalid_sources = Box::pin(provider_metrics::collect_provider_signals(
         network_name,
         providers,
         Some(client),
@@ -742,6 +754,7 @@ async fn scrape_providers(ctx: &OperatorCtx, client: &Client, providers: &[Infer
     ))
     .await;
     ctx.record_scrape_pass(network_name, scrape_started.elapsed());
+    invalid_sources
 }
 
 /// Serialize collection and bind ordered publication to one network.

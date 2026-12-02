@@ -6432,6 +6432,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn out_of_range_provider_row_rejects_mixed_frame_but_healthy_batch_applies_when_sender_omits_it() {
+        let provider = |name: &str| {
+            serde_json::from_value::<operator::site_providers::WireProvider>(serde_json::json!({
+                "networkId": "net", "providerId": name, "routingCluster": name,
+                "capacityWeight": 1, "phase": "Available", "revision": 1,
+                "specGeneration": 1,
+                "admissionRank": { "createdAtNs": 1, "uid": format!("uid-{name}") }
+            }))
+            .expect("ranked provider fixture")
+        };
+        let old = "a".repeat(16);
+        let updated = "b".repeat(16);
+        let providers = vec![provider("bad"), provider("healthy")];
+        let peers = operator::signals::SignalStore::new();
+        let heard = operator::signals::LoadHeard::default();
+        let catalogs = operator::site_providers::PeerProviders::default();
+        let slots = operator::signals::PeerSlots::default();
+        catalogs.replace("peer", vec![provider("old"), provider("bad")]);
+        let mut versions = std::collections::HashMap::from([("peer".to_owned(), old.clone())]);
+        let mut contracts = std::collections::HashMap::from([("peer".to_owned(), "1".to_owned())]);
+        let mut pending = std::collections::HashMap::from([(
+            "peer".to_owned(),
+            PendingProviderCatalog {
+                providers,
+                version: Some(updated.clone()),
+                admission_contract: Some("1".to_owned()),
+            },
+        )]);
+        peers.refresh(
+            BTreeMap::from([(
+                "peer".to_owned(),
+                operator::signals::parse(concat!(
+                    "llm_d_epp_ready_endpoints{grid_site=\"peer\",grid_provider=\"old\"} 42\n",
+                    "llm_d_epp_ready_endpoints{grid_site=\"peer\",grid_provider=\"bad\"} 3\n",
+                )),
+            )]),
+            std::time::Duration::from_secs(60),
+        );
+        let mut apply = PeerSignalApply {
+            peers: &peers,
+            heard: &heard,
+            catalogs: &catalogs,
+            slots: &slots,
+            active_network: Some("net".to_owned()),
+            ttl: std::time::Duration::from_secs(60),
+            catalog_versions: &mut versions,
+            catalog_admission_contracts: &mut contracts,
+            pending_catalogs: &mut pending,
+        };
+        let malformed = concat!(
+            "grid_provider_config_generation{grid_site=\"peer\",grid_provider=\"bad\",provider_uid=\"uid-bad\",publisher_epoch=\"1\",batch_sequence=\"2\",batch_samples=\"1\"} 1 2000\n",
+            "llm_d_epp_average_queue_size{grid_site=\"peer\",grid_provider=\"bad\"} -1 2000\n",
+            "grid_provider_config_generation{grid_site=\"peer\",grid_provider=\"healthy\",provider_uid=\"uid-healthy\",publisher_epoch=\"1\",batch_sequence=\"2\",batch_samples=\"1\"} 1 2000\n",
+            "llm_d_epp_average_queue_size{grid_site=\"peer\",grid_provider=\"healthy\"} 7 2000\n",
+        );
+        let (rows, malformed_frame) = operator::signals::parse_peer_frame(malformed);
+        assert!(malformed_frame, "the out-of-range row makes the frame malformed");
+        let stamp = operator::metrics_scraper::Stamp {
+            providers_version: Some(updated.clone()),
+            providers_admission_contract: Some("1".to_owned()),
+            ..Default::default()
+        };
+        apply.apply("peer", rows, malformed_frame, &stamp);
+        assert_eq!(apply.catalog_versions.get("peer"), Some(&old));
+        assert!(apply.pending_catalogs.contains_key("peer"));
+        let (held, _) = peers.render(None, &[], None, operator::signals::ClockReading::now());
+        assert!(held.contains(" 42 ") && !held.contains(" 7 "));
+        assert!(
+            held.contains("provider=\"bad\""),
+            "a malformed response preserves prior telemetry"
+        );
+        assert!(!heard.heard("peer", "healthy"));
+
+        let valid_after_sender_filter = concat!(
+            "grid_provider_config_generation{grid_site=\"peer\",grid_provider=\"healthy\",provider_uid=\"uid-healthy\",publisher_epoch=\"1\",batch_sequence=\"2\",batch_samples=\"1\"} 1 2000\n",
+            "llm_d_epp_average_queue_size{grid_site=\"peer\",grid_provider=\"healthy\"} 7 2000\n",
+        );
+        let (accepted_rows, accepted_malformed_frame) = operator::signals::parse_peer_frame(valid_after_sender_filter);
+        assert!(!accepted_malformed_frame);
+        apply.apply("peer", accepted_rows, accepted_malformed_frame, &stamp);
+
+        assert!(!apply.pending_catalogs.contains_key("peer"));
+        assert_eq!(apply.catalog_versions.get("peer"), Some(&updated));
+        let served_catalog = catalogs.providers_for("peer").expect("promoted catalog");
+        assert_eq!(served_catalog.len(), 2, "the bad-metric provider was not withdrawn");
+        let (served_signals, _) = peers.render(None, &[], None, operator::signals::ClockReading::now());
+        assert!(served_signals.contains(" 7 ") && !served_signals.contains(" 42 "));
+        assert!(served_signals.contains("batch_samples=\"1\""));
+        assert!(
+            !served_signals.contains("provider=\"bad\""),
+            "an accepted snapshot omitting bad replaces its old telemetry"
+        );
+        assert!(heard.heard("peer", "healthy"));
+        assert!(!heard.heard("peer", "bad"));
+    }
+
     /// Check that malformed or unversioned ranked frames keep both halves of the prior pair.
     fn assert_malformed_peer_frames_are_rejected(apply: &mut PeerSignalApply<'_>) {
         let revision = "grid_provider_config_generation{grid_site=\"peer\",grid_provider=\"new\",provider_uid=\"uid\",publisher_epoch=\"1\",batch_sequence=\"2\",batch_samples=\"0\"} 1 2000";
