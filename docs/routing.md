@@ -68,6 +68,12 @@ site, trust, and authentication settings for your deployment. See the
 If `selectionPolicy` is omitted, Praxis uses deterministic selection. Set it
 explicitly when you want traffic sharing; `noMetrics` alone does not enable
 round robin or weighted selection.
+
+This `selectionPolicy` table describes the consumer `intelligent_route` path.
+The embedded Grid Gateway's `grid_site_route` is a separate selector and does
+not implement these GridNetwork modes. It does use the candidate `weight` the
+operator renders from `capacityWeight` in its no-pressure fallback; see
+[Cross-site site selection](site-selection.md) for that contract.
 The `grid-site` Helm chart explicitly sets `roundRobin` for a new network
 unless configured otherwise; it preserves an existing network's selection
 policy on upgrade. Check the rendered resource when comparing Helm and direct
@@ -169,7 +175,7 @@ Its labels are fixed policy categories only; it never includes region names,
 provider names, request IDs, or arbitrary policy values. Structured logs carry
 candidate/site details for diagnosis without adding Prometheus cardinality.
 
-The [regional policy example](../examples/gateway/regional-policy.yaml) shows
+The [regional policy example](https://github.com/praxis-proxy/grid/blob/main/examples/gateway/regional-policy.yaml) shows
 the `GridNetwork` fragment together with the `GridSite` metadata it relies on.
 
 ---
@@ -1135,7 +1141,7 @@ spec:
 
 Best demonstration:
 
-- [Grid static weighted provider qualification](../tests/e2e/topologies/grid-static-weighted/README.md)
+- [Grid static weighted provider qualification](https://github.com/praxis-proxy/grid/blob/main/tests/e2e/topologies/grid-static-weighted/README.md)
   (stable, in-repository)
 - [Grid dynamic weighted routing](https://github.com/praxis-proxy/experimental/tree/main/demos/grid-weighted-dynamic-routing)
   (experimental pressure-derived weights)

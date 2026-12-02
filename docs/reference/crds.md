@@ -629,7 +629,7 @@ unresolved required site metadata, or with no
 permitted candidate, publishes an authoritative empty revision and fails
 closed. An invalid policy update is rejected before it can
 replace the last-known-good revision. See the
-[regional-policy example](../../examples/gateway/regional-policy.yaml) and
+[regional-policy example](https://github.com/praxis-proxy/grid/blob/main/examples/gateway/regional-policy.yaml) and
 [routing guide](../routing.md#regional-policy-affinity-locking-and-sovereignty)
 for complete behavior, updates, sessions, and observability.
 
@@ -1224,10 +1224,15 @@ qwen3-site-b   self_hosted   False       False         False      2m      3d
 ```
 
 `spec.capacityWeight` is an optional positive relative provider capacity from
-`1` through `1000`, used only with `GridNetwork.spec.selectionPolicy.mode:
-weightedRandom` and `placementPolicy.strategy: static`. If omitted, the
-effective weight is `1`. AGN copies this value to the overlay's
-`traffic_weight`; it does not represent a percentage.
+`1` through `1000`. When `intelligent_route` is selected,
+`GridNetwork.spec.selectionPolicy.mode: weightedRandom` with
+`placementPolicy.strategy: static` makes AGN copy it to the overlay's
+`traffic_weight`. It also reaches the embedded `grid_site_route` candidate's
+`weight`, independently of that selection policy; when the filter has no
+pressure reading, it scales the filter's capacity-weighted fallback. If
+omitted, both effective weights default to `1`. The value is relative and does
+not represent a percentage. See [Cross-site site selection](../site-selection.md)
+for the filter's selection algorithm.
 
 ### Backend kind
 
@@ -1516,6 +1521,12 @@ conservative allowance covers gateways whose clocks are up to 30 seconds behind
 the operator; a gateway with a clock ahead may withdraw the route early. The
 gateway must never extend the deadline or apply a grace period after it.
 Gateways without the declaration receive no discovered candidates.
+
+The requirement covers every router mode that consumes discovered candidates:
+Praxis `intelligent_route` reads the overlay, and the embedded `grid_site_route`
+reads the serving config. A discovered candidate whose `expires_at` does not
+parse, or lies outside the representable range, must be treated as unroutable
+rather than as a static candidate without a deadline.
 
 The embedded gateway carries the same deadline in its watched serving config as
 `expires_at_ms`. It checks the deadline during route selection and pinned
