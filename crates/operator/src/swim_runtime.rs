@@ -2817,24 +2817,27 @@ mod tests {
             Err(Rejected::EncryptedWithoutKey),
             "a plaintext peer must reject encrypted frames before Foca decodes them"
         );
-        let fake_grid_header: [u8; 4] = *b"GRID";
-        assert_eq!(
-            wire_plaintext(&KeyState::Plain, &fake_grid_header)
-                .expect("plain GRID prefix")
-                .as_ref(),
-            b"GRID"
-        );
-        let plaintext_grid_header = [b'G', b'R', b'I', b'D', swim::crypto::ENCRYPTED_VERSION.wrapping_add(1)];
-        assert_eq!(
-            wire_plaintext(&KeyState::Plain, &plaintext_grid_header)
-                .expect("plain GRID prefix with another version")
-                .as_ref(),
-            plaintext_grid_header
-        );
-
         assert_eq!(
             wire_plaintext(&KeyState::Plain, b"ping").expect("plain").as_ref(),
             b"ping"
+        );
+    }
+
+    #[test]
+    fn plain_rejects_only_versioned_frames() {
+        let bare_magic: [u8; 4] = *b"GRID";
+        assert_eq!(
+            wire_plaintext(&KeyState::Plain, &bare_magic)
+                .expect("bare magic passes through")
+                .as_ref(),
+            bare_magic.as_slice()
+        );
+        let magic_with_other_version = [b'G', b'R', b'I', b'D', swim::crypto::ENCRYPTED_VERSION.wrapping_add(1)];
+        assert_eq!(
+            wire_plaintext(&KeyState::Plain, &magic_with_other_version)
+                .expect("magic with another version passes through")
+                .as_ref(),
+            magic_with_other_version.as_slice()
         );
     }
 
