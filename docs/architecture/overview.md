@@ -328,7 +328,11 @@ header of whichever node forwards it; a frame packed to the origin's own limit
 would fit there and strand at a longer-named relay, staying queued while peers
 that are not directly reached never install the inventory. Frames carry the
 inventory digest, revision, expiry, and their position in the frame count, so a
-receiver installs the inventory only after every frame arrives. A record too
+receiver installs the inventory only after every frame arrives. Frame version 2
+packs several sorted names into one frame; version 1 frames from peers that
+have not upgraded yet still carry exactly one name and remain decodable, while
+peers that only know version 1 reject packed frames by wire version instead of
+mistaking them for a protocol violation. A record too
 large to fit one frame fails before signing with the measured frame size and
 the budget it missed rather than being dropped by the transport. That refusal
 is reachable only at the extreme edge of the accepted identity limits: an

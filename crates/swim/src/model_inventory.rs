@@ -13,8 +13,17 @@ use crate::{
     state_broadcast::{MAX_BROADCAST_AGE_MS, MAX_CLOCK_SKEW_AHEAD_MS},
 };
 
-/// Wire version for [`ModelInventoryFrame`].
-pub const MODEL_INVENTORY_FRAME_VERSION: u16 = 1;
+/// Wire version for [`ModelInventoryFrame`] frames this build emits.
+///
+/// Version 2 packs several sorted model names into one frame within the
+/// measured SWIM payload budget. Version 1 frames carried exactly one name
+/// (or one empty authoritative frame), so this build still decodes them while
+/// a mesh rolls forward; peers that only know version 1 reject packed frames
+/// by version instead of mistaking them for a protocol violation.
+pub const MODEL_INVENTORY_FRAME_VERSION: u16 = 2;
+
+/// Oldest wire version of [`ModelInventoryFrame`] this build still accepts.
+pub const MIN_SUPPORTED_INVENTORY_FRAME_VERSION: u16 = 1;
 
 /// Maximum models in one provider inventory.
 pub const MAX_INVENTORY_MODELS: usize = 256;
@@ -229,10 +238,15 @@ impl ModelInventoryBroadcast {
             payload,
             bincode::config::standard().with_limit::<MAX_FRAME_DECODE_BYTES>(),
         )?;
-        if consumed != payload.len() || broadcast.version != MODEL_INVENTORY_FRAME_VERSION {
+        if consumed != payload.len() || !Self::supported_frame_version(broadcast.version) {
             return Err(bincode::error::DecodeError::Other("invalid model inventory broadcast"));
         }
         Ok(broadcast)
+    }
+
+    /// Return whether `version` is a frame wire version this build accepts.
+    fn supported_frame_version(version: u16) -> bool {
+        supported_inventory_version(version)
     }
 
     /// Return whether these bytes use the model inventory broadcast format.
@@ -297,6 +311,10 @@ pub enum InventoryFrameError {
         /// Received version.
         actual: u16,
     },
+
+    /// A version 1 frame carries more than one model name.
+    #[error("model inventory frame exceeds its one-name payload limit")]
+    TooManyModelsInFrame,
 
     /// Inventory contains more than the supported model limit.
     #[error("model inventory has {actual} models, maximum is {MAX_INVENTORY_MODELS}")]
@@ -857,10 +875,18 @@ impl ModelInventoryAssembler {
     }
 }
 
+/// Return whether `version` is a frame wire version this build accepts.
+fn supported_inventory_version(version: u16) -> bool {
+    (MIN_SUPPORTED_INVENTORY_FRAME_VERSION..=MODEL_INVENTORY_FRAME_VERSION).contains(&version)
+}
+
 /// Validate the independent bounds and frame position before retaining a frame.
 fn validate_frame(frame: &ModelInventoryFrame, now_ms: u64) -> Result<(), InventoryFrameError> {
-    if frame.version != MODEL_INVENTORY_FRAME_VERSION {
+    if !supported_inventory_version(frame.version) {
         return Err(InventoryFrameError::UnsupportedVersion { actual: frame.version });
+    }
+    if frame.version == MIN_SUPPORTED_INVENTORY_FRAME_VERSION && frame.models.len() > 1 {
+        return Err(InventoryFrameError::TooManyModelsInFrame);
     }
     if frame.frame_count == 0
         || usize::from(frame.frame_count) > MAX_INVENTORY_FRAMES
@@ -961,8 +987,9 @@ mod tests {
     use crate::model_inventory::{
         InventoryAssemblyResult, InventoryFrameError, MAX_IN_PROGRESS_FRAMES_PER_ORIGIN, MAX_INVENTORY_FRAMES,
         MAX_INVENTORY_ID_BYTES, MAX_INVENTORY_MODELS, MAX_MODEL_NAME_BYTES, MAX_ORIGIN_INVENTORY_NAME_BYTES,
-        MAX_ORIGIN_MODEL_PAIRS, MAX_PROVIDER_UID_BYTES, MAX_SIGNATURE_BYTES, MODEL_INVENTORY_FRAME_VERSION,
-        ModelInventory, ModelInventoryAssembler, ModelInventoryBroadcast, ModelInventoryFrame, digest_models,
+        MAX_ORIGIN_MODEL_PAIRS, MAX_PROVIDER_UID_BYTES, MAX_SIGNATURE_BYTES, MIN_SUPPORTED_INVENTORY_FRAME_VERSION,
+        MODEL_INVENTORY_FRAME_VERSION, ModelInventory, ModelInventoryAssembler, ModelInventoryBroadcast,
+        ModelInventoryFrame, digest_models,
     };
 
     #[test]
@@ -1363,6 +1390,55 @@ mod tests {
             ModelInventoryBroadcast::decode(&wrong_magic),
             Err(bincode::error::DecodeError::Other(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn version_one_frames_from_older_peers_still_assemble() -> Result<(), InventoryFrameError> {
+        let expected = inventory(1, &["a"]);
+        let mut legacy = broadcasts(&expected)?;
+        for broadcast in &mut legacy {
+            broadcast.version = MIN_SUPPORTED_INVENTORY_FRAME_VERSION;
+            broadcast.frame.version = MIN_SUPPORTED_INVENTORY_FRAME_VERSION;
+        }
+        let mut assembler = ModelInventoryAssembler::default();
+        for broadcast in legacy {
+            let bytes = broadcast
+                .encode()
+                .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))?;
+            let decoded = ModelInventoryBroadcast::decode(&bytes)
+                .map_err(|error| InventoryFrameError::BudgetComputation(error.to_string()))?;
+            assembler.push(decoded, 1)?;
+        }
+        assert_eq!(
+            assembler.inventories(1),
+            [expected],
+            "a single-name version 1 frame from an older peer must still install"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_packed_frame_marked_version_one_is_rejected() -> Result<(), InventoryFrameError> {
+        let packed = broadcasts(&inventory(1, &["a", "b", "c"]))?;
+        let broadcast = packed
+            .into_iter()
+            .find(|broadcast| broadcast.frame.models.len() > 1)
+            .unwrap_or_else(|| std::process::abort());
+        let legacy = ModelInventoryBroadcast {
+            version: MIN_SUPPORTED_INVENTORY_FRAME_VERSION,
+            frame: ModelInventoryFrame {
+                version: MIN_SUPPORTED_INVENTORY_FRAME_VERSION,
+                ..broadcast.frame.clone()
+            },
+            ..broadcast
+        };
+        let mut assembler = ModelInventoryAssembler::default();
+        assert_eq!(
+            assembler.push(legacy, 1),
+            Err(InventoryFrameError::TooManyModelsInFrame),
+            "version 1 frames must keep their one-name limit so packed frames cannot hide behind it"
+        );
         Ok(())
     }
 
