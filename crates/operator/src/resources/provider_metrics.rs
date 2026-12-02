@@ -1546,7 +1546,7 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
             stream.write_all(&err_response(503)).await
         };
         let collect = collect_provider_signals("net", &providers, None, &readiness);
-        let ((), fast_served, slow_served) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (invalid_sources, fast_served, slow_served) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(collect, serve_fast_response, hold_slow_response)
         })
         .await
@@ -1558,6 +1558,10 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         })?;
         fast_served?;
         slow_served?;
+        assert!(
+            invalid_sources.is_empty(),
+            "neither scrape returned an out-of-range signal"
+        );
         let slow_verdict = readiness
             .verdict(
                 "net/slow",
@@ -1584,7 +1588,7 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         metrics.timeout = "1s".to_owned();
         let providers = [provider_fixture("slow", &url, Some(metrics))];
         let readiness = crate::readiness::ReadinessStore::default();
-        let ((), stream) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (invalid_sources, stream) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
                 collect_provider_signals("net", &providers, None, &readiness),
                 accept_scrape_request(&listener)
@@ -1592,6 +1596,7 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         })
         .await
         .map_err(std::io::Error::other)?;
+        assert!(invalid_sources.is_empty(), "a timeout is not an out-of-range signal");
         drop(stream?);
         let verdict = readiness
             .verdict(
