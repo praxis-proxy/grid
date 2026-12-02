@@ -2,6 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read as _,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -518,28 +519,117 @@ struct ProbePodCleanup<'probe> {
     context: &'probe str,
     /// Name of the temporary Pod.
     name: &'probe str,
+    /// Shared hard deadline, including deletion of this probe.
+    deadline: Instant,
 }
 
 impl Drop for ProbePodCleanup<'_> {
     fn drop(&mut self) {
-        drop(
-            Command::new("kubectl")
-                .args([
-                    "--context",
-                    self.context,
-                    "-n",
-                    GRID_SYSTEM_NS,
-                    "delete",
-                    "pod",
-                    self.name,
-                    "--ignore-not-found=true",
-                    "--wait=false",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        );
+        let mut command = Command::new("kubectl");
+        command.args([
+            "--context",
+            self.context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "--request-timeout=5s",
+            "delete",
+            "pod",
+            self.name,
+            "--ignore-not-found=true",
+            "--wait=false",
+        ]);
+        match run_probe_command_until(command, self.deadline) {
+            Ok(output) if !output.status.success() => eprintln!(
+                "[WARN] could not delete probe Pod {}: {}",
+                self.name,
+                safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 500)
+            ),
+            Ok(_) => {},
+            Err(error) => eprintln!("[WARN] could not delete probe Pod {}: {error}", self.name),
+        }
     }
+}
+
+/// Maximum bytes accepted from either stream of one probe command.
+const MAX_PROBE_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Bound command execution without pipe backpressure or blocking output-reader joins.
+fn run_probe_command_until(
+    mut command: Command,
+    deadline: Instant,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut stdout_capture = tempfile::NamedTempFile::new()?;
+    let mut stderr_capture = tempfile::NamedTempFile::new()?;
+    command
+        .stdout(Stdio::from(stdout_capture.reopen()?))
+        .stderr(Stdio::from(stderr_capture.reopen()?));
+    if Instant::now() >= deadline {
+        return Err("curl probe command deadline exhausted before startup".into());
+    }
+    let mut child = command.spawn()?;
+    let mut timed_out = false;
+    let status = loop {
+        let capture_sizes = stdout_capture.as_file().metadata().and_then(|stdout_metadata| {
+            stderr_capture
+                .as_file()
+                .metadata()
+                .map(|stderr_metadata| (stdout_metadata.len(), stderr_metadata.len()))
+        });
+        match capture_sizes {
+            Ok((stdout_size, stderr_size))
+                if stdout_size > MAX_PROBE_CAPTURE_BYTES || stderr_size > MAX_PROBE_CAPTURE_BYTES =>
+            {
+                drop(child.kill());
+                drop(child.wait());
+                return Err("curl probe command output exceeded 4 MiB".into());
+            },
+            Err(error) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(error.into());
+            },
+            Ok(_) => {},
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            drop(child.kill());
+            break child.wait();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::park_timeout(
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(error) => {
+                drop(child.kill());
+                drop(child.wait());
+                break Err(error);
+            },
+        }
+    };
+    let stdout = read_probe_capture(&mut stdout_capture)?;
+    let stderr = read_probe_capture(&mut stderr_capture)?;
+    let status = status?;
+    if timed_out || Instant::now() >= deadline {
+        return Err(format!(
+            "curl probe command exceeded its deadline: stderr={}",
+            safe_truncate_str(String::from_utf8_lossy(&stderr).trim(), 500)
+        )
+        .into());
+    }
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+/// Read a private temporary capture without allowing unbounded memory allocation.
+fn read_probe_capture(file: &mut tempfile::NamedTempFile) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut bytes = Vec::new();
+    file.as_file_mut()
+        .take(MAX_PROBE_CAPTURE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len())? > MAX_PROBE_CAPTURE_BYTES {
+        return Err("curl probe command output exceeded 4 MiB".into());
+    }
+    Ok(bytes)
 }
 
 /// Return the terminal curl-container exit code, if Kubernetes has observed it.
@@ -559,31 +649,107 @@ fn probe_pod_exit_code(pod: &serde_json::Value) -> Option<i32> {
         )
 }
 
-/// Run a restricted curl Pod, collect its completed logs, and then remove it.
-#[expect(clippy::too_many_lines, reason = "probe lifecycle and cleanup are one operation")]
+/// Run a probe with the standard per-request budget.
 fn run_curl_probe(
     context: &str,
     pod_name: &str,
     curl_args: &[&str],
 ) -> Result<CurlProbeOutput, Box<dyn std::error::Error>> {
+    run_curl_probe_until(context, pod_name, curl_args, Instant::now() + Duration::from_secs(60))
+}
+
+/// Remaining Kubernetes API request budget; never let zero mean unlimited.
+fn probe_request_timeout(deadline: Instant) -> Result<String, Box<dyn std::error::Error>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(1) {
+        return Err("curl probe deadline exhausted".into());
+    }
+    Ok(format!("--request-timeout={}ms", remaining.as_millis()))
+}
+
+/// Preserve an explicit curl transfer budget while never exceeding this probe's deadline.
+fn bounded_curl_args(curl_args: &[&str], remaining: Duration) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let deadline_secs = remaining.as_secs_f64();
+    let mut selected_secs = deadline_secs;
+    let mut found = false;
+    let mut bounded = Vec::with_capacity(curl_args.len() + 2);
+    let mut arguments = curl_args.iter().copied();
+    while let Some(argument) = arguments.next() {
+        let candidate = if argument == "--max-time" {
+            Some(arguments.next().ok_or("curl --max-time has no value")?)
+        } else {
+            argument.strip_prefix("--max-time=")
+        };
+        if let Some(candidate) = candidate {
+            if found {
+                return Err("curl probe has more than one --max-time argument".into());
+            }
+            let seconds = candidate.parse::<f64>()?;
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err(format!("curl --max-time must be a positive finite duration, got {candidate:?}").into());
+            }
+            selected_secs = selected_secs.min(seconds);
+            found = true;
+        } else {
+            bounded.push(argument.to_owned());
+        }
+    }
+    bounded.push("--max-time".to_owned());
+    bounded.push(format!("{selected_secs:.3}"));
+    Ok(bounded)
+}
+
+/// Run a restricted curl Pod, collect its completed logs, and then remove it.
+#[expect(clippy::too_many_lines, reason = "probe lifecycle and cleanup are one operation")]
+fn run_curl_probe_until(
+    context: &str,
+    pod_name: &str,
+    curl_args: &[&str],
+    hard_deadline: Instant,
+) -> Result<CurlProbeOutput, Box<dyn std::error::Error>> {
+    let hard_remaining = hard_deadline.saturating_duration_since(Instant::now());
+    let cleanup_budget = Duration::from_secs(5).min(hard_remaining / 2);
+    let deadline = hard_deadline
+        .checked_sub(cleanup_budget)
+        .ok_or("probe cleanup deadline underflow")?;
     let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let prefix = pod_name.get(..pod_name.len().min(40)).unwrap_or(pod_name);
     let unique_pod_name = format!("{prefix}-{sequence}");
-    let overrides = curl_pod_overrides(&unique_pod_name, curl_args);
-    let created = Command::new("kubectl")
-        .args([
-            "run",
-            &unique_pod_name,
-            "--image=curlimages/curl:8.12.1",
-            "--context",
-            context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "--restart=Never",
-            "--overrides",
-            &overrides,
-        ])
-        .output()?;
+    let create_timeout = probe_request_timeout(deadline)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let bounded_args = bounded_curl_args(curl_args, remaining)?;
+    let bounded_arg_refs = bounded_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut overrides: serde_json::Value =
+        serde_json::from_str(&curl_pod_overrides(&unique_pod_name, &bounded_arg_refs))?;
+    overrides
+        .get_mut("spec")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("probe overrides have no spec object")?
+        .insert(
+            "activeDeadlineSeconds".to_owned(),
+            remaining.as_secs().saturating_add(1).into(),
+        );
+    let overrides = overrides.to_string();
+    let cleanup = ProbePodCleanup {
+        context,
+        name: &unique_pod_name,
+        deadline: hard_deadline,
+    };
+    let mut create_command = Command::new("kubectl");
+    create_command.args([
+        &create_timeout,
+        "run",
+        &unique_pod_name,
+        "--image=curlimages/curl:8.12.1",
+        "--context",
+        context,
+        "-n",
+        GRID_SYSTEM_NS,
+        "--restart=Never",
+        "--overrides",
+        &overrides,
+    ]);
+    let created = run_probe_command_until(create_command, deadline)?;
     if !created.status.success() {
         return Err(format!(
             "could not create curl probe Pod {unique_pod_name}: {}",
@@ -591,31 +757,37 @@ fn run_curl_probe(
         )
         .into());
     }
-    let _cleanup = ProbePodCleanup {
-        context,
-        name: &unique_pod_name,
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let observed = Command::new("kubectl")
-            .args([
-                "--context",
-                context,
-                "-n",
-                GRID_SYSTEM_NS,
-                "get",
-                "pod",
-                &unique_pod_name,
-                "-o",
-                "json",
-            ])
-            .output()?;
+        let observation_timeout = probe_request_timeout(deadline)?;
+        let mut observe_command = Command::new("kubectl");
+        observe_command.args([
+            &observation_timeout,
+            "--context",
+            context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "pod",
+            &unique_pod_name,
+            "-o",
+            "json",
+        ]);
+        let observed = run_probe_command_until(observe_command, deadline)?;
         if observed.status.success() {
             let pod: serde_json::Value = serde_json::from_slice(&observed.stdout)?;
             if let Some(code) = probe_pod_exit_code(&pod) {
-                let logs = Command::new("kubectl")
-                    .args(["--context", context, "-n", GRID_SYSTEM_NS, "logs", &unique_pod_name])
-                    .output()?;
+                let logs_timeout = probe_request_timeout(deadline)?;
+                let mut logs_command = Command::new("kubectl");
+                logs_command.args([
+                    &logs_timeout,
+                    "--context",
+                    context,
+                    "-n",
+                    GRID_SYSTEM_NS,
+                    "logs",
+                    &unique_pod_name,
+                ]);
+                let logs = run_probe_command_until(logs_command, deadline)?;
                 if !logs.status.success() {
                     return Err(format!(
                         "could not collect completed curl probe Pod logs: {}",
@@ -623,8 +795,8 @@ fn run_curl_probe(
                     )
                     .into());
                 }
-                // Container logs combine stdout/stderr. Retain response bytes only
-                // in memory; callers persist status and allowlisted headers only.
+                // Container logs combine stdout/stderr. The private command captures
+                // are deleted on return; evidence retains only status and allowlisted headers.
                 let stderr = if code == 0 {
                     Vec::new()
                 } else {
@@ -640,6 +812,8 @@ fn run_curl_probe(
                     }
                     .into_bytes()
                 };
+                drop(cleanup);
+                probe_request_timeout(hard_deadline)?;
                 return Ok(CurlProbeOutput {
                     status: ProbeExitStatus { code },
                     stdout: logs.stdout,
@@ -667,7 +841,7 @@ fn run_curl_probe(
         if Instant::now() >= deadline {
             return Err(format!("timed out waiting for curl probe Pod {unique_pod_name} to finish").into());
         }
-        std::thread::park_timeout(Duration::from_millis(200));
+        std::thread::park_timeout(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -2174,7 +2348,11 @@ fn materialize_consumer_config(demo_root: &Path) -> Result<(), Box<dyn std::erro
     for cluster in CLUSTERS {
         provider_endpoints.insert(*cluster, read_provider_gateway_address(cluster)?);
     }
-    let rendered = render_consumer_config(&template, &provider_endpoints)?;
+    let rendered = render_consumer_config(
+        &template,
+        &provider_endpoints,
+        configured_session_affinity_store_line()?,
+    )?;
     let context = cluster_context(CONSUMER_SITE);
 
     let create = Command::new("kubectl")
@@ -2211,8 +2389,11 @@ fn materialize_consumer_config(demo_root: &Path) -> Result<(), Box<dyn std::erro
 fn render_consumer_config(
     template: &str,
     provider_endpoints: &BTreeMap<&str, String>,
+    session_affinity_store_line: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut rendered = template.replace("CONSUMER_SITE_PLACEHOLDER", CONSUMER_SITE);
+    let mut rendered = template
+        .replace("CONSUMER_SITE_PLACEHOLDER", CONSUMER_SITE)
+        .replace("SESSION_AFFINITY_STORE_PLACEHOLDER", session_affinity_store_line);
 
     for provider in CLUSTERS {
         let endpoint = provider_endpoints
@@ -2230,6 +2411,28 @@ fn render_consumer_config(
     }
 
     Ok(rendered)
+}
+
+/// Read the explicitly selected session-affinity configuration contract.
+fn configured_session_affinity_store_line() -> Result<&'static str, Box<dyn std::error::Error>> {
+    let store_override = match std::env::var("GRID_XTASK_SESSION_AFFINITY_STORE") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(format!("invalid GRID_XTASK_SESSION_AFFINITY_STORE: {error}").into()),
+    };
+    session_affinity_store_line(store_override.as_deref())
+}
+
+/// Render only the selected session-affinity syntax, never infer it from an image tag.
+fn session_affinity_store_line(store_override: Option<&str>) -> Result<&'static str, Box<dyn std::error::Error>> {
+    match store_override {
+        Some("local") => Ok("store: local"),
+        Some("omit") => Ok(""),
+        Some(other) => Err(format!("GRID_XTASK_SESSION_AFFINITY_STORE must be local or omit, got {other:?}").into()),
+        None => Err(
+            "set GRID_XTASK_SESSION_AFFINITY_STORE=local or omit before running provider-traffic qualification".into(),
+        ),
+    }
 }
 
 /// Materialize a run-owned Forge config beside its source so topology-relative
@@ -2400,6 +2603,7 @@ fn prepare_setup(
     run_id: &str,
     cluster_prefix: &str,
 ) -> Result<ProviderTrafficContext, Box<dyn std::error::Error>> {
+    configured_session_affinity_store_line()?;
     let root = super::demo_root(forge_config);
     eprintln!("Forge config: {}", forge_config.display());
     eprintln!("Demo root:    {}", root.display());
@@ -3272,7 +3476,10 @@ fn activate_embedded_serving_gateway() -> AssertionResult {
     install_embedded_gateway(repository_root, &image, &endpoints)?;
     wait_for_deployment(GRID_SERVING_GATEWAY, GRID_SYSTEM_NS, &cluster_context("provider-a"))?;
     let serving_log = wait_for_embedded_serving_log(&initial_serving, &cluster_context("provider-a"), TIMEOUT)?;
-    let baseline = send_embedded_lifecycle_request(None)?;
+    // The Service and its DNS record can become visible slightly after Helm
+    // reports the Deployment Available. Require an attributed response rather
+    // than treating that short propagation window as a serving failure.
+    let baseline = wait_for_embedded_attributed_request(Duration::from_secs(90))?;
     if baseline.status != 200 || baseline.provider.is_none() {
         return Err(
             format!("embedded grid-gateway baseline did not reach an attributed provider: {baseline:?}").into(),
@@ -3791,6 +3998,14 @@ fn is_invalid_locked_policy_rejection(output: &str) -> bool {
 
 /// Send one request through the embedded `grid-gateway` Service and retain status plus provider attribution.
 fn send_embedded_lifecycle_request(session_id: Option<&str>) -> Result<LifecycleRequest, Box<dyn std::error::Error>> {
+    send_embedded_lifecycle_request_until(session_id, Instant::now() + Duration::from_secs(60))
+}
+
+/// Bound pod startup and HTTP execution by the caller's shared convergence deadline.
+fn send_embedded_lifecycle_request_until(
+    session_id: Option<&str>,
+    deadline: Instant,
+) -> Result<LifecycleRequest, Box<dyn std::error::Error>> {
     let mut args = vec![
         "curl".to_owned(),
         "--include".to_owned(),
@@ -3818,7 +4033,12 @@ fn send_embedded_lifecycle_request(session_id: Option<&str>) -> Result<Lifecycle
         format!("http://{GRID_SERVING_GATEWAY}.{GRID_SYSTEM_NS}.svc.cluster.local:8080/v1/chat/completions"),
     ]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = run_curl_probe(&cluster_context(CONSUMER_SITE), "embedded-withdrawal-probe", &refs)?;
+    let output = run_curl_probe_until(
+        &cluster_context(CONSUMER_SITE),
+        "embedded-withdrawal-probe",
+        &refs,
+        deadline,
+    )?;
     if !output.status.success() {
         return Err(format!(
             "embedded gateway request command failed: {}",
@@ -3842,8 +4062,8 @@ fn send_embedded_lifecycle_request(session_id: Option<&str>) -> Result<Lifecycle
 fn wait_for_embedded_attributed_request(timeout: Duration) -> Result<LifecycleRequest, Box<dyn std::error::Error>> {
     wait_for_attributed_request(
         timeout,
-        || send_embedded_lifecycle_request(None),
-        || std::thread::park_timeout(Duration::from_secs(2)),
+        |deadline| send_embedded_lifecycle_request_until(None, deadline),
+        |remaining| std::thread::park_timeout(Duration::from_secs(2).min(remaining)),
     )
     .map_err(Into::into)
 }
@@ -3856,15 +4076,18 @@ fn wait_for_attributed_request<F, E, P>(
     mut pause: P,
 ) -> Result<LifecycleRequest, String>
 where
-    F: FnMut() -> Result<LifecycleRequest, E>,
+    F: FnMut(Instant) -> Result<LifecycleRequest, E>,
     E: std::fmt::Display,
-    P: FnMut(),
+    P: FnMut(Duration),
 {
     let deadline = Instant::now() + timeout;
-    loop {
-        let latest = match request() {
+    let mut latest = "no probe started before the deadline".to_owned();
+    while Instant::now() < deadline {
+        let response = request(deadline);
+        match response {
             Ok(response)
-                if response.status == 200
+                if Instant::now() < deadline
+                    && response.status == 200
                     && response
                         .provider
                         .as_deref()
@@ -3872,16 +4095,17 @@ where
             {
                 return Ok(response);
             },
-            Ok(response) => format!("response {response:?}"),
-            Err(error) => format!("probe error: {error}"),
-        };
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "embedded gateway did not resume attributed traffic before timeout: {latest}"
-            ));
+            Ok(response) => latest = format!("response {response:?}"),
+            Err(error) => latest = format!("probe error: {error}"),
         }
-        pause();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            pause(remaining);
+        }
     }
+    Err(format!(
+        "embedded gateway did not resume attributed traffic before timeout: {latest}"
+    ))
 }
 
 /// Get one run-cluster namespaced object as JSON.
@@ -6976,7 +7200,8 @@ mod tests {
             ("provider-c", "172.20.0.4:30443".to_owned()),
         ]);
 
-        let rendered = render_consumer_config(template, &endpoints).unwrap_or_else(|_| std::process::abort());
+        let rendered =
+            render_consumer_config(template, &endpoints, "store: local").unwrap_or_else(|_| std::process::abort());
 
         assert!(rendered.contains("value: \"provider-a\""));
         assert!(rendered.contains("local_site: \"provider-a\""));
@@ -6985,7 +7210,42 @@ mod tests {
         }
         assert!(!rendered.contains("PLACEHOLDER"));
         assert!(!rendered.contains("_ENDPOINT"));
+        assert!(rendered.contains("store: local"));
         let _parsed = serde_yaml::from_str::<serde_yaml::Value>(&rendered).unwrap_or_else(|_| std::process::abort());
+
+        let legacy_rendered =
+            render_consumer_config(template, &endpoints, "").unwrap_or_else(|_| std::process::abort());
+        assert!(!legacy_rendered.contains("SESSION_AFFINITY_STORE_PLACEHOLDER"));
+        let legacy_config: serde_yaml::Value =
+            serde_yaml::from_str(&legacy_rendered).unwrap_or_else(|_| std::process::abort());
+        let legacy_affinity = legacy_config
+            .get("filter_chains")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|chains| chains.first())
+            .and_then(|chain| chain.get("filters"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|filters| {
+                filters.iter().find(|filter| {
+                    filter.get("filter").and_then(serde_yaml::Value::as_str) == Some("intelligent_route")
+                })
+            })
+            .and_then(|route| route.get("session_affinity"))
+            .unwrap_or_else(|| std::process::abort());
+        assert!(legacy_affinity.get("store").is_none());
+    }
+
+    #[test]
+    fn provider_traffic_session_affinity_contract_is_explicit() {
+        assert_eq!(session_affinity_store_line(Some("local")).ok(), Some("store: local"));
+        assert_eq!(session_affinity_store_line(Some("omit")).ok(), Some(""));
+        assert!(matches!(
+            session_affinity_store_line(None),
+            Err(error) if error.to_string().contains("GRID_XTASK_SESSION_AFFINITY_STORE=local or omit")
+        ));
+        assert!(matches!(
+            session_affinity_store_line(Some("unsupported")),
+            Err(error) if error.to_string().contains("must be local or omit")
+        ));
     }
 
     #[test]
@@ -7303,6 +7563,27 @@ mod tests {
     }
 
     #[test]
+    fn bounded_curl_args_keeps_the_shorter_explicit_transfer_timeout() -> Result<(), Box<dyn std::error::Error>> {
+        let bounded = bounded_curl_args(
+            &["curl", "--max-time", "10", "--silent", "http://example.invalid"],
+            Duration::from_secs(55),
+        )?;
+        assert_eq!(
+            bounded,
+            ["curl", "--silent", "http://example.invalid", "--max-time", "10.000"],
+            "the caller's shorter limit must survive the shared probe deadline"
+        );
+
+        let deadline_limited = bounded_curl_args(&["curl", "http://example.invalid"], Duration::from_secs(5))?;
+        assert_eq!(
+            deadline_limited,
+            ["curl", "http://example.invalid", "--max-time", "5.000"],
+            "a probe without an explicit limit must inherit the remaining deadline"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn attributed_request_wait_retries_a_transient_probe_error() {
         let mut attempts = [
             Err("connection reset"),
@@ -7316,8 +7597,8 @@ mod tests {
 
         let response = wait_for_attributed_request(
             Duration::from_secs(1),
-            || attempts.next().unwrap_or(Err("probe exhausted")),
-            || pauses += 1,
+            |_| attempts.next().unwrap_or(Err("probe exhausted")),
+            |_| pauses += 1,
         )
         .unwrap_or_else(|_| std::process::abort());
 
@@ -7328,14 +7609,121 @@ mod tests {
     #[test]
     fn attributed_request_wait_reports_the_last_probe_error_at_timeout() {
         let Err(error) = wait_for_attributed_request(
-            Duration::ZERO,
-            || Err::<LifecycleRequest, _>("connection refused"),
-            || std::process::abort(),
+            Duration::from_millis(10),
+            |_| Err::<LifecycleRequest, _>("connection refused"),
+            std::thread::park_timeout,
         ) else {
             std::process::abort();
         };
 
         assert!(error.contains("probe error: connection refused"));
+    }
+
+    #[test]
+    fn probe_command_deadline_kills_and_reaps_a_stalled_process() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let pid_file = directory.path().join("probe.pid");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "echo $$ > \"$1\"; echo probe-diagnostic >&2; exec sleep 30",
+                "probe-timeout-test",
+            ])
+            .arg(&pid_file);
+        let started = Instant::now();
+        let result = run_probe_command_until(command, started + Duration::from_millis(200));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a stalled child must be interrupted promptly"
+        );
+        let error = result.err().ok_or("stalled probe unexpectedly succeeded")?.to_string();
+        assert!(
+            error.contains("deadline") && error.contains("probe-diagnostic"),
+            "retain timeout diagnostics: {error}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let pid = fs::read_to_string(pid_file)?;
+            assert!(
+                !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+                "the overdue process must be reaped"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_command_stops_live_output_overflow_on_either_stream() -> Result<(), Box<dyn std::error::Error>> {
+        for stream in ["stdout", "stderr"] {
+            let directory = tempfile::tempdir()?;
+            let pid_file = directory.path().join("probe.pid");
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo $$ > \"$1\"; if [ \"$2\" = stderr ]; then exec 1>&2; fi; chunk=xxxxxxxxxxxxxxxx; i=0; while [ $i -lt 10 ]; do chunk=$chunk$chunk; i=$((i+1)); done; while :; do printf '%s' \"$chunk\"; done", "probe-output-test"])
+                .arg(&pid_file).arg(stream);
+            let started = Instant::now();
+            let result = run_probe_command_until(command, started + Duration::from_secs(5));
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "oversized {stream} must stop before the execution deadline"
+            );
+            let error = result
+                .err()
+                .ok_or("output overflow unexpectedly succeeded")?
+                .to_string();
+            assert!(error.contains("output exceeded 4 MiB"), "{stream}: {error}");
+            #[cfg(target_os = "linux")]
+            {
+                let pid = fs::read_to_string(pid_file)?;
+                assert!(
+                    !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+                    "the overflowing process must be reaped"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_command_captures_large_stdout_and_stderr_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2"]);
+        let output = run_probe_command_until(command, Instant::now() + Duration::from_secs(5))?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 131_072);
+        assert_eq!(output.stderr.len(), 131_072);
+        Ok(())
+    }
+
+    #[test]
+    fn attributed_request_does_not_start_after_deadline() {
+        let result = wait_for_attributed_request(
+            Duration::ZERO,
+            |_| -> Result<LifecycleRequest, String> { std::process::abort() },
+            |_| std::process::abort(),
+        );
+        assert!(result.is_err(), "an exhausted budget must never start a new probe");
+    }
+
+    #[test]
+    fn attributed_request_rejects_success_arriving_after_deadline() {
+        let result = wait_for_attributed_request(
+            Duration::from_millis(10),
+            |deadline| {
+                std::thread::park_timeout(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+                Ok::<_, String>(LifecycleRequest {
+                    status: 200,
+                    provider: Some("provider-a".to_owned()),
+                })
+            },
+            |_| std::process::abort(),
+        );
+        assert!(
+            result.is_err(),
+            "a late attributed 200 must not pass the convergence deadline"
+        );
     }
 
     #[test]

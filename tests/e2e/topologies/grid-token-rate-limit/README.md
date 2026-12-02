@@ -105,6 +105,14 @@ topology because the quota state remains in Valkey.
 | Routing-independent quota | Changing the provider region does not change Alice's quota key or capacity. |
 | Restart and window recovery | State survives consumer restarts and capacity returns as usage ages out. |
 
+The concurrency proof briefly pauses only the VCR engine processes after the
+backend pods are ready. Their HTTP frontends remain available while four
+admitted requests hold Valkey reservations. The runner requires four active
+reservations and four quota denials before releasing the engines; a 120-second
+watchdog also resumes each engine if the control command is interrupted. The
+runner checks all engines in parallel and releases them within the 30-second
+reservation lifetime, leaving time for the 45-second curl transfers to finish.
+
 The shared rule uses the schema supported by upstream Praxis AI:
 
 ```yaml
@@ -216,6 +224,7 @@ evidence, and tears the clusters down.
 ```bash
 # IMAGE_TAG is the tag of your locally built praxis-ai / grid-operator /
 # grid-overlay-sync images (all three share one tag).
+export GRID_XTASK_SIM_IMAGE=ghcr.io/neuralmagic/vllm-vcr:vllm0.23
 cargo xtask env run-grid-token-rate-limit-qualification \
   --run-id quota-a1b2c3 \
   --image-tag "$IMAGE_TAG" \

@@ -158,6 +158,7 @@ cargo test -p xtask provider_traffic --locked
 ```console
 export GRID_XTASK_OPERATOR_IMAGE=grid-operator:provider-traffic-qualification
 export GRID_XTASK_GATEWAY_IMAGE=praxis-ai:provider-traffic-qualification
+export GRID_XTASK_SESSION_AFFINITY_STORE=local
 export GRID_XTASK_GRID_GATEWAY_IMAGE=grid-gateway:provider-traffic-qualification
 export GRID_XTASK_OVERLAY_SYNC_IMAGE=grid-overlay-sync:provider-traffic-qualification
 export GRID_XTASK_SIM_IMAGE=ghcr.io/neuralmagic/vllm-vcr:vllm0.23
@@ -168,6 +169,11 @@ cargo xtask env run-grid-provider-traffic-qualification \
   --full \
   --teardown
 ```
+
+`GRID_XTASK_SESSION_AFFINITY_STORE` declares the selected Praxis image contract:
+use `local` when the image requires `session_affinity.store: local`, or `omit`
+for a legacy image. The qualification intentionally refuses to infer this from
+an image tag.
 
 Both modes preserve the original six scenarios, including the 60-request
 round-robin proof. `--full` additionally exercises the generated
