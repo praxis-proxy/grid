@@ -761,61 +761,17 @@ fn run(
         observations,
         format!("precondition before peer identity test: pool-a is lower pressure and routable: {pre_pin_route}"),
     );
-    let trusted_metrics_before_bad_pin = read_operator_metrics(operator_metrics_port)?;
-    let local_a_before_bad_pin = provider_in_flight_value(&trusted_metrics_before_bad_pin, "pool-a")
-        .ok_or("pool-a operator has no local pool-a signal before the wrong-pin proof")?;
-    let pool_b_before_bad_pin = provider_in_flight_value(&trusted_metrics_before_bad_pin, "pool-b")
-        .ok_or("pool-a operator has no trusted pool-b signal before the wrong-pin proof")?;
-    let pool_b_origin_before = provider_in_flight_value(&read_operator_metrics(peer_operator_metrics_port)?, "pool-b")
-        .ok_or("pool-b operator has no local signal before the wrong-pin proof")?;
     let remote_site = format!("{GRID_NETWORK_NAME}-pool-b");
-    let original_pins = read_site_pins(&local_context, &remote_site)?;
-    let poll_failures_before_bad_pin = peer_poll_failure_counts(&trusted_metrics_before_bad_pin, "pool-b");
-    record(
-        observations,
-        format!(
-            "wrong-peer-pin phase starting: trusted pool-a sample={local_a_before_bad_pin}, trusted pool-b sample={pool_b_before_bad_pin}, pool-b origin sample={pool_b_origin_before}"
-        ),
-    );
-    let invalid_identity_result = WrongPeerPinProof {
+    let pool_b_before_bad_pin = prove_wrong_peer_pin(
         context,
-        observations,
-        attribution,
-        local_context: &local_context,
-        remote_site: &remote_site,
+        &local_context,
+        &remote_site,
         gateway_http_port,
         operator_metrics_port,
         peer_operator_metrics_port,
-        pool_b_before_bad_pin,
-        pool_b_origin_before,
-        poll_failures_before_bad_pin,
-    }
-    .run();
-    record(
         observations,
-        "restoring the original pool-b fingerprint on pool-a".to_owned(),
-    );
-    let pin_restore = patch_site_pins(&local_context, &remote_site, &original_pins);
-    match &pin_restore {
-        Ok(()) => record(observations, "original pool-b fingerprint restored".to_owned()),
-        Err(error) => record(
-            observations,
-            format!("failed to restore the original pool-b fingerprint: {error}"),
-        ),
-    }
-    match (invalid_identity_result, pin_restore) {
-        (Ok(()), Ok(())) => {},
-        (Err(proof_error), Ok(())) => return Err(proof_error),
-        (Ok(()), Err(restore_error)) => {
-            return Err(format!("peer-pin proof passed but pin restoration failed: {restore_error}").into());
-        },
-        (Err(proof_error), Err(restore_error)) => {
-            return Err(format!(
-                "peer-pin proof failed: {proof_error}; peer-pin restoration also failed: {restore_error}"
-            )
-            .into());
-        },
-    }
+        attribution,
+    )?;
 
     let (phase_after_restore, reason_after_restore, restored_site_resource_version) =
         wait_for_gridsite_phase_and_reason(
@@ -896,6 +852,74 @@ fn run(
         ),
     );
     Ok(())
+}
+
+/// Reject a changed peer pin and restore the original pin before checking recovery.
+fn prove_wrong_peer_pin(
+    context: &DemoContext,
+    local_context: &str,
+    remote_site: &str,
+    gateway_http_port: u16,
+    operator_metrics_port: u16,
+    peer_operator_metrics_port: u16,
+    observations: &mut Vec<String>,
+    attribution: &mut RoutingAttributionDiagnostics,
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let trusted_metrics_before_bad_pin = read_operator_metrics(operator_metrics_port)?;
+    let local_a_before_bad_pin = provider_in_flight_value(&trusted_metrics_before_bad_pin, "pool-a")
+        .ok_or("pool-a operator has no local pool-a signal before the wrong-pin proof")?;
+    let pool_b_before_bad_pin = provider_in_flight_value(&trusted_metrics_before_bad_pin, "pool-b")
+        .ok_or("pool-a operator has no trusted pool-b signal before the wrong-pin proof")?;
+    let pool_b_origin_before = provider_in_flight_value(&read_operator_metrics(peer_operator_metrics_port)?, "pool-b")
+        .ok_or("pool-b operator has no local signal before the wrong-pin proof")?;
+    let original_pins = read_site_pins(local_context, remote_site)?;
+    let poll_failures_before_bad_pin = peer_poll_failure_counts(&trusted_metrics_before_bad_pin, "pool-b");
+    record(
+        observations,
+        format!(
+            "wrong-peer-pin phase starting: trusted pool-a sample={local_a_before_bad_pin}, trusted pool-b sample={pool_b_before_bad_pin}, pool-b origin sample={pool_b_origin_before}"
+        ),
+    );
+    let invalid_identity_result = WrongPeerPinProof {
+        context,
+        observations,
+        attribution,
+        local_context,
+        remote_site,
+        gateway_http_port,
+        operator_metrics_port,
+        peer_operator_metrics_port,
+        pool_b_before_bad_pin,
+        pool_b_origin_before,
+        poll_failures_before_bad_pin,
+    }
+    .run();
+    record(
+        observations,
+        "restoring the original pool-b fingerprint on pool-a".to_owned(),
+    );
+    let pin_restore = patch_site_pins(local_context, remote_site, &original_pins);
+    match &pin_restore {
+        Ok(()) => record(observations, "original pool-b fingerprint restored".to_owned()),
+        Err(error) => record(
+            observations,
+            format!("failed to restore the original pool-b fingerprint: {error}"),
+        ),
+    }
+    match (invalid_identity_result, pin_restore) {
+        (Ok(()), Ok(())) => {},
+        (Err(proof_error), Ok(())) => return Err(proof_error),
+        (Ok(()), Err(restore_error)) => {
+            return Err(format!("peer-pin proof passed but pin restoration failed: {restore_error}").into());
+        },
+        (Err(proof_error), Err(restore_error)) => {
+            return Err(format!(
+                "peer-pin proof failed: {proof_error}; peer-pin restoration also failed: {restore_error}"
+            )
+            .into());
+        },
+    }
+    Ok(pool_b_before_bad_pin)
 }
 
 /// Evidence and run-owned state for rejecting a changed peer certificate pin.
