@@ -2,7 +2,6 @@
 
 #![expect(
     clippy::disallowed_methods,
-    clippy::large_stack_frames,
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "This synchronous Kind proof owns bounded polling, ordered lifecycle phases, and their bounded diagnostic state"
@@ -3611,8 +3610,8 @@ fn verify_weighted_site_distribution(
                 last = format!("metrics={current:?}; consecutive stable observations={stable_samples}");
                 previous = Some(current);
                 if stable_samples >= 2 {
-                    let before_snapshot: Result<_, Box<dyn std::error::Error>> = gateway_metrics.read()
-                        .and_then(|metrics| {
+                    let before_snapshot: Result<_, Box<dyn std::error::Error>> =
+                        gateway_metrics.read().and_then(|metrics| {
                             let state = weighted_route_metrics(
                                 &metrics,
                                 expected_site,
