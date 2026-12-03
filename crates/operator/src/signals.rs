@@ -3449,7 +3449,7 @@ mod tests {
 
     fn ingest_relay(receiver: &grid_signals::LoadStore, observations: &[Observation]) {
         let wall = UNIX_EPOCH + Duration::from_secs(10);
-        let (body, ..) = render_contract_block(observations, &[], Duration::ZERO, wall);
+        let (body, ..) = render_contract_block(observations, &[], Duration::ZERO, wall, MAX_RELAY_BYTES);
         receiver.ingest_at(&body, 10_000, 10_000, "retail");
     }
 
