@@ -77,8 +77,6 @@ type ServingCandidatePair = (String, String);
 type ServingCandidatePairsResult = Result<BTreeSet<ServingCandidatePair>, Box<dyn std::error::Error>>;
 /// Process-wide request counter so separate routing samples never reuse a session identifier.
 static SITE_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-/// Short-lived token for the run-owned Gateway metrics scraper ServiceAccount.
-static GATEWAY_METRICS_BEARER_TOKEN: OnceLock<String> = OnceLock::new();
 
 /// One exact node attachment to the run-owned cross-cluster Docker network.
 struct NetworkAttachment {
@@ -516,7 +514,6 @@ fn run(
     prepare_poll_gateway(image)?;
 
     let local_context = kind_context(GRID_SERVING_SITE);
-    initialize_gateway_metrics_token(&local_context)?;
     let (gateway_http_port, _gateway_forward) =
         start_ready_port_forward(&local_context, GRID_SERVING_GATEWAY, GRID_SERVING_GATEWAY_PORT)?;
     let (gateway_metrics_port, _gateway_metrics_forward) = start_ready_port_forward(

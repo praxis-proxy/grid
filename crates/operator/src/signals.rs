@@ -3143,8 +3143,7 @@ fn relay_age(date_ms: i64, stamp_ms: i64) -> Option<Duration> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
-    use std::collections::BTreeSet as ProviderSet;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet as ProviderSet, BTreeSet};
 
     use super::*;
     use crate::crd::inference_provider::ConditionStatus;
