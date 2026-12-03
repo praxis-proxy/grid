@@ -8761,6 +8761,7 @@ mod tests {
             rounds: operator::signals::PeerRounds::default(),
             relay_capacity: operator::signals::RelayCapacity::default(),
             providers: operator::site_providers::LocalProviders::default(),
+            ordered_publication: false,
             membership: "Swim",
             feedback: operator::gateway_ages::GatewayFeedback::new(client, operator::shutdown::Shutdown::never()),
         };
@@ -8808,6 +8809,7 @@ mod tests {
             rounds: operator::signals::PeerRounds::default(),
             relay_capacity: operator::signals::RelayCapacity::default(),
             providers: operator::site_providers::LocalProviders::default(),
+            ordered_publication: false,
             membership: "Swim",
             feedback: operator::gateway_ages::GatewayFeedback::new(client, operator::shutdown::Shutdown::never()),
         };
@@ -8890,6 +8892,7 @@ mod tests {
             rounds: operator::signals::PeerRounds::default(),
             relay_capacity: operator::signals::RelayCapacity::default(),
             providers: operator::site_providers::LocalProviders::default(),
+            ordered_publication: false,
             membership: "Swim",
             feedback: operator::gateway_ages::GatewayFeedback::new(client, operator::shutdown::Shutdown::never()),
         };
