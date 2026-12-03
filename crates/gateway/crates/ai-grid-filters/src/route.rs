@@ -1573,11 +1573,7 @@ pub(crate) fn select_spread<'snap>(
     let sites = healthy
         .map(site)
         .filter(move |(candidate, ..)| live_count == 0 || !candidate.silent);
-    let room = Sites::gather(
-        sites
-            .clone()
-            .filter(|(candidate, ..)| has_soft_room(candidate)),
-    );
+    let room = Sites::gather(sites.clone().filter(|(candidate, ..)| has_soft_room(candidate)));
     let eligible = if room.len > 0 { room } else { overflow(sites) };
     let spread = eligible
         .iter()
