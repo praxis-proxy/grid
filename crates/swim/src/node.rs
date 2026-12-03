@@ -404,8 +404,19 @@ impl SwimNode {
     /// membership events, and any CRDT state broadcast payloads received.
     /// Protocol errors are logged at `warn` level, and data carrying this node's identity
     /// warns once, then logs at `debug`; neither aborts the output.
-    pub fn handle_data(&mut self, data: &[u8]) -> AccumulatedOutput {
-        match self.foca.handle_data(data, &mut self.runtime) {
+    /// Deliver an inbound packet to foca.
+    ///
+    /// Returns the accumulated output, or the foca error when the packet was
+    /// rejected. Data carrying this node's own identity is logged and
+    /// swallowed, returning an empty output, since self-seeds are filtered.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`foca::Error`] foca produced for the packet; a packet foca
+    /// cannot decode produces no side effects.
+    pub fn handle_data(&mut self, data: &[u8]) -> Result<AccumulatedOutput, foca::Error> {
+        let result = self.foca.handle_data(data, &mut self.runtime);
+        match result {
             Ok(()) => {},
             // Self-seeds are filtered, so this is most likely two sites sharing one SWIM identity.
             Err(foca::Error::DataFromOurselves) if !self.warned_self_data => {
@@ -418,9 +429,9 @@ impl SwimNode {
             Err(foca::Error::DataFromOurselves) => {
                 tracing::debug!(len = data.len(), "foca ignored data from this node");
             },
-            Err(err) => tracing::warn!(error = %err, len = data.len(), "foca handle_data error"),
+            Err(err) => return Err(err),
         }
-        self.runtime.take_output()
+        Ok(self.runtime.take_output())
     }
 
     /// Deliver a scheduled timer event to foca.
@@ -729,11 +740,8 @@ mod tests {
     #[test]
     fn handle_data_with_garbage_produces_no_messages() {
         let (mut node, _) = make_node("site-a", 19_103);
-        let output = node.handle_data(b"not-swim-data");
-        assert!(
-            output.messages.is_empty(),
-            "garbage data must produce no outbound messages"
-        );
+        let result = node.handle_data(b"not-swim-data");
+        assert!(result.is_err(), "garbage data must be rejected");
     }
 
     #[test]
@@ -1184,14 +1192,14 @@ mod tests {
         // B processes A's announce (receives JOIN, sends ALIVE back).
         let mut from_b: Vec<crate::runtime::OutboundMessage> = Vec::new();
         for msg in &out_a.messages {
-            let ob = node_b.handle_data(&msg.data);
+            let ob = node_b.handle_data(&msg.data).unwrap_or_else(|_| std::process::abort());
             from_b.extend(ob.messages);
         }
 
         // A processes B's responses (receives ALIVE; B is now in A's member list).
         for msg in &from_b {
             if msg.addr == id_a.socket_addr() {
-                let oa = node_a.handle_data(&msg.data);
+                let oa = node_a.handle_data(&msg.data).unwrap_or_else(|_| std::process::abort());
                 // Pass any A->B follow-ups to B (acknowledgements etc.)
                 for followup in &oa.messages {
                     if followup.addr == id_b.socket_addr() {
@@ -1216,10 +1224,12 @@ mod tests {
         let mut left = false;
         for msg in node_a.leave().messages {
             if msg.addr == id_b.socket_addr() {
-                left |=
-                    node_b.handle_data(&msg.data).events.iter().any(
-                        |event| matches!(event, crate::MemberEvent::Left { site_name, .. } if site_name == "site-a"),
-                    );
+                left |= node_b
+                    .handle_data(&msg.data)
+                    .unwrap_or_else(|_| std::process::abort())
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, crate::MemberEvent::Left { site_name, .. } if site_name == "site-a"));
             }
         }
         assert!(left, "the peer saw the leave");
