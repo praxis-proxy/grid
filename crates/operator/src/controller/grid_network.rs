@@ -142,6 +142,8 @@ pub struct OperatorCtx {
     pub(crate) peers: signals::SignalStore,
     /// When the poller's last round that included each peer ended.
     pub(crate) peer_rounds: signals::PeerRounds,
+    /// Latest response-size result of this process's local-gateway relay.
+    relay_capacity: signals::RelayCapacity,
     /// Whether each polled peer has caught up since this process started.
     pub(crate) peer_catch_up: signals::CatchUp,
     /// Each peer provider the poller has received load rows for.
@@ -415,6 +417,7 @@ impl OperatorCtx {
             peer_identities: signals::PeerIdentities::new(),
             peers: signals::SignalStore::new(),
             peer_rounds: signals::PeerRounds::default(),
+            relay_capacity: signals::RelayCapacity::default(),
             peer_catch_up: signals::CatchUp::default(),
             load_heard: signals::LoadHeard::default(),
             peer_slots: signals::PeerSlots::default(),
@@ -647,6 +650,12 @@ impl OperatorCtx {
     #[must_use]
     pub fn peer_rounds(&self) -> signals::PeerRounds {
         self.peer_rounds.clone()
+    }
+
+    /// A handle to the latest local-gateway relay capacity result.
+    #[must_use]
+    pub fn relay_capacity(&self) -> signals::RelayCapacity {
+        self.relay_capacity.clone()
     }
 
     /// A handle to the peer providers the poller has heard load for.
@@ -2611,6 +2620,7 @@ pub async fn reconcile(network: Arc<GridNetwork>, ctx: Arc<OperatorCtx>) -> Resu
         budget_statuses,
     )
     .await?;
+    apply_signal_relay_capacity_condition(&network, &ctx).await?;
     publish_regional_policy_events(&recorder, &object_ref, regional_policy_events).await;
     Box::pin(apply_rollup(client, &network)).await;
 
@@ -2700,6 +2710,12 @@ fn soonest_reconcile_retry(
 /// Manager for the `GridNetwork`'s `Available`, `Progressing` and `Degraded`, written only here.
 pub const ROLLUP_FIELD_MANAGER: &str = "grid-operator-rollup";
 
+/// The status field manager for the process-wide local Gateway relay observation.
+const SIGNAL_RELAY_CAPACITY_FIELD_MANAGER: &str = "grid-operator-signal-relay";
+
+/// Condition type for the latest local Gateway signals response.
+const SIGNAL_RELAY_CAPACITY_CONDITION: &str = "SignalRelayCapacity";
+
 /// What raises the `GridNetwork`'s `Degraded`, each with the status that does, the first held
 /// read: this site's own identity and clocks first, then its view of its peers. None gates
 /// `Available`, since peers being down leaves this site available.
@@ -2734,6 +2750,77 @@ pub(crate) fn network_rollup(network: &GridNetwork) -> Vec<Condition> {
         .find_map(|(type_, bad)| held_condition(held, type_).filter(|condition| condition.status == *bad))
         .map(|condition| (condition.reason.as_str(), condition.message.as_str()));
     rollup::trio(held, &gates, (degraded, crate::enroll::local::in_flight(held)), stamp).into()
+}
+
+/// Whether this `GridNetwork` is the single process-wide poll publisher whose relay is measured.
+fn owns_signal_relay_observation(signal_mode: SignalMode, owner: Option<&str>, network: &str) -> bool {
+    signal_mode == SignalMode::Poll && owner == Some(network)
+}
+
+/// The latest relay-capacity condition, retaining transition time while its status is unchanged.
+fn signal_relay_capacity_condition(
+    held: &[Condition],
+    exceeded: Option<bool>,
+    generation: Option<i64>,
+    now: &str,
+) -> Condition {
+    let (status, reason, message) = match exceeded {
+        Some(true) => (
+            ConditionStatus::True,
+            "RelayCapacityExceeded",
+            "The latest local Gateway relay omitted poll-round rows or provider batches; inspect grid_signals_relay_truncated_total and grid_signals_relay_provider_batches_omitted_total.",
+        ),
+        Some(false) => (
+            ConditionStatus::False,
+            "WithinBudget",
+            "The latest local Gateway relay fit the response bounds.",
+        ),
+        None => (
+            ConditionStatus::Unknown,
+            "AwaitingFirstRelay",
+            "No local Gateway signals relay has completed yet.",
+        ),
+    };
+    rollup::condition(
+        held,
+        SIGNAL_RELAY_CAPACITY_CONDITION,
+        (status, reason, message.to_owned()),
+        rollup::Stamp { generation, now },
+    )
+}
+
+/// Write the process-wide relay result only on its one active poll network and only when it changed.
+async fn apply_signal_relay_capacity_condition(network: &GridNetwork, ctx: &OperatorCtx) -> Result<(), OperatorError> {
+    let name = grid_network_name(network)?;
+    if !owns_signal_relay_observation(ctx.signal_mode, ctx.signal_network.get().map(String::as_str), name) {
+        return Ok(());
+    }
+    let Ok(now) = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339) else {
+        return Ok(());
+    };
+    let held = network
+        .status
+        .as_ref()
+        .map_or(&[][..], |status| status.conditions.as_slice());
+    let condition =
+        signal_relay_capacity_condition(held, ctx.relay_capacity.exceeded(), network.metadata.generation, &now);
+    let desired = std::slice::from_ref(&condition);
+    if !rollup::differs(held, desired) {
+        return Ok(());
+    }
+    let patch = serde_json::json!({
+        "apiVersion": "grid.praxis.fast/v1alpha1",
+        "kind": "GridNetwork",
+        "status": {"conditions": desired}
+    });
+    let api: Api<GridNetwork> = Api::all(ctx.client.clone());
+    api.patch_status(
+        name,
+        &PatchParams::apply(SIGNAL_RELAY_CAPACITY_FIELD_MANAGER).force(),
+        &Patch::Apply(patch),
+    )
+    .await?;
+    Ok(())
 }
 
 /// The enrollment step's and the renewal loop's gates as `held` has them, one not written
@@ -4664,28 +4751,71 @@ struct ConsumerApplyOutcome {
     mount_status: Option<MountReconciliationStatus>,
 }
 
+/// Annotation domain the operator writes, the same as the CRD group.
+const ANNOTATION_DOMAIN: &str = "grid.praxis.fast/";
+/// Earlier annotation domain, read as an alias of [`ANNOTATION_DOMAIN`] and never written.
+const LEGACY_ANNOTATION_DOMAIN: &str = "grid.praxis-proxy.io/";
 /// Explicit opt-in annotation required on a delegated Deployment.
-const MOUNT_OPT_IN_ANNOTATION: &str = "grid.praxis-proxy.io/mount-reconciliation";
+const MOUNT_OPT_IN_ANNOTATION: &str = "grid.praxis.fast/mount-reconciliation";
 /// `GridNetwork` identity annotation required on a delegated Deployment.
-const MOUNT_NETWORK_ANNOTATION: &str = "grid.praxis-proxy.io/network";
+const MOUNT_NETWORK_ANNOTATION: &str = "grid.praxis.fast/network";
 /// `GatewayRef` identity annotation required on a delegated Deployment.
-const MOUNT_GATEWAY_ANNOTATION: &str = "grid.praxis-proxy.io/gateway";
+const MOUNT_GATEWAY_ANNOTATION: &str = "grid.praxis.fast/gateway";
 /// Chart marker for the Grid-serving TLS projection that remains Helm-owned.
-const GRID_SERVING_TLS_ANNOTATION: &str = "grid.praxis-proxy.io/grid-serving-tls";
+const GRID_SERVING_TLS_ANNOTATION: &str = "grid.praxis.fast/grid-serving-tls";
 /// Fixed path read by the Grid-serving peer pollers.
 const GRID_SERVING_TLS_MOUNT_PATH: &str = "/etc/praxis/tls";
 /// Annotation recording the volume names currently owned by Grid.
-const OWNED_MOUNTS_ANNOTATION: &str = "grid.praxis-proxy.io/owned-mounts";
+const OWNED_MOUNTS_ANNOTATION: &str = "grid.praxis.fast/owned-mounts";
 /// Pod-template annotation recording the desired mount-requirement revision.
-const MOUNT_REVISION_ANNOTATION: &str = "grid.praxis-proxy.io/mount-revision";
+const MOUNT_REVISION_ANNOTATION: &str = "grid.praxis.fast/mount-revision";
 /// Pod-template annotation recording the rendered Praxis config revision.
-const CONFIG_REVISION_ANNOTATION: &str = "grid.praxis-proxy.io/config-revision";
+const CONFIG_REVISION_ANNOTATION: &str = "grid.praxis.fast/config-revision";
 /// Pod-template annotation recording the hashed Secret revision.
-const SECRET_REVISION_ANNOTATION: &str = "grid.praxis-proxy.io/secret-revision";
+const SECRET_REVISION_ANNOTATION: &str = "grid.praxis.fast/secret-revision";
 /// Deployment annotation recording Secret resource versions, without Secret data.
-const SECRET_RESOURCE_VERSIONS_ANNOTATION: &str = "grid.praxis-proxy.io/secret-resource-versions";
+const SECRET_RESOURCE_VERSIONS_ANNOTATION: &str = "grid.praxis.fast/secret-resource-versions";
 /// Reserved prefix for projected volume names owned by Grid.
 const GRID_MOUNT_PREFIX: &str = "grid-mount-";
+
+/// The [`LEGACY_ANNOTATION_DOMAIN`] alias of a Grid annotation key.
+fn legacy_annotation_key(key: &str) -> Option<String> {
+    key.strip_prefix(ANNOTATION_DOMAIN)
+        .map(|name| format!("{LEGACY_ANNOTATION_DOMAIN}{name}"))
+}
+
+/// Read a Grid annotation, falling back to its [`LEGACY_ANNOTATION_DOMAIN`] alias.
+///
+/// The `grid.praxis.fast` key wins when both are present.
+fn grid_annotation<'annotations>(
+    annotations: &'annotations BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'annotations String> {
+    annotations
+        .get(key)
+        .or_else(|| annotations.get(&legacy_annotation_key(key)?))
+}
+
+/// Add a null for the legacy alias of each Grid annotation in a patch.
+///
+/// A strategic merge patch that writes a `grid.praxis.fast` annotation then
+/// also drops the `grid.praxis-proxy.io` key the operator wrote before, so the
+/// object keeps one copy of the state. Annotations the operator only reads and
+/// never writes — such as [`GRID_SERVING_TLS_ANNOTATION`], which is set by the
+/// Helm chart — are not in the patch and so their legacy aliases are not cleaned
+/// by this function.
+fn drop_legacy_annotation_aliases(annotations: &Value) -> Value {
+    let Some(entries) = annotations.as_object() else {
+        return annotations.clone();
+    };
+    let mut patched = entries.clone();
+    for key in entries.keys() {
+        if let Some(legacy) = legacy_annotation_key(key) {
+            patched.insert(legacy, Value::Null);
+        }
+    }
+    Value::Object(patched)
+}
 
 /// The 503 config a delegated gateway's first pod starts on.
 fn bootstrap_config_map(name: &str, cc: &ConsumerConfig, network_name: &str, gw_ref: &GatewayRef) -> ConfigMap {
@@ -5246,9 +5376,9 @@ fn staged_config_mount_patch(
         );
     }
     json!({
-        "metadata": {"annotations": deployment_annotations},
+        "metadata": {"annotations": drop_legacy_annotation_aliases(deployment_annotations)},
         "spec": {"template": {
-            "metadata": {"annotations": template_annotations},
+            "metadata": {"annotations": drop_legacy_annotation_aliases(template_annotations)},
             "spec": pod_spec_patch
         }}
     })
@@ -5432,8 +5562,7 @@ async fn reconcile_delegated_gateway(
         .and_then(|metadata| metadata.annotations.as_ref())
         .cloned()
         .unwrap_or_default();
-    let has_mount_revision = template_annotations
-        .get(MOUNT_REVISION_ANNOTATION)
+    let has_mount_revision = grid_annotation(&template_annotations, MOUNT_REVISION_ANNOTATION)
         .is_some_and(|revision| revision == &requirements_revision);
     let config_revision = gateway_mounts::config_revision(&rendered.config_yaml);
     let resource_versions_json = serde_json::to_string(&resource_versions)?;
@@ -5442,7 +5571,7 @@ async fn reconcile_delegated_gateway(
         .metadata
         .annotations
         .as_ref()
-        .and_then(|annotations| annotations.get(OWNED_MOUNTS_ANNOTATION));
+        .and_then(|annotations| grid_annotation(annotations, OWNED_MOUNTS_ANNOTATION));
     let active_cm = consumer_config::build_consumer_config_map(
         &rendered.config_yaml,
         active_config_name,
@@ -5452,7 +5581,7 @@ async fn reconcile_delegated_gateway(
     );
     let config_api: Api<ConfigMap> = Api::namespaced(client.clone(), &gw_ref.namespace);
     let active = config_api.get_opt(active_config_name).await?;
-    if active.is_none() && !template_annotations.contains_key(CONFIG_REVISION_ANNOTATION) {
+    if active.is_none() && grid_annotation(&template_annotations, CONFIG_REVISION_ANNOTATION).is_none() {
         // Never staged, so no pod serves a config yet, and the first cannot start, nor the
         // rollout finish, without one.
         create_bootstrap_config(&config_api, active_config_name, cc, network_name, gw_ref).await?;
@@ -5462,13 +5591,13 @@ async fn reconcile_delegated_gateway(
         || !mount_additions.is_empty()
         || !has_mount_revision
         || current_owned_mounts_json != Some(&owned_mounts_json)
-        || template_annotations.get(CONFIG_REVISION_ANNOTATION) != Some(&config_revision)
-        || template_annotations.get(SECRET_REVISION_ANNOTATION) != Some(&secret_revision)
+        || grid_annotation(&template_annotations, CONFIG_REVISION_ANNOTATION) != Some(&config_revision)
+        || grid_annotation(&template_annotations, SECRET_REVISION_ANNOTATION) != Some(&secret_revision)
         || deployment
             .metadata
             .annotations
             .as_ref()
-            .and_then(|values| values.get(SECRET_RESOURCE_VERSIONS_ANNOTATION))
+            .and_then(|values| grid_annotation(values, SECRET_RESOURCE_VERSIONS_ANNOTATION))
             != Some(&resource_versions_json)
         || !active_config_current;
     if !deployment_rollout_ready(&deployment) {
@@ -5595,7 +5724,7 @@ async fn reconcile_delegated_gateway(
             );
         }
         let patch = json!({
-            "metadata": {"annotations": {OWNED_MOUNTS_ANNOTATION: owned_json}},
+            "metadata": {"annotations": drop_legacy_annotation_aliases(&json!({OWNED_MOUNTS_ANNOTATION: owned_json}))},
             "spec": {"template": {"spec": pod_spec_patch}}
         });
         patch_delegated_deployment(
@@ -5695,15 +5824,9 @@ fn validate_deployment_delegation(
 ) -> Result<bool, OperatorError> {
     let annotations = deployment.metadata.annotations.as_ref();
     let owns = annotations.is_some_and(|annotations| {
-        annotations
-            .get(MOUNT_OPT_IN_ANNOTATION)
-            .is_some_and(|value| value == "enabled")
-            && annotations
-                .get(MOUNT_NETWORK_ANNOTATION)
-                .is_some_and(|value| value == network_name)
-            && annotations
-                .get(MOUNT_GATEWAY_ANNOTATION)
-                .is_some_and(|value| value == &gw_ref.name)
+        grid_annotation(annotations, MOUNT_OPT_IN_ANNOTATION).is_some_and(|value| value == "enabled")
+            && grid_annotation(annotations, MOUNT_NETWORK_ANNOTATION).is_some_and(|value| value == network_name)
+            && grid_annotation(annotations, MOUNT_GATEWAY_ANNOTATION).is_some_and(|value| value == &gw_ref.name)
     });
     if !owns {
         return Err(mount_failure(
@@ -5724,9 +5847,7 @@ fn validate_deployment_delegation(
         .ok_or_else(|| mount_failure("ContainerMissing", "the named Praxis container is absent"))?;
     validate_deployment_config_source(pod_spec, container, config_map_name)?;
     Ok(annotations.is_some_and(|annotations| {
-        annotations
-            .get(GRID_SERVING_TLS_ANNOTATION)
-            .is_some_and(|value| value == "chart-managed")
+        grid_annotation(annotations, GRID_SERVING_TLS_ANNOTATION).is_some_and(|value| value == "chart-managed")
     }))
 }
 
@@ -5864,7 +5985,7 @@ fn read_owned_mounts(deployment: &Deployment) -> Result<BTreeSet<String>, Operat
         .metadata
         .annotations
         .as_ref()
-        .and_then(|annotations| annotations.get(OWNED_MOUNTS_ANNOTATION))
+        .and_then(|annotations| grid_annotation(annotations, OWNED_MOUNTS_ANNOTATION))
     else {
         return Ok(BTreeSet::new());
     };
@@ -6499,25 +6620,71 @@ pub(crate) fn tool_names_from_agent_tool_provider(provider: &AgentToolProvider) 
     tools
 }
 
+/// Shared filter for discovered tool names that pass the allowlist and name constraints.
+///
+/// Yields borrowed `&str` slices without cloning, letting callers either count
+/// (for the cap check) or collect into owned [`String`]s (for routing).
+fn routable_names_filter<'parts>(
+    spec_tools: &'parts [crate::crd::agent_tool_provider::ToolInfo],
+    discovered: &'parts [String],
+) -> impl Iterator<Item = &'parts str> + 'parts {
+    let allowed: std::collections::HashSet<&'parts str> = spec_tools.iter().map(|t| t.name.as_str()).collect();
+    let mut seen: std::collections::HashSet<&'parts str> = std::collections::HashSet::new();
+    discovered.iter().filter_map(move |tool| {
+        let s = tool.as_str();
+        (!s.trim().is_empty()
+            && s.len() <= MAX_TOOL_NAME_LEN
+            && (allowed.is_empty() || allowed.contains(s))
+            && seen.insert(s))
+        .then_some(s)
+    })
+}
+
 /// Discovered tools that pass the allowlist and name checks, before the per-provider cap.
 fn routable_tool_names(provider: &AgentToolProvider) -> Vec<String> {
     let Some(status) = current_tool_status(provider) else {
         return Vec::new();
     };
+    routable_tool_names_from_parts(&provider.spec.tools, &status.discovered_tools)
+}
 
-    let allowed: std::collections::HashSet<&str> = provider.spec.tools.iter().map(|tool| tool.name.as_str()).collect();
-    let mut seen = std::collections::HashSet::new();
-    status
-        .discovered_tools
-        .iter()
-        .filter(|tool| {
-            !tool.trim().is_empty()
-                && tool.len() <= MAX_TOOL_NAME_LEN
-                && (allowed.is_empty() || allowed.contains(tool.as_str()))
-                && seen.insert((*tool).clone())
-        })
-        .cloned()
+/// Collects the names that pass [`routable_names_filter`] into an owned [`Vec`].
+///
+/// Only callers that need the actual names for routing should use this.
+/// For counting alone, use [`routable_tools_and_cut`] or
+/// [`routable_tools_and_cut_from_parts`].
+fn routable_tool_names_from_parts(
+    spec_tools: &[crate::crd::agent_tool_provider::ToolInfo],
+    discovered: &[String],
+) -> Vec<String> {
+    routable_names_filter(spec_tools, discovered)
+        .map(str::to_owned)
         .collect()
+}
+
+/// Total routable tools and how many the cap leaves out.
+///
+/// Both values are derived from the same filter so they are always consistent.
+/// `cut` is zero when every tool fits.
+pub(crate) fn routable_tools_and_cut(provider: &AgentToolProvider) -> (usize, usize) {
+    let Some(status) = current_tool_status(provider) else {
+        return (0, 0);
+    };
+    let total = routable_names_filter(&provider.spec.tools, &status.discovered_tools).count();
+    (total, total.saturating_sub(MAX_TOOLS_PER_PROVIDER))
+}
+
+/// Like [`routable_tools_and_cut`] but reads from slices rather than a full provider.
+///
+/// Used by `agent_tool_provider::tools_cut_condition` where the status being written differs
+/// from the one the provider currently holds, avoiding a full-provider clone just to swap
+/// the status field.
+pub(crate) fn routable_tools_and_cut_from_parts(
+    spec_tools: &[crate::crd::agent_tool_provider::ToolInfo],
+    discovered: &[String],
+) -> (usize, usize) {
+    let total = routable_names_filter(spec_tools, discovered).count();
+    (total, total.saturating_sub(MAX_TOOLS_PER_PROVIDER))
 }
 
 /// Count each provider's tools the cap leaves out, dropping the series of providers gone from the list.
@@ -6530,8 +6697,7 @@ pub(crate) fn tool_cuts(tool_providers: &[AgentToolProvider]) -> Vec<(String, St
     tool_providers
         .iter()
         .map(|provider| {
-            let total = routable_tool_names(provider).len();
-            let cut = total.saturating_sub(MAX_TOOLS_PER_PROVIDER);
+            let (total, cut) = routable_tools_and_cut(provider);
             if cut > 0 {
                 tracing::warn!(
                     provider = provider.metadata.name.as_deref().unwrap_or("?"),
@@ -10814,6 +10980,65 @@ mod tests {
         };
         assert!(grid_network_status_needs_update(Some(&baseline), &changed));
         assert!(grid_network_status_needs_update(None, &baseline));
+    }
+
+    #[test]
+    fn relay_capacity_condition_belongs_only_to_the_active_poll_network() {
+        assert!(owns_signal_relay_observation(
+            SignalMode::Poll,
+            Some("grid-a"),
+            "grid-a"
+        ));
+        assert!(!owns_signal_relay_observation(
+            SignalMode::Poll,
+            Some("grid-a"),
+            "grid-b"
+        ));
+        assert!(!owns_signal_relay_observation(
+            SignalMode::Gossip,
+            Some("grid-a"),
+            "grid-a"
+        ));
+        assert!(!owns_signal_relay_observation(SignalMode::Poll, None, "grid-a"));
+    }
+
+    #[test]
+    fn relay_capacity_condition_coalesces_until_an_observed_transition() {
+        const FIRST: &str = "2026-11-20T00:00:00Z";
+        const NEXT: &str = "2026-11-20T00:01:00Z";
+        let awaiting = signal_relay_capacity_condition(&[], None, Some(1), FIRST);
+        assert_eq!(awaiting.status, ConditionStatus::Unknown);
+        assert_eq!(awaiting.reason, "AwaitingFirstRelay");
+
+        let within = signal_relay_capacity_condition(&[], Some(false), Some(1), FIRST);
+        assert_eq!(within.status, ConditionStatus::False);
+        assert_eq!(within.reason, "WithinBudget");
+        let repeated = signal_relay_capacity_condition(std::slice::from_ref(&within), Some(false), Some(1), NEXT);
+        assert_eq!(repeated.last_transition_time, within.last_transition_time);
+        assert!(
+            !rollup::differs(std::slice::from_ref(&within), std::slice::from_ref(&repeated)),
+            "an unchanged relay state is not patched again"
+        );
+
+        let overflow = signal_relay_capacity_condition(std::slice::from_ref(&within), Some(true), Some(1), NEXT);
+        assert_eq!(overflow.status, ConditionStatus::True);
+        assert_eq!(overflow.reason, "RelayCapacityExceeded");
+        assert!(
+            !overflow.message.contains("pool-") && !overflow.message.chars().any(|ch| ch.is_ascii_digit()),
+            "condition text has no provider identity or raw count"
+        );
+        assert!(rollup::differs(
+            std::slice::from_ref(&within),
+            std::slice::from_ref(&overflow)
+        ));
+
+        let recovered = signal_relay_capacity_condition(std::slice::from_ref(&overflow), Some(false), Some(1), NEXT);
+        assert_eq!(recovered.status, ConditionStatus::False);
+        assert_eq!(recovered.last_transition_time, NEXT);
+        assert!(rollup::differs(
+            std::slice::from_ref(&overflow),
+            std::slice::from_ref(&recovered)
+        ));
     }
 
     #[test]
@@ -15681,6 +15906,160 @@ mod tests {
         assert!(
             broadcast.provider_uids.is_empty(),
             "the complete UID is omitted rather than truncated"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // annotation domain: grid.praxis.fast vs grid.praxis-proxy.io alias
+    // -----------------------------------------------------------------------
+
+    fn with_legacy_annotation_domain(value: &mut Value, old: &str, new: &str) {
+        if let Some(annotations) = value.pointer_mut("/metadata/annotations")
+            && let Some(obj) = annotations.as_object_mut()
+            && let Some(v) = obj.remove(new)
+        {
+            obj.insert(old.to_owned(), v);
+        }
+    }
+
+    #[test]
+    fn annotation_keys_share_one_domain() {
+        let keys = [
+            MOUNT_OPT_IN_ANNOTATION,
+            MOUNT_NETWORK_ANNOTATION,
+            MOUNT_GATEWAY_ANNOTATION,
+            GRID_SERVING_TLS_ANNOTATION,
+            OWNED_MOUNTS_ANNOTATION,
+            MOUNT_REVISION_ANNOTATION,
+            CONFIG_REVISION_ANNOTATION,
+            SECRET_REVISION_ANNOTATION,
+            SECRET_RESOURCE_VERSIONS_ANNOTATION,
+        ];
+        for key in keys {
+            assert!(
+                key.starts_with(ANNOTATION_DOMAIN),
+                "annotation key {key:?} must use the {ANNOTATION_DOMAIN:?} domain"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_annotation_domain_is_read_as_an_alias() {
+        let legacy_only: BTreeMap<String, String> = [(
+            "grid.praxis-proxy.io/mount-reconciliation".to_owned(),
+            "enabled".to_owned(),
+        )]
+        .into();
+        assert_eq!(
+            grid_annotation(&legacy_only, MOUNT_OPT_IN_ANNOTATION).map(String::as_str),
+            Some("enabled"),
+            "legacy annotation must be readable via grid_annotation"
+        );
+        let both: BTreeMap<String, String> = [
+            ("grid.praxis-proxy.io/mount-reconciliation".to_owned(), "old".to_owned()),
+            (MOUNT_OPT_IN_ANNOTATION.to_owned(), "new".to_owned()),
+        ]
+        .into();
+        assert_eq!(
+            grid_annotation(&both, MOUNT_OPT_IN_ANNOTATION).map(String::as_str),
+            Some("new"),
+            "new domain wins when both keys are present"
+        );
+        assert_eq!(
+            grid_annotation(&BTreeMap::new(), MOUNT_OPT_IN_ANNOTATION),
+            None,
+            "absent key returns None"
+        );
+    }
+
+    #[test]
+    fn delegated_deployment_with_legacy_annotations_still_validates() {
+        let mut fixture = delegated_config_source_fixture();
+        with_legacy_annotation_domain(
+            &mut fixture,
+            "grid.praxis-proxy.io/mount-reconciliation",
+            MOUNT_OPT_IN_ANNOTATION,
+        );
+        with_legacy_annotation_domain(&mut fixture, "grid.praxis-proxy.io/network", MOUNT_NETWORK_ANNOTATION);
+        with_legacy_annotation_domain(&mut fixture, "grid.praxis-proxy.io/gateway", MOUNT_GATEWAY_ANNOTATION);
+        let result = delegated_config_source_check(fixture);
+        assert!(
+            matches!(result, Ok(false)),
+            "deployment with only legacy annotation domain must still be accepted"
+        );
+    }
+
+    #[test]
+    fn owned_mounts_are_read_from_the_legacy_annotation() {
+        let names = vec!["grid-mount-ca".to_owned(), "grid-mount-config".to_owned()];
+        let expected: BTreeSet<String> = names.iter().cloned().collect();
+        let encoded = serde_json::to_string(&names).unwrap_or_else(|_| std::process::abort());
+        let deployment: Deployment = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "gateway",
+                "annotations": {
+                    "grid.praxis-proxy.io/owned-mounts": encoded
+                }
+            },
+            "spec": {
+                "selector": {"matchLabels": {}},
+                "template": {"metadata": {}, "spec": {"containers": []}}
+            }
+        }))
+        .unwrap_or_else(|_| std::process::abort());
+        let result = read_owned_mounts(&deployment).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(
+            result, expected,
+            "owned mounts must be readable from the legacy annotation domain"
+        );
+    }
+
+    #[test]
+    fn staged_patch_drops_the_legacy_annotation_aliases() {
+        let volumes: Vec<Value> = vec![];
+        let volume_mounts: &[Value] = &[];
+        let patch = staged_config_mount_patch(
+            volumes,
+            volume_mounts,
+            "config",
+            "praxis-consumer-config",
+            "praxis",
+            &json!({OWNED_MOUNTS_ANNOTATION: "[]"}),
+            &json!({CONFIG_REVISION_ANNOTATION: "config-2", "unrelated": "keep"}),
+        );
+        assert_eq!(
+            patch.pointer(&format!(
+                "/metadata/annotations/{}",
+                OWNED_MOUNTS_ANNOTATION.replace('/', "~1")
+            )),
+            Some(&json!("[]")),
+            "new-domain Deployment key is written"
+        );
+        assert_eq!(
+            patch.pointer("/metadata/annotations/grid.praxis-proxy.io~1owned-mounts"),
+            Some(&Value::Null),
+            "legacy Deployment key is nulled in the same write"
+        );
+        assert_eq!(
+            patch.pointer("/spec/template/metadata/annotations/grid.praxis-proxy.io~1config-revision"),
+            Some(&Value::Null),
+            "legacy Pod-template key is nulled in the same write"
+        );
+        assert_eq!(
+            patch.pointer("/spec/template/metadata/annotations/unrelated"),
+            Some(&json!("keep")),
+            "unrelated Pod-template key is preserved"
+        );
+        let template_annotations = patch
+            .pointer("/spec/template/metadata/annotations")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(
+            template_annotations.len(),
+            3,
+            "template: new config-revision, its legacy null, and unrelated, no extra aliases"
         );
     }
 
