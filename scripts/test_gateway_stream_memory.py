@@ -56,6 +56,11 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 memory.git_identity(root)
             (root / ".cargo" / "config").unlink()
             self.assertEqual(memory.git_identity(root)["fingerprint_sha256"], source["fingerprint_sha256"])
+            git("update-index", "--assume-unchanged", ".gitignore")
+            (root / ".gitignore").write_text("target/\n")
+            with self.assertRaisesRegex(memory.MeasurementError, "Git index hides tracked build input"):
+                memory.git_identity(root)
+            git("update-index", "--no-assume-unchanged", ".gitignore")
             override = root / "deploy/gateway/Containerfile.dockerignore"
             override.parent.mkdir(parents=True)
             override.write_text("# root Docker exclusions no longer apply\n")
@@ -608,10 +613,13 @@ class GatewayCreationTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_create_removes_its_partially_created_container(self) -> None:
         await self.check_failed_creation("create", owns_container=True)
 
+    async def test_failed_create_recovers_ownership_without_cidfile(self) -> None:
+        await self.check_failed_creation("create", owns_container=True, writes_cid=False)
+
     async def test_name_collision_never_removes_the_existing_container(self) -> None:
         await self.check_failed_creation("create", owns_container=False)
 
-    async def check_failed_creation(self, failing_command: str, *, owns_container: bool) -> None:
+    async def check_failed_creation(self, failing_command: str, *, owns_container: bool, writes_cid: bool = True) -> None:
         with tempfile.TemporaryDirectory() as directory:
             container = memory.GatewayContainer(
                 "sha256:image", "musl-malloc", "creation-test", memory.Path(directory), "127.0.0.1", 9000, {}
@@ -622,8 +630,11 @@ class GatewayCreationTests(unittest.IsolatedAsyncioTestCase):
 
             def fake_docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
                 commands.append(args)
-                if args[0] == "create" and owns_container:
+                if args[0] == "create" and owns_container and writes_cid:
                     container.cidfile.write_text(owned_id + "\n")
+                if args[:2] == ("container", "inspect"):
+                    token = container.ownership_token if owns_container else "another-attempt"
+                    return subprocess.CompletedProcess(args, 0, f"{owned_id} {token}", "")
                 if args[0] == failing_command:
                     raise memory.MeasurementError("injected Docker startup failure")
                 if args[0] == "inspect":
@@ -648,7 +659,7 @@ class GatewayCreationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(container.container_id)
                 self.assertEqual(mutations, [])
                 self.assertFalse(cleanup["container_created"])
-                self.assertEqual([args[0] for args in commands], ["create"])
+                self.assertEqual([args[0] for args in commands], ["create", "container"])
 
 
 class DockerArgumentsTests(unittest.TestCase):
@@ -974,7 +985,10 @@ class SignalCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_sampler_close_failure_still_stops_and_removes_gateway(self) -> None:
         await self.check_cleanup(sampler_close_raises=True)
 
-    async def check_cleanup(self, sampler_close_raises: bool) -> None:
+    async def test_sigterm_during_gateway_stop_is_recorded(self) -> None:
+        await self.check_cleanup(sampler_close_raises=False, signal_during_stop=True)
+
+    async def check_cleanup(self, sampler_close_raises: bool, signal_during_stop: bool = False) -> None:
         events: list[str] = []
 
         class FakeBackend:
@@ -1000,6 +1014,8 @@ class SignalCleanupTests(unittest.IsolatedAsyncioTestCase):
 
             def stop(self) -> dict[str, object]:
                 events.append("gateway.stop_and_remove")
+                if signal_during_stop:
+                    os.kill(os.getpid(), signal.SIGTERM)
                 return {
                     "container_name": "grid-memory-sigterm",
                     "container_created": True,
@@ -1066,6 +1082,8 @@ class SignalCleanupTests(unittest.IsolatedAsyncioTestCase):
             runner.prepare_gateway_config = lambda: ("serving", "praxis")
 
             async def send_sigterm() -> None:
+                if signal_during_stop:
+                    return
                 events.append("signal.SIGTERM")
                 os.kill(os.getpid(), signal.SIGTERM)
                 await asyncio.sleep(30)
@@ -1084,7 +1102,7 @@ class SignalCleanupTests(unittest.IsolatedAsyncioTestCase):
                 "backend.start",
                 "gateway.start",
                 "sampler.start",
-                "signal.SIGTERM",
+                *([] if signal_during_stop else ["signal.SIGTERM"]),
                 "backend.close",
                 "sampler.close",
                 "gateway.stop_and_remove",

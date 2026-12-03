@@ -312,7 +312,8 @@ Known exclusions in the root `.dockerignore`, such as `target` and `evidence`,
 are allowed. This is a conservative check: unsupported exclusion patterns do
 not excuse ignored files, and negated rules disable the exclusion shortcut.
 Dockerfile-specific ignore overrides are rejected because they would replace the
-root build-context policy.
+root build-context policy. Clear any Git index flags that hide tracked files
+from diff checks (assume-unchanged or skip-worktree) before building.
 
 The musl binary-producing build records the source fingerprint; the wrapper
 inherits it and cannot substitute a different fingerprint. Qualification rejects

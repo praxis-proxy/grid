@@ -380,6 +380,9 @@ def git_identity(repo: Path) -> dict[str, Any]:
 
     head = git("rev-parse", "HEAD").decode().strip()
     tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+    for entry in git("ls-files", "-v", "-z").split(b"\0"):
+        if entry[:1].islower() or entry.startswith(b"S "):
+            raise MeasurementError(f"Git index hides tracked build input: {os.fsdecode(entry[2:])}")
     diff = git("diff", "--binary", "HEAD", "--").replace(b"\r\n", b"\n")
     for dockerfile in (
         "crates/gateway/tests/memory/Containerfile.gnu",
@@ -859,6 +862,7 @@ class GatewayContainer:
         self.binary_sha256 = ""
         self.container_data: dict[str, Any] = {}
         self.container_created = False
+        self.ownership_token = uuid.uuid4().hex
         self.container_id: str | None = None
         self.cidfile = evidence / "gateway-container.cid"
         self.log_process: subprocess.Popen[bytes] | None = None
@@ -956,6 +960,8 @@ class GatewayContainer:
             str(self.cidfile),
             "--name",
             self.name,
+            "--label",
+            f"grid.memory.attempt={self.ownership_token}",
             "--restart=no",
             "--stop-signal",
             "SIGINT",
@@ -997,13 +1003,8 @@ class GatewayContainer:
         try:
             self.docker(*args)
         finally:
-            # Docker writes the owned ID before starting; even a failed create can leave an object.
-            if self.cidfile.exists():
-                container_id = self.cidfile.read_text().strip()
-                if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
-                    raise MeasurementError("Docker cidfile contains an invalid container ID")
-                self.container_id = container_id
-                self.container_created = True
+            self.container_id = self.find_owned_container()
+            self.container_created = self.container_id is not None
         if self.container_id is None:
             raise MeasurementError("Docker did not record the created Gateway container ID")
         self.docker("start", self.container_id)
@@ -1016,6 +1017,25 @@ class GatewayContainer:
         await self.wait_ready()
         self.inspect_process()
         await self.wait_startup_identity()
+
+    def find_owned_container(self) -> str | None:
+        if self.cidfile.exists():
+            container_id = self.cidfile.read_text().strip()
+            if re.fullmatch(r"[0-9a-f]{64}", container_id):
+                return container_id
+        # The create response can be lost after Docker has created the object.
+        # A name collision is safe only if we verify the per-attempt label.
+        result = self.docker(
+            "container", "inspect", "--format",
+            '{{.Id}} {{index .Config.Labels "grid.memory.attempt"}}',
+            self.name, check=False,
+        )
+        fields = result.stdout.split()
+        if result.returncode == 0 and len(fields) == 2:
+            container_id, token = fields
+            if token == self.ownership_token and re.fullmatch(r"[0-9a-f]{64}", container_id):
+                return container_id
+        return None
 
     def begin_log_capture(self) -> None:
         self.log_process = subprocess.Popen(
@@ -1433,12 +1453,11 @@ class StreamMemoryRunner:
         if self.failures:
             await self.write_final_summary()
             return 2
-        loop = asyncio.get_running_loop()
         current_task = asyncio.current_task()
         if current_task is None:
             raise MeasurementError("stream-memory runner is not executing in an asyncio task")
         self._main_task = current_task
-        loop.add_signal_handler(signal.SIGTERM, self.handle_sigterm)
+        previous_sigterm = signal.signal(signal.SIGTERM, self.handle_sigterm)
         try:
             self.validate_host()
             await self.backend.start(self.host["docker_host_gateway"])
@@ -1492,7 +1511,7 @@ class StreamMemoryRunner:
             if self._sigterm_received and "interrupted by SIGTERM" not in self.failures:
                 self.failures.append("interrupted by SIGTERM")
             await self.write_final_summary()
-            loop.remove_signal_handler(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, previous_sigterm)
             self._main_task = None
         return (
             0
@@ -1502,7 +1521,7 @@ class StreamMemoryRunner:
             else 2
         )
 
-    def handle_sigterm(self) -> None:
+    def handle_sigterm(self, _signum: int, _frame: Any) -> None:
         """Cancel the run once on SIGTERM so its normal cleanup path can finish."""
         if self._sigterm_received:
             return
