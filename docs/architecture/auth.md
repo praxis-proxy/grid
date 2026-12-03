@@ -343,8 +343,9 @@ state machine.
 
 **Secret contract:** `swimKeySecretRef` points to a Kubernetes Secret in a specified
 namespace.  The Secret must contain a key named `"key"` (or the value of
-`swimKeySecretRef.key` if set) with exactly 32 bytes of key material.  The key is
-loaded at `GridNetwork` reconcile time.
+`swimKeySecretRef.key` if set) with either exactly 32 raw bytes of key material
+or a 64-character hex string, matching `GRID_SWIM_ENCRYPT_KEY`.  A 32-byte value
+is always raw key material.  The key is loaded at `GridNetwork` reconcile time.
 
 ```yaml
 spec:
@@ -356,8 +357,8 @@ spec:
 ```
 
 **Configured-key behavior:** when `swimKeySecretRef` is configured but the Secret is
-missing, unreadable, or contains a key of the wrong length, the reconcile fails
-before CRD seed announcement and certificate/provider broadcasts.  The operator
+missing, unreadable, or contains a key that is neither 32 raw bytes nor 64 hex
+characters, the reconcile fails before CRD seed announcement and certificate/provider broadcasts.  The operator
 does not silently degrade that configured reconcile to plaintext.  Because the
 SWIM runtime is process-global, a key loaded by an earlier successful reconcile
 remains active until restart.
