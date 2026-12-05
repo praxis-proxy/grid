@@ -177,7 +177,12 @@ fn wire_plaintext<'data>(key: &KeyState, data: &'data [u8]) -> Result<std::borro
         KeyState::Key(key) => swim::crypto::decrypt(key, data)
             .map(std::borrow::Cow::Owned)
             .map_err(|_e| Rejected::Unauthenticated),
-        KeyState::Plain if data.starts_with(&swim::crypto::MAGIC) => Err(Rejected::EncryptedWithoutKey),
+        KeyState::Plain
+            if data.starts_with(&swim::crypto::MAGIC)
+                && data.get(swim::crypto::MAGIC.len()) == Some(&swim::crypto::ENCRYPTED_VERSION) =>
+        {
+            Err(Rejected::EncryptedWithoutKey)
+        },
         KeyState::Plain => Ok(std::borrow::Cow::Borrowed(data)),
         KeyState::Pending => Err(Rejected::Pending),
     }
@@ -2788,6 +2793,26 @@ mod tests {
             node.gateway_addrs().get("site-a").map(String::as_str),
             Some("192.0.2.1:8080"),
             "the address broadcast is signed for the strict grid, not refused"
+        );
+    }
+
+    #[test]
+    fn plaintext_announcement_can_start_with_the_encrypted_frame_magic() {
+        let name = format!("ID-{}", "a".repeat(79));
+        let addr = SocketAddr::from(([127, 0, 0, 1], 7946));
+        let mut node = SwimNode::new(NodeId::with_generation(name, addr, u64::from(b'G')));
+        let announcement = node.announce(NodeId::seed(SocketAddr::from(([127, 0, 0, 2], 7946))));
+        let packet = &announcement.messages.first().expect("outbound announcement").data;
+        assert!(
+            packet.starts_with(b"GRID-"),
+            "the serialized plaintext header shares the encrypted magic"
+        );
+        assert_eq!(
+            wire_plaintext(&KeyState::Plain, packet)
+                .expect("plaintext announcement")
+                .as_ref(),
+            packet.as_slice(),
+            "a matching magic prefix with a different version stays plaintext"
         );
     }
 
