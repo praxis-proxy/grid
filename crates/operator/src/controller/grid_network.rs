@@ -2916,7 +2916,7 @@ async fn reconcile_local_site(network_name: &str, local_site: &str, client: &Cli
 /// Apply `spec.tls.swimKeySecretRef` before any reconcile-triggered SWIM send.
 ///
 /// A configured Secret reference is mandatory for that reconcile: missing
-/// Secret, missing key field, invalid key length, RBAC denial, or a stopped
+/// Secret, missing key field, invalid key value, RBAC denial, or a stopped
 /// runtime all return an error.  This prevents the configured network from
 /// announcing CRD seeds or publishing certificate/provider broadcasts in
 /// plaintext after the operator has observed the `GridNetwork`.
@@ -2936,6 +2936,7 @@ async fn apply_configured_swim_key(
         .ok_or_else(|| {
             OperatorError::SwimKeyConfig(format!(
                 "swimKeySecretRef for {network_name} did not resolve to a valid 32-byte key \
+                 (32 raw bytes or 64 hex characters) \
                  (secret={}/{}, key={})",
                 swim_key_secret_ref.namespace,
                 swim_key_secret_ref.name,
