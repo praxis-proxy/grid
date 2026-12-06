@@ -178,7 +178,7 @@ fn route(filter: &dyn HttpFilter, ctx: &mut HttpFilterContext<'_>) -> bool {
 }
 
 /// One request through the filter over `sites` measured sites.
-#[divan::bench(args = [2, 4, 16, 64])]
+#[divan::bench(args = [2, 4, 16, 64, 65, 128])]
 fn choose(bencher: Bencher<'_, '_>, sites: u32) {
     measure(bencher, sites, Shape::Measured);
 }

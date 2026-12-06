@@ -878,7 +878,7 @@ pub(crate) fn classify_scrape_error(err: &metrics_scraper::MetricsScrapeError) -
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
     #[test]
     fn a_pool_with_no_configured_signal_scores_neutrally() {
@@ -907,6 +907,22 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test utilities
     // -----------------------------------------------------------------------
+
+    /// Accept a scrape connection and consume its request headers before replying.
+    async fn accept_scrape_request(listener: &tokio::net::TcpListener) -> std::io::Result<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).await? == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            if line == b"\r\n" {
+                return Ok(reader.into_inner());
+            }
+        }
+    }
 
     /// Start a one-shot HTTP server that returns the given raw response bytes.
     ///
@@ -1556,36 +1572,99 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_slow_signal_scrape_does_not_delay_its_siblings() {
-        let slow_url = crate::resources::test_doubles::start_delayed_http_server(
-            ok_response("slow_queue 0.1\n"),
-            Duration::from_millis(300),
-        )
-        .await;
-        let fast_url = start_test_server(ok_response("fast_queue 0.2\n")).await;
+    #[tokio::test]
+    async fn one_slow_signal_scrape_does_not_delay_its_siblings() -> std::io::Result<()> {
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let slow_url = format!("http://{}", slow_listener.local_addr()?);
+        let fast_url = format!("http://{}", fast_listener.local_addr()?);
         let mut slow_metrics = mc_with_queue("slow_queue");
-        slow_metrics.timeout = "100ms".to_owned();
-        let slow = provider_fixture("slow", &slow_url, Some(slow_metrics));
-        let fast = provider_fixture("fast", &fast_url, Some(mc_with_queue("fast_queue")));
+        slow_metrics.timeout = "30s".to_owned();
+        let mut fast_metrics = mc_with_queue("fast_queue");
+        fast_metrics.timeout = slow_metrics.timeout.clone();
+        let providers = [
+            provider_fixture("fast", &fast_url, Some(fast_metrics)),
+            provider_fixture("slow", &slow_url, Some(slow_metrics)),
+        ];
         let readiness = crate::readiness::ReadinessStore::default();
-        let started = tokio::time::Instant::now();
-
-        collect_provider_signals("net", &[slow, fast], None, &readiness).await;
-
-        let elapsed = started.elapsed();
+        let slow_requested = tokio::sync::Notify::new();
+        let serve_fast_response = async {
+            let mut stream = accept_scrape_request(&fast_listener).await?;
+            slow_requested.notified().await;
+            stream.write_all(&ok_response("fast_queue 0.2\n")).await
+        };
+        let hold_slow_response = async {
+            let mut stream = accept_scrape_request(&slow_listener).await?;
+            slow_requested.notify_one();
+            while readiness.take_fresh("net/fast").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stream.write_all(&err_response(503)).await
+        };
+        let collect = collect_provider_signals("net", &providers, None, &readiness);
+        let ((), fast_served, slow_served) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(collect, serve_fast_response, hold_slow_response)
+        })
+        .await
+        .map_err(|elapsed| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("fast scrape must publish while the slow response is held: {elapsed}"),
+            )
+        })?;
+        fast_served?;
+        slow_served?;
+        let slow_verdict = readiness
+            .verdict(
+                "net/slow",
+                false,
+                Duration::ZERO,
+                Instant::now()
+                    .checked_add(Duration::from_millis(1))
+                    .unwrap_or_else(|| std::process::abort()),
+            )
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(slow_verdict.reason, crate::readiness::Reason::ScrapeFailed);
         assert!(
-            elapsed < Duration::from_millis(200),
-            "a fast sibling must not wait for a slow provider's timeout: {elapsed:?}"
+            slow_verdict.message.ends_with(": http"),
+            "expected HTTP failure: {slow_verdict:?}"
         );
-        assert!(
-            readiness.take_fresh("net/fast").is_some(),
-            "the fast sibling still records its scrape"
-        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_provider_signals_records_a_scrape_timeout() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let mut metrics = mc_with_queue("slow_queue");
+        metrics.timeout = "1s".to_owned();
+        let providers = [provider_fixture("slow", &url, Some(metrics))];
+        let readiness = crate::readiness::ReadinessStore::default();
+        let ((), stream) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                collect_provider_signals("net", &providers, None, &readiness),
+                accept_scrape_request(&listener)
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        drop(stream?);
+        let verdict = readiness
+            .verdict(
+                "net/slow",
+                false,
+                Duration::ZERO,
+                Instant::now()
+                    .checked_add(Duration::from_millis(1))
+                    .unwrap_or_else(|| std::process::abort()),
+            )
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(verdict.reason, crate::readiness::Reason::ScrapeTimedOut);
         assert!(
             readiness.take_fresh("net/slow").is_none(),
-            "the slow provider records a failure, not a fresh sample"
+            "a timeout publishes no fresh signals"
         );
+        Ok(())
     }
 
     #[tokio::test]

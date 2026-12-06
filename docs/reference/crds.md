@@ -544,10 +544,18 @@ that fail authentication before it announces CRD seeds or publishes
 certificate/provider state for that reconcile.
 
 The Secret must contain a `"key"` field (or the field named by `swimKeySecretRef.key`)
-with exactly 32 bytes.  If the Secret is absent, unreadable, or has the wrong
-length, the reconcile fails before CRD seed announcement and state broadcast.
+with either exactly 32 raw bytes or a 64-character hex string, the same form
+`GRID_SWIM_ENCRYPT_KEY` already takes.  If the Secret is absent, unreadable, or
+has neither form, the reconcile fails before CRD seed announcement and state broadcast.
 The process-global SWIM runtime keeps any previously loaded key until restart;
 it does not switch to plaintext for that configured reconcile.
+
+**Hex format and operator version:** 64-character hex is supported from operator
+v0.3.2 onward.  The enrollment policy copies the SWIM key Secret to every
+enrolled site, so storing a hex value requires every site to be running
+v0.3.2+.  Sites on an older operator will fail to decode the key and will
+stall reconciliation.  Use the 32-raw-byte form when any site may be running an
+older version.
 
 For local development and testing, the `GRID_SWIM_ENCRYPT_KEY` environment
 variable (64-character hex) provides an alternative key injection path without
@@ -1614,7 +1622,15 @@ fails outright (`Unavailable`), mirroring `phase_and_reason_from_probe`'s and
 **Status fields**: `discoveredTools` (auto-populated
 from MCP `tools/list`; a failed probe preserves the previous list rather than
 clearing it), `matchingSites`, `reason` (machine-readable; see reason codes
-below), `observedGeneration`
+below), `observedGeneration`, `conditions`
+
+**Conditions**: `ToolsCut` reads `True` with reason `ToolCapExceeded` while
+routing leaves some of the provider's routable tools out. Routing keeps 128
+tools per provider, while `discoveredTools` lists up to 500, so the
+`spec.tools` allowlist can pick from the whole catalog. The message names how
+many tools are routable and how many are left out, and
+`grid_agent_tool_provider_tools_cut` counts the same number. It reads `False`
+with reason `AsExpected` while every routable tool fits.
 
 #### AgentToolProvider reason codes
 
