@@ -14,7 +14,7 @@ The scenario asserts actual `NetworkPolicy` enforcement and therefore requires
 stable Kind `v0.24.0` or newer; CI uses `v0.32.0`. Older Kind releases accept
 the policy API but do not enforce the policy with their default CNI.
 
-The default configuration pulls
+Quick mode defaults to
 `ghcr.io/praxis-proxy/ai:0.7.0`, which contains the provider-side
 filters used by this topology, and
 `ghcr.io/praxis-proxy/grid-operator:v0.3.0`, which understands the
@@ -23,25 +23,47 @@ filters used by this topology, and
 Do not override the
 operator with the older `v0.1.4` image. For local development, set
 `GRID_XTASK_GATEWAY_IMAGE` to an AI image containing
-[`provider_route`](https://github.com/praxis-proxy/ai/pull/386) and set
-`GRID_XTASK_IMAGE_PULL_POLICY=Never` explicitly.
-
-Full mode also deploys the project-owned embedded Grid Gateway. Its default
-image, `grid-gateway:combined-site-demo`, must be available locally. Build it
-from the Grid checkout before running Full mode:
+[`provider_route`](https://github.com/praxis-proxy/ai/pull/386), select its
+session-affinity contract explicitly, and set
+`GRID_XTASK_IMAGE_PULL_POLICY=Never`:
 
 ```console
-docker build -f deploy/gateway/Containerfile \
-  -t grid-gateway:combined-site-demo .
+export GRID_XTASK_GATEWAY_IMAGE=praxis-ai:dev
+export GRID_XTASK_SESSION_AFFINITY_STORE=local
+export GRID_XTASK_IMAGE_PULL_POLICY=Never
 ```
 
-To use another locally built Grid Gateway image, set
-`GRID_XTASK_GRID_GATEWAY_IMAGE` to its full image reference. The demo checks
-that image locally and, with `GRID_XTASK_IMAGE_PULL_POLICY=Never`, loads it into
-the central Kind cluster. A published registry image may instead be selected
-with `GRID_XTASK_GRID_GATEWAY_IMAGE` and
-`GRID_XTASK_IMAGE_PULL_POLICY=IfNotPresent`; in that mode the Kind node pulls
-the image and no host-local Grid Gateway build is required.
+`GRID_XTASK_SESSION_AFFINITY_STORE` is intentionally an explicit
+image-contract choice, not a version check: use `local` for images that
+require `session_affinity.store: local`, or `omit` for images using the legacy
+syntax. The checked-in default retains its legacy syntax automatically. An
+overridden gateway image without this selection fails before any cluster is
+created.
+
+Full mode qualifies current regional-policy generation and the project-owned
+embedded Grid Gateway. It therefore requires source-matched operator,
+overlay-sync, and Grid Gateway images from the Grid checkout. Build them before
+running Full mode:
+
+```console
+docker pull ghcr.io/praxis-proxy/ai:0.7.0
+docker pull ghcr.io/neuralmagic/vllm-vcr:vllm0.23
+docker build -f deploy/operator/Containerfile \
+  -t grid-operator:combined-site-demo .
+docker build -f crates/overlay-sync/Containerfile \
+  -t grid-overlay-sync:combined-site-demo .
+docker build -f deploy/gateway/Containerfile \
+  -t grid-gateway:combined-site-demo .
+export GRID_XTASK_OPERATOR_IMAGE=grid-operator:combined-site-demo
+export GRID_XTASK_OVERLAY_SYNC_IMAGE=grid-overlay-sync:combined-site-demo
+export GRID_XTASK_GRID_GATEWAY_IMAGE=grid-gateway:combined-site-demo
+export GRID_XTASK_IMAGE_PULL_POLICY=Never
+```
+
+The Full preflight refuses missing source-image overrides before creating
+clusters. The demo loads a host-local embedded Gateway into the central Kind
+cluster under `Never` or `IfNotPresent`. If no local image exists,
+`IfNotPresent` retains normal registry-pull behavior.
 
 ## What this tests
 

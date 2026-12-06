@@ -200,6 +200,8 @@ struct CombinedSiteContext {
     forge_state_dir: PathBuf,
     /// Path to the forge binary.
     forge_bin: PathBuf,
+    /// Session-affinity YAML selected for the configured Praxis image contract.
+    session_affinity_store_line: &'static str,
     /// External provider descriptor, if enabled.
     external_provider: Option<ExternalProviderDescriptor>,
     /// External provider site selection.
@@ -3237,8 +3239,8 @@ fn activate_combined_embedded_gateway() -> AssertionResult {
     let image =
         std::env::var("GRID_XTASK_GRID_GATEWAY_IMAGE").unwrap_or_else(|_| DEFAULT_GRID_GATEWAY_IMAGE.to_owned());
     let pull_policy = std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "Never".to_owned());
-    if pull_policy == "Never" {
-        require_local_image(&image)?;
+    let local_available = local_image_exists(&image)?;
+    if should_load_embedded_gateway_image(&pull_policy, local_available)? {
         crate::env::image_overrides::load_docker_image_into_kind(&image, "grid-combined-central")?;
     }
     let endpoints = combined_embedded_endpoints()?;
@@ -3273,7 +3275,7 @@ fn activate_combined_embedded_gateway() -> AssertionResult {
     let installed = command.output()?;
     if !installed.status.success() {
         return Err(format!(
-            "could not deploy embedded Grid Gateway: {}",
+            "could not deploy embedded Grid Gateway image {image:?} with pull policy {pull_policy}: {}",
             String::from_utf8_lossy(&installed.stderr).trim()
         )
         .into());
@@ -5625,14 +5627,19 @@ fn assert_external_provider_gateway_config(selected_site: &str, ext: &ExternalPr
 // Setup Functions
 // -----------------------------------------------------------------------------
 
-/// Verify a local Docker image exists; fail with a clear message if absent.
-fn require_local_image(image: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Return whether a Docker image is available in the host image store.
+fn local_image_exists(image: &str) -> Result<bool, Box<dyn std::error::Error>> {
     let status = Command::new("docker")
         .args(["image", "inspect", image])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
-    if status.success() {
+    Ok(status.success())
+}
+
+/// Verify a local Docker image exists; fail with a clear message if absent.
+fn require_local_image(image: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if local_image_exists(image)? {
         return Ok(());
     }
     Err(format!(
@@ -5640,6 +5647,23 @@ fn require_local_image(image: &str) -> Result<(), Box<dyn std::error::Error>> {
          GRID_XTASK_IMAGE_PULL_POLICY=IfNotPresent with registry image overrides"
     )
     .into())
+}
+
+/// Decide whether the embedded Grid Gateway must be imported into Kind.
+///
+/// `IfNotPresent` may use a host-local development image, but Kind has a
+/// separate containerd store. Importing an available image preserves the
+/// selected tag and avoids an unintended registry pull. `Always` deliberately
+/// retains registry semantics.
+fn should_load_embedded_gateway_image(pull_policy: &str, local_available: bool) -> Result<bool, String> {
+    match (pull_policy, local_available) {
+        ("Never" | "IfNotPresent", true) => Ok(true),
+        ("IfNotPresent" | "Always", false) | ("Always", true) => Ok(false),
+        ("Never", false) => Err("embedded Grid Gateway uses pull policy Never but its image is not local".to_owned()),
+        (other, _) => Err(format!(
+            "unsupported GRID_XTASK_IMAGE_PULL_POLICY {other:?}; expected Always, IfNotPresent, or Never"
+        )),
+    }
 }
 
 /// Parse the semantic version emitted by `kind version`.
@@ -6458,7 +6482,10 @@ fn materialize_provider_config(
 /// run-created Kind node addresses and allocated NodePorts are only known after
 /// provider gateways are deployed. Rendering them here prevents a consumer from
 /// depending on a MetalLB VIP that is local to another Kind cluster.
-fn materialize_consumer_config(demo_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn materialize_consumer_config(
+    demo_root: &Path,
+    session_affinity_store_line: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let template_path = demo_root.join("configs/consumer/praxis.yaml");
     let template = fs::read_to_string(&template_path).map_err(|error| {
         format!(
@@ -6473,7 +6500,7 @@ fn materialize_consumer_config(demo_root: &Path) -> Result<(), Box<dyn std::erro
     }
 
     for cluster in CLUSTERS {
-        let rendered = render_consumer_config(&template, cluster, &provider_endpoints)?;
+        let rendered = render_consumer_config(&template, cluster, &provider_endpoints, session_affinity_store_line)?;
         let context = combined_kubectl_context(cluster);
         let create = Command::new("kubectl")
             .args([
@@ -6509,8 +6536,11 @@ fn render_consumer_config(
     template: &str,
     consumer_site: &str,
     provider_endpoints: &BTreeMap<&str, String>,
+    session_affinity_store_line: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut rendered = template.replace("CONSUMER_SITE_PLACEHOLDER", consumer_site);
+    let mut rendered = template
+        .replace("CONSUMER_SITE_PLACEHOLDER", consumer_site)
+        .replace("SESSION_AFFINITY_STORE_PLACEHOLDER", session_affinity_store_line);
     for provider in CLUSTERS {
         let endpoint = provider_endpoints
             .get(provider)
@@ -6525,6 +6555,82 @@ fn render_consumer_config(
         return Err("consumer template still contains an unresolved NodePort placeholder".into());
     }
     Ok(rendered)
+}
+
+/// Read the session-affinity contract for the selected Praxis image.
+///
+/// The published topology default predates the explicit `store` setting. Any
+/// other image must declare its contract, so an incompatible override fails
+/// during setup preparation rather than after Kind clusters exist.
+fn configured_session_affinity_store_line() -> Result<&'static str, Box<dyn std::error::Error>> {
+    let gateway_image = std::env::var("GRID_XTASK_GATEWAY_IMAGE").unwrap_or_else(|_| DEFAULT_GATEWAY_IMAGE.to_owned());
+    let store_override = match std::env::var("GRID_XTASK_SESSION_AFFINITY_STORE") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(format!("invalid GRID_XTASK_SESSION_AFFINITY_STORE: {error}").into()),
+    };
+    session_affinity_store_line(&gateway_image, store_override.as_deref())
+}
+
+/// Select the session-affinity syntax by explicit Praxis image contract.
+fn session_affinity_store_line(
+    gateway_image: &str,
+    store_override: Option<&str>,
+) -> Result<&'static str, Box<dyn std::error::Error>> {
+    match store_override {
+        Some("local") => Ok("store: local"),
+        Some("omit") => Ok(""),
+        Some(other) => Err(format!(
+            "GRID_XTASK_SESSION_AFFINITY_STORE must be local or omit, got {other:?}"
+        )
+        .into()),
+        None if gateway_image == DEFAULT_GATEWAY_IMAGE => Ok(""),
+        None => Err(format!(
+            "Praxis image {gateway_image:?} differs from the combined-site topology default; set GRID_XTASK_SESSION_AFFINITY_STORE=local or omit before creating clusters"
+        )
+        .into()),
+    }
+}
+
+/// Require source-matched Grid images for Full-mode policy qualification.
+fn require_full_mode_image_overrides(mode: DemoMode) -> Result<(), Box<dyn std::error::Error>> {
+    let operator = std::env::var("GRID_XTASK_OPERATOR_IMAGE").ok();
+    let overlay_sync = std::env::var("GRID_XTASK_OVERLAY_SYNC_IMAGE").ok();
+    let grid_gateway = std::env::var("GRID_XTASK_GRID_GATEWAY_IMAGE").ok();
+    validate_full_mode_image_overrides(
+        mode,
+        operator.as_deref(),
+        overlay_sync.as_deref(),
+        grid_gateway.as_deref(),
+    )
+    .map_err(Into::into)
+}
+
+/// Validate the explicit source-image contract without reading process state.
+fn validate_full_mode_image_overrides(
+    mode: DemoMode,
+    operator: Option<&str>,
+    overlay_sync: Option<&str>,
+    grid_gateway: Option<&str>,
+) -> Result<(), String> {
+    if mode != DemoMode::Full {
+        return Ok(());
+    }
+    let missing: Vec<_> = [
+        ("GRID_XTASK_OPERATOR_IMAGE", operator),
+        ("GRID_XTASK_OVERLAY_SYNC_IMAGE", overlay_sync),
+        ("GRID_XTASK_GRID_GATEWAY_IMAGE", grid_gateway),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.filter(|image| !image.trim().is_empty()).is_none().then_some(name))
+    .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "combined-site Full requires source-matched Grid images; set {} before creating clusters",
+        missing.join(", ")
+    ))
 }
 
 /// Materialize the Forge configuration with image overrides and external provider integration.
@@ -6889,6 +6995,8 @@ fn prepare_setup(
     }
 
     let root = super::demo_root(forge_config);
+    require_full_mode_image_overrides(qualification_mode())?;
+    let session_affinity_store_line = configured_session_affinity_store_line()?;
     eprintln!("Forge config: {}", forge_config.display());
     eprintln!("Demo root:    {}", root.display());
     let resolved_config = materialize_config(
@@ -6911,6 +7019,7 @@ fn prepare_setup(
         resolved_config,
         forge_state_dir,
         forge_bin,
+        session_affinity_store_line,
         external_provider: ext_descriptor,
         external_provider_site: ext_site,
         external_key_file: ext_key_file,
@@ -7359,7 +7468,7 @@ fn deploy_setup(context: &CombinedSiteContext) -> Result<OverlayState, Box<dyn s
     }
     eprintln!("  [OK] Provider gateways deployed");
 
-    materialize_consumer_config(&context.demo_root)?;
+    materialize_consumer_config(&context.demo_root, context.session_affinity_store_line)?;
     eprintln!("  [OK] Consumer configs materialized with NodePort provider endpoints");
 
     eprintln!();
@@ -9995,6 +10104,51 @@ mod tests {
     }
 
     #[test]
+    fn full_mode_requires_every_source_matched_grid_image() {
+        assert!(validate_full_mode_image_overrides(DemoMode::Quick, None, None, None).is_ok());
+        assert!(
+            validate_full_mode_image_overrides(
+                DemoMode::Full,
+                Some("grid-operator:test"),
+                Some("grid-overlay-sync:test"),
+                Some("grid-gateway:test"),
+            )
+            .is_ok()
+        );
+
+        let error =
+            validate_full_mode_image_overrides(DemoMode::Full, Some("grid-operator:test"), None, Some("")).unwrap_err();
+        assert!(error.contains("GRID_XTASK_OVERLAY_SYNC_IMAGE"));
+        assert!(error.contains("GRID_XTASK_GRID_GATEWAY_IMAGE"));
+        assert!(error.contains("before creating clusters"));
+    }
+
+    #[test]
+    fn ci_builds_and_passes_the_combined_site_grid_gateway_image() {
+        let workflow = include_str!("../../../../.github/workflows/triggered-integration-test.yaml");
+
+        assert!(workflow.contains(
+            "if: env.QUALIFICATION == 'combined-site' || (env.QUALIFICATION == 'llmd-pool-metrics' && env.MODE == 'full') || env.QUALIFICATION == 'operator-routing'"
+        ));
+        assert!(workflow.contains(
+            "            combined-site)\n              GRID_XTASK_GRID_GATEWAY_IMAGE=\"${GRID_GATEWAY_IMAGE}\""
+        ));
+        assert!(
+            workflow.contains("| Embedded Grid Gateway | \\`grid-gateway:${TAG}\\` (built from tested Grid SHA) |")
+        );
+    }
+
+    #[test]
+    fn embedded_gateway_image_loading_respects_kind_and_registry_boundaries() {
+        assert_eq!(should_load_embedded_gateway_image("Never", true), Ok(true));
+        assert_eq!(should_load_embedded_gateway_image("IfNotPresent", true), Ok(true));
+        assert_eq!(should_load_embedded_gateway_image("IfNotPresent", false), Ok(false));
+        assert_eq!(should_load_embedded_gateway_image("Always", true), Ok(false));
+        assert!(should_load_embedded_gateway_image("Never", false).is_err());
+        assert!(should_load_embedded_gateway_image("Sometimes", true).is_err());
+    }
+
+    #[test]
     fn embedded_grid_site_route_ref_allows_operator_serving_config_publication() {
         let endpoint = serde_json::json!({
             "cluster": "vcr-central-provider",
@@ -11476,7 +11630,7 @@ spec:
     }
 
     #[test]
-    fn consumer_config_uses_run_specific_nodeport_endpoints() {
+    fn consumer_config_follows_the_selected_image_contract() -> Result<(), Box<dyn std::error::Error>> {
         let template = include_str!("../../../../tests/e2e/topologies/grid-combined-site/configs/consumer/praxis.yaml");
         let endpoints = BTreeMap::from([
             ("west", "172.24.0.2:30443".to_owned()),
@@ -11484,36 +11638,105 @@ spec:
             ("east", "172.24.0.4:30445".to_owned()),
         ]);
 
-        let rendered =
-            render_consumer_config(template, "central", &endpoints).unwrap_or_else(|_| std::process::abort());
+        let default_rendered = render_consumer_config(
+            template,
+            "central",
+            &endpoints,
+            session_affinity_store_line(DEFAULT_GATEWAY_IMAGE, None)?,
+        )?;
+        let local_rendered = render_consumer_config(
+            template,
+            "central",
+            &endpoints,
+            session_affinity_store_line("praxis-ai:regional-policy-e2e", Some("local"))?,
+        )?;
 
         assert!(
-            rendered.contains("value: \"central\""),
+            default_rendered.contains("value: \"central\""),
             "the rendered consumer config must carry the selected local-site header"
         );
         assert!(
-            rendered.contains("local_site: \"central\""),
+            default_rendered.contains("local_site: \"central\""),
             "the rendered consumer config must identify central as its local site"
         );
         assert!(
-            rendered.contains("store: local"),
-            "enabled session affinity must explicitly select the supported local store"
+            !default_rendered.contains("store: local"),
+            "the published default image rejects an explicit session-affinity store"
+        );
+        assert!(
+            local_rendered.contains("store: local"),
+            "the local image contract must render the explicit local session-affinity store"
         );
         for (site, endpoint) in &endpoints {
             assert!(
-                rendered.contains(endpoint),
+                default_rendered.contains(endpoint),
                 "the rendered consumer config is missing the {site} provider endpoint {endpoint}"
             );
         }
         assert!(
-            !rendered.contains("PLACEHOLDER"),
+            !default_rendered.contains("PLACEHOLDER"),
             "the rendered consumer config must not retain a generic placeholder"
         );
         assert!(
-            !rendered.contains("_PROVIDER_ENDPOINT"),
+            !default_rendered.contains("_PROVIDER_ENDPOINT"),
             "the rendered consumer config must replace every provider endpoint token"
         );
-        let _parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap_or_else(|_| std::process::abort());
+
+        let default_config: serde_yaml::Value = serde_yaml::from_str(&default_rendered)?;
+        let local_config: serde_yaml::Value = serde_yaml::from_str(&local_rendered)?;
+        let default_affinity = session_affinity_config(&default_config)?;
+        let local_affinity = session_affinity_config(&local_config)?;
+        assert_eq!(
+            default_affinity.get("enabled").and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "regional-policy session tests require session affinity to remain enabled"
+        );
+        assert!(
+            default_affinity.get("store").is_none(),
+            "the CI image contract must omit the store field"
+        );
+        assert_eq!(
+            local_affinity.get("store").and_then(serde_yaml::Value::as_str),
+            Some("local"),
+            "the local image contract must select the local store"
+        );
+
+        assert_eq!(session_affinity_store_line(DEFAULT_GATEWAY_IMAGE, None)?, "");
+        assert_eq!(
+            session_affinity_store_line("praxis-ai:regional-policy-e2e", Some("omit"))?,
+            "",
+            "an explicit omit override supports an image with the legacy contract"
+        );
+        let missing_contract = session_affinity_store_line("praxis-ai:regional-policy-e2e", None).unwrap_err();
+        assert!(
+            missing_contract
+                .to_string()
+                .contains("GRID_XTASK_SESSION_AFFINITY_STORE=local or omit"),
+            "a non-default image must fail before clusters are created unless its contract is declared"
+        );
+        let invalid_contract = session_affinity_store_line(DEFAULT_GATEWAY_IMAGE, Some("memory")).unwrap_err();
+        assert!(
+            invalid_contract.to_string().contains("must be local or omit"),
+            "an unsupported contract selection must fail closed"
+        );
+        Ok(())
+    }
+
+    /// Return the intelligent-route session-affinity configuration from a rendered consumer config.
+    fn session_affinity_config(config: &serde_yaml::Value) -> Result<&serde_yaml::Value, Box<dyn std::error::Error>> {
+        config
+            .get("filter_chains")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|chains| chains.first())
+            .and_then(|chain| chain.get("filters"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|filters| {
+                filters.iter().find(|filter| {
+                    filter.get("filter").and_then(serde_yaml::Value::as_str) == Some("intelligent_route")
+                })
+            })
+            .and_then(|route| route.get("session_affinity"))
+            .ok_or_else(|| "consumer config must configure intelligent-route session affinity".into())
     }
 
     #[test]
