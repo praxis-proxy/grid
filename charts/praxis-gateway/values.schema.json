@@ -466,9 +466,26 @@
                   "enum": [
                     "",
                     "none",
-                    "api-key"
+                    "api-key",
+                    "client-certificate"
                   ],
-                  "description": "Caller authentication, required for a render consumer. api-key needs an image that registers identity/api-key; provider role rejects it because providers authenticate peers by Grid identity."
+                  "description": "Caller authentication, required for a render consumer. api-key needs an image that registers identity/api-key; client-certificate requires a client certificate from a separate caller CA; provider role rejects both because providers authenticate peers by Grid identity."
+                },
+                "clientCertificate": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "client-certificate mode: the CA whose certificates the listener admits.",
+                  "properties": {
+                    "caSecretName": {
+                      "type": "string"
+                    },
+                    "caKey": {
+                      "type": "string"
+                    },
+                    "mountPath": {
+                      "type": "string"
+                    }
+                  }
                 },
                 "allowUnauthenticatedExposure": {
                   "type": "boolean",

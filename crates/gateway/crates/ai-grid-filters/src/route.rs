@@ -1472,7 +1472,7 @@ impl Narrow for Sticky<'_> {
     }
 }
 
-/// Most sites with room one request weighs. Past it, the rest wait for a later snapshot order.
+/// Maximum number of eligible sites weighed for one request.
 const MAX_SITES: usize = 64;
 
 /// Bounds of either site's share when two sites with room are picked between.
@@ -1481,7 +1481,7 @@ const TWO_SITE_SHARE: (f64, f64) = (0.1, 0.9);
 /// A candidate with its decision counters.
 type Site<'snap> = (&'snap RouteCandidate, &'snap SiteDecisions, f64);
 
-/// Up to [`MAX_SITES`] sites, the first `len` filled.
+/// Up to [`MAX_SITES`] candidates that pass the filters before selection.
 struct Sites<'snap> {
     /// The sites, filled from the front.
     slots: [Option<Site<'snap>>; MAX_SITES],
@@ -1490,7 +1490,7 @@ struct Sites<'snap> {
 }
 
 impl<'snap> Sites<'snap> {
-    /// The first [`MAX_SITES`] of `sites`, warning once when more are offered.
+    /// The first [`MAX_SITES`] of `sites`, warning once when more pass its filters.
     fn gather(sites: impl Iterator<Item = Site<'snap>>) -> Self {
         let mut gathered = Self {
             slots: [None; MAX_SITES],
@@ -1548,27 +1548,38 @@ pub(crate) fn select_spread<'snap>(
     let matches = matches.filter(move |(candidate, ..)| candidate.selection_group == selection_group);
     let (front, front_score, front_decisions) = matches.clone().next()?;
     let site = |(candidate, score, decisions): Scored<'snap>| (candidate, decisions, score);
-    let healthy = Sites::gather(matches.filter(|(_, score, _)| !score.is_nan()).map(site));
-    if healthy.len == 0 {
+    let healthy = matches.clone().filter(|(_, score, _)| !score.is_nan());
+    let (healthy_count, live_count, live_unmeasured_remote) = healthy.clone().fold(
+        (0_usize, 0_usize, true),
+        |(healthy_count, live_count, live_unmeasured_remote), (candidate, ..)| {
+            if candidate.silent {
+                (healthy_count.saturating_add(1), live_count, live_unmeasured_remote)
+            } else {
+                (
+                    healthy_count.saturating_add(1),
+                    live_count.saturating_add(1),
+                    live_unmeasured_remote && !candidate.publishes_load && *candidate.site != *snapshot.local_site,
+                )
+            }
+        },
+    );
+    if healthy_count == 0 {
         // Demotion scores a candidate NaN: every healthy site is gone, so try the front one.
         return Some(Pick::new((front, front_decisions, front_score), true));
     }
     // A silent site takes nothing while a live one can; when all are silent they take it, and the
     // pick counts as a fallback. So does a pick of a peer that publishes no load while every site
     // that does is silent: from here it cannot be told from one that cannot be scraped.
-    let live = Sites::gather(healthy.iter().filter(|(candidate, ..)| !candidate.silent));
-    let all_silent = live.len == 0
-        || (live.len < healthy.len
-            && live
-                .iter()
-                .all(|(candidate, ..)| !candidate.publishes_load && *candidate.site != *snapshot.local_site));
-    let healthy = if live.len > 0 { live } else { healthy };
+    let all_silent = live_count == 0 || (live_count < healthy_count && live_unmeasured_remote);
+    let sites = healthy
+        .map(site)
+        .filter(move |(candidate, ..)| live_count == 0 || !candidate.silent);
     let room = Sites::gather(
-        healthy
-            .iter()
+        sites
+            .clone()
             .filter(|(candidate, ..)| has_room(candidate) && candidate.backlog != Some(true)),
     );
-    let eligible = if room.len > 0 { room } else { overflow(&healthy) };
+    let eligible = if room.len > 0 { room } else { overflow(sites) };
     let spread = eligible.iter().all(|(candidate, ..)| has_room(candidate));
     let kept = narrowed(&eligible, narrow);
     let pressure_known = kept.iter().all(|(candidate, ..)| candidate.rho.is_some());
@@ -1582,15 +1593,15 @@ pub(crate) fn select_spread<'snap>(
 }
 
 /// Keep queued but unsaturated sites ahead of saturated sites, then retain the not-full fallback.
-fn overflow<'snap>(healthy: &Sites<'snap>) -> Sites<'snap> {
-    let available = Sites::gather(healthy.iter().filter(|(candidate, ..)| has_room(candidate)));
+fn overflow<'snap>(healthy: impl Iterator<Item = Site<'snap>> + Clone) -> Sites<'snap> {
+    let available = Sites::gather(healthy.clone().filter(|(candidate, ..)| has_room(candidate)));
     if available.len > 0 {
         return available;
     }
     // A candidate whose site publishes no load is never the overflow an unmeasured site takes.
     let open = Sites::gather(
         healthy
-            .iter()
+            .clone()
             .filter(|(candidate, ..)| candidate.full != Some(true) && candidate.publishes_load),
     );
     if open.len > 0 {
@@ -1598,11 +1609,11 @@ fn overflow<'snap>(healthy: &Sites<'snap>) -> Sites<'snap> {
     }
     // A full site may publish held work but no queue, tying a no-load site's unmeasured score, so
     // the last resort keeps to the sites that publish load while any remain.
-    let publishing = Sites::gather(healthy.iter().filter(|(candidate, ..)| candidate.publishes_load));
+    let publishing = Sites::gather(healthy.clone().filter(|(candidate, ..)| candidate.publishes_load));
     if publishing.len > 0 {
         publishing
     } else {
-        Sites::gather(healthy.iter())
+        Sites::gather(healthy)
     }
 }
 
@@ -1770,13 +1781,13 @@ fn random_seed() -> usize {
     usize::try_from(hashed).unwrap_or_else(|_| usize::try_from(hashed >> 32).unwrap_or(0))
 }
 
-/// Log once that a model has more sites than one request weighs.
+/// Log once when a selection tier exceeds the fixed request window.
 fn warn_past_max_sites() {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         tracing::warn!(
             max = MAX_SITES,
-            "grid_site_route: more sites than one request weighs; the rest wait for a later order"
+            "grid_site_route: more eligible sites than one request weighs; later candidates are skipped"
         );
     });
 }
@@ -1953,6 +1964,102 @@ pub(crate) mod tests {
     }
 
     const OPEN: AdmissionState = AdmissionState::NewAndExisting;
+
+    /// A `llama` snapshot with room only at the listed positions.
+    fn selection_window_snapshot(count: usize, room: &[usize]) -> RouteSnapshot {
+        let mut candidates = Vec::with_capacity(count);
+        for index in 0..count {
+            let site = format!("site-{index}");
+            let cluster = format!("pool-{index}");
+            let mut candidate = one("llama", &site, &cluster, OPEN)
+                .pop()
+                .unwrap_or_else(|| std::process::abort());
+            let has_room = room.contains(&index);
+            candidate.rho = Some(if has_room { 0.5 } else { 1.0 });
+            candidate.backlog = Some(!has_room);
+            candidate.full = Some(!has_room);
+            candidates.push(candidate);
+        }
+        RouteSnapshot::from_static(candidates, Arc::from("hub"))
+    }
+
+    /// A production-ranked snapshot with 64 full candidates before one candidate with room.
+    fn full_sites_before_room_snapshot() -> RouteSnapshot {
+        let store = grid_signals::LoadStore::new(Duration::from_secs(60));
+        let mut candidates = Vec::with_capacity(65);
+        for index in 0..65 {
+            let site = format!("site-{index}");
+            let cluster = format!("pool-{index}");
+            candidates.extend(one("llama", &site, &cluster, OPEN));
+            publish_running(&store, &site, &cluster, 100.0, 1_000);
+        }
+        let availability = AvailabilitySettings {
+            smoothing: 1.0,
+            ceiling_floor: 1.0,
+            full_after_ms: 0,
+            room_after_ms: 0,
+            ..AvailabilitySettings::default()
+        };
+        let mut learned = Learned::default();
+        let mut inputs = Inputs {
+            signals: &store,
+            now_ms: 1_000,
+            window_ms: 1_500,
+            horizon_ms: 1_500,
+            availability: &availability,
+            learned: &mut learned,
+        };
+        RouteSnapshot::from_store(candidates.clone(), Arc::from("hub"), &mut inputs);
+        for index in 0..65 {
+            let site = format!("site-{index}");
+            let cluster = format!("pool-{index}");
+            let held = if index < 64 { 10.0 } else { 0.0 };
+            let running = if index < 64 { 100.0 } else { 50.0 };
+            publish_running(&store, &site, &cluster, running, 2_000);
+            if held > 0.0 {
+                let labels = format!(r#"grid_site="{site}",grid_provider="{cluster}""#);
+                store.ingest_at(
+                    &format!("llm_d_epp_flow_control_queue_size{{{labels}}} {held} 2000"),
+                    2_000,
+                    2_000,
+                    &site,
+                );
+            }
+        }
+        inputs.now_ms = 2_000;
+        RouteSnapshot::from_store(candidates.clone(), Arc::from("hub"), &mut inputs);
+        for index in 0..65 {
+            if index < 64 {
+                let site = format!("site-{index}");
+                let cluster = format!("pool-{index}");
+                publish_running(&store, &site, &cluster, 100.0, 4_000);
+                let labels = format!(r#"grid_site="{site}",grid_provider="{cluster}""#);
+                store.ingest_at(
+                    &format!("llm_d_epp_flow_control_queue_size{{{labels}}} 10 4000"),
+                    4_000,
+                    4_000,
+                    &site,
+                );
+            } else {
+                publish_running(&store, "site-64", "pool-64", 50.0, 4_000);
+            }
+        }
+        inputs.now_ms = 4_000;
+        RouteSnapshot::from_store(candidates, Arc::from("hub"), &mut inputs)
+    }
+
+    /// The selected site for `turn` in a `llama` snapshot.
+    fn selected_site(snapshot: &RouteSnapshot, turn: usize, routable: impl Fn(&RouteCandidate) -> bool) -> String {
+        select_spread(
+            snapshot,
+            CapabilityKind::InferenceModel,
+            "llama",
+            turn,
+            routable,
+            &KeepAll,
+        )
+        .map_or_else(|| std::process::abort(), |pick| pick.candidate.site.to_string())
+    }
 
     #[test]
     fn a_conversation_stays_on_the_site_holding_its_prompt() {
@@ -3165,6 +3272,161 @@ pub(crate) mod tests {
         let taken = shares(&snapshot, 300, &Only { all: true });
         assert_eq!(taken.get("c"), None, "a full site is never added back");
         assert!(taken.contains_key("a") && taken.contains_key("b"), "{taken:?}");
+    }
+
+    #[test]
+    fn a_room_site_after_the_initial_window_is_selected() {
+        let snapshot = selection_window_snapshot(65, &[64]);
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_production_ranked_snapshot_keeps_a_later_room_site_eligible() {
+        let snapshot = full_sites_before_room_snapshot();
+        assert_eq!(snapshot.candidates.len(), 65);
+        for (index, candidate) in snapshot.candidates.iter().enumerate() {
+            assert_eq!(candidate.site.as_ref(), format!("site-{index}"));
+        }
+        assert!(snapshot.candidates[..64].iter().all(|candidate| {
+            candidate.full == Some(true)
+                && candidate.backlog == Some(true)
+                && candidate.rho.is_some_and(|rho| rho >= 1.0)
+        }));
+        assert!(snapshot.candidates[64].full != Some(true));
+        assert!(
+            snapshot.candidates[64].rho.is_some_and(|rho| rho < 1.0),
+            "last candidate should have room: {:?}",
+            snapshot.candidates[64]
+        );
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn room_candidates_at_the_window_boundaries_are_not_hidden() {
+        for (count, room_position) in [(64, 63), (65, 64), (130, 0), (130, 63), (130, 64), (130, 129)] {
+            let snapshot = selection_window_snapshot(count, &[room_position]);
+            assert_eq!(
+                selected_site(&snapshot, 0, |_| true),
+                format!("site-{room_position}"),
+                "count={count}, room_position={room_position}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_site_excluded_by_admission_or_region_does_not_join_the_window() {
+        let mut existing_only = selection_window_snapshot(65, &[64]);
+        existing_only.candidates[64].admission_state = AdmissionState::ExistingOnly;
+        let after_admission = selected_site(&existing_only, 0, |_| true);
+        assert_ne!(
+            after_admission, "site-64",
+            "ExistingOnly providers cannot enter the new-work room set"
+        );
+
+        let mut region_excluded = selection_window_snapshot(65, &[64]);
+        region_excluded.candidates[64].sovereignty_zone = Some(Arc::from("outside"));
+        let after_region = selected_site(&region_excluded, 0, |candidate| {
+            candidate.sovereignty_zone.as_deref() != Some("outside")
+        });
+        assert_ne!(after_region, "site-64", "regional policy is applied before the window");
+    }
+
+    #[test]
+    fn a_later_selection_group_does_not_displace_a_room_candidate_in_the_preferred_group() {
+        let mut snapshot = selection_window_snapshot(66, &[64, 65]);
+        snapshot.candidates[65].selection_group = 1;
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_late_open_overflow_site_is_considered_after_the_room_tier_is_empty() {
+        let mut snapshot = selection_window_snapshot(65, &[]);
+        snapshot.candidates[64].full = Some(false);
+        let selected = selected_site(&snapshot, 0, |_| true);
+        assert_eq!(selected, "site-64");
+    }
+
+    #[test]
+    fn a_late_backlogged_site_with_room_precedes_full_sites() {
+        let mut snapshot = selection_window_snapshot(65, &[]);
+        snapshot.candidates[64].full = Some(false);
+        snapshot.candidates[64].rho = Some(0.5);
+        assert_eq!(snapshot.candidates[64].backlog, Some(true));
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_late_publishing_site_keeps_the_last_resort_from_nonpublishing_sites() {
+        let mut snapshot = selection_window_snapshot(65, &[]);
+        for candidate in snapshot.candidates.iter_mut().take(64) {
+            candidate.publishes_load = false;
+        }
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_room_site_in_a_later_group_cannot_bypass_the_selected_group() {
+        let mut snapshot = selection_window_snapshot(65, &[64]);
+        snapshot.candidates[64].selection_group = 1;
+        assert_ne!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn an_all_full_candidate_set_still_routes_through_its_existing_fallback() {
+        let snapshot = selection_window_snapshot(130, &[]);
+        let selected = selected_site(&snapshot, 0, |_| true);
+        let selected = snapshot
+            .candidates
+            .iter()
+            .find(|candidate| candidate.site.as_ref() == selected.as_str())
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            selected.full == Some(true),
+            "a full fallback remains eligible only as a last resort"
+        );
+        assert!(!has_room(selected), "the fallback candidate has no preferred room");
+    }
+
+    #[test]
+    fn silence_filtering_does_not_hide_a_later_live_site_with_room() {
+        let mut snapshot = selection_window_snapshot(65, &[64]);
+        for candidate in snapshot.candidates.iter_mut().take(64) {
+            candidate.silent = true;
+        }
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn health_filtering_does_not_hide_a_later_healthy_site_with_room() {
+        let snapshot = selection_window_snapshot(65, &[64]);
+        let down: BTreeSet<_> = snapshot
+            .candidates
+            .iter()
+            .take(64)
+            .map(|candidate| Arc::clone(&candidate.cluster))
+            .collect();
+        let snapshot = snapshot.demote(&down);
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn affinity_cannot_restore_a_full_site_outside_the_room_set() {
+        let filter = filter(selection_window_snapshot(65, &[64]), steady());
+        let keys = PrefixKeys::from_keys((0..40).collect());
+        filter.affinity.index.confirm(&keys, &Arc::from("pool-0"));
+        let snapshot = filter.snapshot.load();
+        let pick = filter
+            .choose(
+                &snapshot,
+                "llama",
+                Scope {
+                    keys: Some(&keys),
+                    fence: None,
+                },
+                None,
+            )
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(pick.candidate.site.as_ref(), "site-64");
     }
 
     #[test]

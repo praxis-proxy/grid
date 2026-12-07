@@ -27,6 +27,7 @@ env:
   # schema, which the pinned Helm v3.17.3 cannot load. v0.8.2 is the last
   # release using the command/hooks schema Helm 3.17 supports.
   HELM_UNITTEST_VERSION: v0.8.2
+  HELM_UNITTEST_SHA256: 56ab3091e6fa52a7c92ee951def9bed957f295d9ce98483aed404e748d7b3a94
   HELM_SHA256: ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd
   # The charts' documented floor (Helm >= 3.12).
   HELM_FLOOR_VERSION: v3.12.3
@@ -118,9 +119,15 @@ jobs:
           HELM: ${{ matrix.helm }}
         run: |
           if [[ "${HELM}" == v3.* ]]; then
-            helm plugin install https://github.com/helm-unittest/helm-unittest --version "${HELM_UNITTEST_VERSION}"
+            # The upstream installer downloads its checksum without HTTP error checks or retries.
+            plugin_dir="$(helm env HELM_PLUGINS)/unittest"
+            curl -fsSL --retry 3 --retry-all-errors --max-time 120 -o /tmp/unittest.tgz \
+              "https://github.com/helm-unittest/helm-unittest/releases/download/${HELM_UNITTEST_VERSION}/helm-unittest-linux-amd64-${HELM_UNITTEST_VERSION#v}.tgz"
+            echo "${HELM_UNITTEST_SHA256}  /tmp/unittest.tgz" | sha256sum -c
+            mkdir -p "$plugin_dir"
+            tar xzf /tmp/unittest.tgz -C "$plugin_dir"
           else
-            curl -fsSL -o /tmp/unittest.tgz \
+            curl -fsSL --retry 3 --retry-all-errors --max-time 120 -o /tmp/unittest.tgz \
               "https://github.com/helm-unittest/helm-unittest/releases/download/v${HELM4_UNITTEST_VERSION}/unittest-${HELM4_UNITTEST_VERSION}.tgz"
             echo "${HELM4_UNITTEST_SHA256}  /tmp/unittest.tgz" | sha256sum -c
             helm plugin install /tmp/unittest.tgz --verify=false

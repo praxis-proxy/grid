@@ -355,7 +355,8 @@ operator expects.
 | `praxisConfig.render.provider.allowedPathPrefixes` | list | `/v1/conversations/` | Safe path prefixes forwarded by the operator-managed `grid_provider` filter. The default permits tagged Conversation follow-up paths after the exact Conversation creation path; the standalone provider router remains exact-path only. |
 | `grid.networkName` | string | `""` | GridNetwork name for overlay-sidecar scope validation. Required when the sidecar is on. |
 | `grid.siteName` | string | `""` | This gateway's site name. Required for render and when the overlay sidecar is on. A consumer scores locality with it; a provider returns it in `X-Grid-Provider-Site`. |
-| `praxisConfig.render.auth.mode` | string | **required** for a render consumer | `api-key` validates a consumer caller's key and needs an image that registers `identity/api-key` (praxis-policy 0.4 or later); provider role rejects it because providers authenticate peers by Grid identity. The render refuses it on the legacy `ai:0.4.0` image (by effective reference; a digest pin of that same image is not detected). `none` renders no policy filter, for use only behind an authenticating front. |
+| `praxisConfig.render.auth.mode` | string | **required** for a render consumer | `api-key` validates a consumer caller's key and needs an image that registers `identity/api-key` (praxis-policy 0.4 or later); provider role rejects it because providers authenticate peers by Grid identity. The render refuses it on the legacy `ai:0.4.0` image (by effective reference; a digest pin of that same image is not detected). `client-certificate` makes the listener require a client certificate from the caller CA in `auth.clientCertificate.caSecretName`; it needs `listenerTls.secretName` and `image.flavor: grid-gateway`. `none` renders no policy filter, for use only behind an authenticating front. |
+| `praxisConfig.render.auth.clientCertificate.caSecretName` | string | `""` | With `auth.mode: client-certificate`, the Secret holding the CA that signs callers; every certificate it signs is admitted, so give callers a CA of their own. It is mounted at `clientCertificate.mountPath` (default `/etc/praxis/client-ca`) from key `clientCertificate.caKey` (default `ca.crt`). Required in that mode and refused in any other. It must not be the Grid CA: that CA identifies sites to each other. The render refuses `gridIdentity.tlsSecretName` and `gridIdentity.caSecretName` here, but it compares Secret names only, so a Secret under another name that holds the Grid CA passes. Make sure the bundle is a different CA. |
 | `praxisConfig.render.auth.allowUnauthenticatedExposure` | bool | `false` | With `none`, allow a LoadBalancer or NodePort Service. Without it the render fails. The guard sees only this chart's Service, not `oc expose`, another Service selecting the pod labels, an HTTPRoute, or a hand-made Service with `service.enabled=false`. Use `networkPolicy` for those. |
 | `praxisConfig.render.auth.stripAuthorization` | bool | `true` | Remove the caller's `Authorization` before routing, in either mode. Forwarded grid hops authenticate by mTLS identity. `false` forwards the caller's key or bearer to every backend and cross-site peer, so use it only when the backend validates that same credential. |
 | `praxisConfig.render.auth.validateUrl` | string | **required** for `api-key` | https validate endpoint. |
@@ -434,6 +435,8 @@ The metrics listener serves the Praxis registry, including the grid gateway's ow
 | `grid_metrics_auth_in_flight` | | Kubernetes TokenReview and SubjectAccessReview requests currently running for scrapes. |
 | `grid_route_decisions_total` | `site`, `cluster`, `reason` | Requests `grid_site_route` decided. `site` and `cluster` come from the serving config, and both are empty for a refusal. No label comes from the request. |
 | `grid_route_candidate_info` | `site`, `cluster`, `model` | 1 while `grid_site_route` lists the model as a candidate at that site's cluster, 0 once it no longer does. Join a per-site series with `* on (site, cluster) group_right() (grid_route_candidate_info == 1)`, one row per model; this chart's ServiceMonitor renames `cluster` to `backend`, so join on `site` and `backend` behind it. |
+| `grid_route_series_withheld` | | Site pairs and candidate models past the series cap in the current snapshot; they still route. Non-zero means dashboards miss them until the gateway restarts; alert while non-zero. |
+| `grid_route_series_withheld_total` | | Distinct pairs and models first seen past the series cap; each key counted once. The tracking set is bounded at 2048 keys each; once full, new withheld keys are not counted, so the counter may undercount under extreme churn. The gauge remains accurate. Alert on increase. |
 | `grid_route_site_score` | `site`, `cluster` | The queue depth the last route order used for each candidate, lower first. `inf` when unmeasured, `NaN` when excluded or demoted, or when the pair left the topology. |
 | `grid_route_site_score_unavailable` | `site`, `cluster`, `reason` | One-hot reason an otherwise routable load-publishing site has no queue score: `absent`, `stale`, or `unreadable`. Metric names are not labels. |
 
@@ -606,6 +609,14 @@ patches its reserved volumes, the delegated Praxis config volume source, the
 named container's mounts, and rollout annotations. It preserves other
 Deployment fields and Helm resources.
 
+The opt-in and rollout annotations use the `grid.praxis.fast` domain, the
+same as the CRD group. The operator still reads the earlier
+`grid.praxis-proxy.io` keys as an alias, so a Deployment rendered by an older
+chart keeps its delegation, and its next rollout replaces the operator's own
+`grid.praxis-proxy.io` annotations with `grid.praxis.fast` ones. An operator
+older than v0.4.0 reads only the `grid.praxis-proxy.io` keys, so upgrade the
+operator before this chart.
+
 The operator's own charts grant no unrestricted Deployment access; certificate
 rotation retains a grant on the named gateway Deployment. With
 `mountReconciliation.enabled`, this chart renders a Role and RoleBinding in
@@ -630,18 +641,26 @@ create the grant separately with `mountReconciliation.rbac.create: false`.
 The grant stays as long as `mountReconciliation.enabled` is set here, even
 after the `GridNetwork` stops delegating.
 
+Upgrading from v0.3.x to v0.4.0 with delegation enabled: upgrade the
+operator first. It reads the previous `grid.praxis-proxy.io` annotations
+as an alias, so delegation continues through the gap. Then upgrade this
+chart; set `mountReconciliation.operator.namespace` if the release left it
+unset (it no longer defaults). The chart upgrade creates the specific Role
+that lets the operator patch this gateway, ending any
+`mountReconciliationStatus[].reason: DeploymentForbidden` from the gap.
+
 Upgrading from v0.2.0 with delegation enabled: the v0.2.0 operator charts
 granted every Deployment in their resource namespaces, and that rule is
-gone. Upgrade this chart first, so the Role exists, then the operator. Set
-`mountReconciliation.operator.namespace` on that upgrade: it no longer
-defaults, so a release that left it unset fails to render until it names the
-namespace the operator runs in. Out
-of order, the operator reports
-`mountReconciliationStatus[].reason: DeploymentForbidden`, patches nothing,
+gone. Either upgrade order leaves a short gap: operator first means
+`DeploymentForbidden` until the chart creates the Role; chart first means
+the old operator cannot read the new `grid.praxis.fast` annotations until
+it is upgraded. Either way, during the gap the operator patches nothing,
 retains the previous populated routing overlay, and cannot publish new
-populated routes to this gateway until the Role exists. If the last provider
-disappears, the operator still publishes an empty authoritative overlay before
-mount reconciliation, so watched routes stop selecting providers.
+populated routes to this gateway. Set
+`mountReconciliation.operator.namespace` on the chart upgrade; it no
+longer defaults. If the last provider disappears, the operator still
+publishes an empty authoritative overlay before mount reconciliation, so
+watched routes stop selecting providers.
 
 Configure the gateway chart to mount the operator-generated Praxis config.
 Keep the old Helm mounts during the first phase, then release them only after
