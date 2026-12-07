@@ -1878,33 +1878,87 @@ fn strip_csi_sgr(value: &str) -> String {
     output
 }
 
+/// Result of evaluating one regional-policy routing attempt.
+#[derive(Debug, Eq, PartialEq)]
+enum RegionalRouteAttempt {
+    /// The successful response carries the expected trusted attribution.
+    Matched(String),
+    /// The response is not successful yet and may reflect data-plane convergence.
+    Retry(String),
+    /// A successful response escaped the expected policy boundary.
+    PolicyViolation(String),
+}
+
+/// Classify one successful AI-consumer response by its trusted attribution.
+fn classify_ai_route_attempt(response: &super::InferenceResponse, expected_site: &str) -> RegionalRouteAttempt {
+    let observation = format!(
+        "provider_gateway={}, attribution={}",
+        response.provider_gateway, response.demo_attribution
+    );
+    if response.provider_gateway.contains(expected_site) && response.demo_attribution.contains(expected_site) {
+        RegionalRouteAttempt::Matched(observation)
+    } else {
+        RegionalRouteAttempt::PolicyViolation(observation)
+    }
+}
+
+/// Classify one embedded-consumer response by status and trusted provider attribution.
+fn classify_site_policy_route_attempt(response: &SiteRouteResponse, expected_site: &str) -> RegionalRouteAttempt {
+    let observation = format!(
+        "status={}, site={:?}, provider={:?}, backend={:?}",
+        response.status, response.site, response.provider_site, response.backend
+    );
+    if response.status == 200 && response.provider_site.as_deref() == Some(expected_site) {
+        RegionalRouteAttempt::Matched(observation)
+    } else if response.status == 200 {
+        RegionalRouteAttempt::PolicyViolation(observation)
+    } else {
+        RegionalRouteAttempt::Retry(observation)
+    }
+}
+
+/// Wait for an expected regional route while treating a successful escape as terminal.
+fn wait_for_regional_route(
+    consumer: &str,
+    expected_site: &str,
+    phase: &str,
+    timeout: Duration,
+    retry_interval: Duration,
+    mut attempt: impl FnMut() -> Result<RegionalRouteAttempt, Box<dyn std::error::Error>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = String::from("no response");
+    while Instant::now() < deadline {
+        match attempt() {
+            Ok(RegionalRouteAttempt::Matched(observation)) => return Ok(observation),
+            Ok(RegionalRouteAttempt::PolicyViolation(observation)) => {
+                return Err(format!(
+                    "{consumer} selected an excluded site for {phase}; expected {expected_site}: {observation}"
+                )
+                .into());
+            },
+            Ok(RegionalRouteAttempt::Retry(observation)) => last = observation,
+            Err(error) => last = error.to_string(),
+        }
+        std::thread::sleep(retry_interval);
+    }
+    Err(format!("{consumer} did not route {phase} to {expected_site}: {last}").into())
+}
+
 /// Wait for the AI consumer to route an attributed new request to `expected_site`.
 fn wait_for_ai_route(expected_site: &str, phase: &str) -> Result<String, Box<dyn std::error::Error>> {
     let context = kind_context(GRID_SERVING_SITE);
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut last = String::from("no response");
-    while Instant::now() < deadline {
-        match send_inference_request(&context, VCR_MODEL, phase) {
-            Ok(response)
-                if response.provider_gateway.contains(expected_site)
-                    && response.demo_attribution.contains(expected_site) =>
-            {
-                return Ok(format!(
-                    "provider_gateway={}, attribution={}",
-                    response.provider_gateway, response.demo_attribution
-                ));
-            },
-            Ok(response) => {
-                last = format!(
-                    "provider_gateway={}, attribution={}",
-                    response.provider_gateway, response.demo_attribution
-                );
-            },
-            Err(error) => last = error.to_string(),
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    Err(format!("AI consumer did not route {phase} to {expected_site}: {last}").into())
+    wait_for_regional_route(
+        "AI consumer",
+        expected_site,
+        phase,
+        Duration::from_secs(180),
+        Duration::from_secs(2),
+        || {
+            send_inference_request(&context, VCR_MODEL, phase)
+                .map(|response| classify_ai_route_attempt(&response, expected_site))
+        },
+    )
 }
 
 /// Wait for the AI consumer to fail closed rather than select a disallowed fallback.
@@ -1932,29 +1986,19 @@ fn wait_for_site_policy_route(
     expected_site: &str,
     phase: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut last = String::from("no response");
-    while Instant::now() < deadline {
-        match send_site_request(
-            port,
-            usize::try_from(SITE_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed))
-                .map_err(|error| format!("site request counter does not fit usize: {error}"))?,
-            phase,
-        ) {
-            Ok(response) if response.status == 200 && response.provider_site.as_deref() == Some(expected_site) => {
-                return Ok(format!("site={:?}, backend={:?}", response.site, response.backend));
-            },
-            Ok(response) => {
-                last = format!(
-                    "status={}, site={:?}, provider={:?}",
-                    response.status, response.site, response.provider_site
-                );
-            },
-            Err(error) => last = error.to_string(),
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    Err(format!("embedded consumer did not route {phase} to {expected_site}: {last}").into())
+    wait_for_regional_route(
+        "embedded consumer",
+        expected_site,
+        phase,
+        Duration::from_secs(180),
+        Duration::from_secs(2),
+        || {
+            let sequence = usize::try_from(SITE_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed))
+                .map_err(|error| format!("site request counter does not fit usize: {error}"))?;
+            send_site_request(port, sequence, phase)
+                .map(|response| classify_site_policy_route_attempt(&response, expected_site))
+        },
+    )
 }
 
 /// Wait for the embedded consumer to fail closed rather than select a disallowed fallback.
@@ -4785,6 +4829,77 @@ fn kubectl_patch_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_regional_route_rejects_successful_wrong_site_attribution() {
+        let wrong_site = super::super::InferenceResponse {
+            provider_gateway: "llmd-pool-b-provider".to_owned(),
+            demo_attribution: "pool-b".to_owned(),
+        };
+        let expected_site = super::super::InferenceResponse {
+            provider_gateway: "llmd-pool-a-provider".to_owned(),
+            demo_attribution: "pool-a".to_owned(),
+        };
+        let mut attempts = 0_u8;
+
+        let result = wait_for_regional_route(
+            "AI consumer",
+            "pool-a",
+            "regression",
+            Duration::from_secs(1),
+            Duration::ZERO,
+            || {
+                attempts = attempts.saturating_add(1);
+                let response = if attempts == 1 { &wrong_site } else { &expected_site };
+                Ok(classify_ai_route_attempt(response, "pool-a"))
+            },
+        );
+
+        assert!(result.is_err_and(|error| error.to_string().contains("selected an excluded site")));
+        assert_eq!(
+            attempts, 1,
+            "a successful wrong-site response must stop the waiter immediately"
+        );
+    }
+
+    #[test]
+    fn embedded_regional_route_rejects_successful_wrong_site_attribution() {
+        let mut response = SiteRouteResponse {
+            status: 200,
+            site: Some("pool-b".to_owned()),
+            backend: Some("llmd-pool-b-provider".to_owned()),
+            provider_site: Some("pool-b".to_owned()),
+            raw_header_names: Vec::new(),
+        };
+        let mut attempts = 0_u8;
+
+        let result = wait_for_regional_route(
+            "embedded consumer",
+            "pool-a",
+            "regression",
+            Duration::from_secs(1),
+            Duration::ZERO,
+            || {
+                attempts = attempts.saturating_add(1);
+                if attempts > 1 {
+                    response.provider_site = Some("pool-a".to_owned());
+                }
+                Ok(classify_site_policy_route_attempt(&response, "pool-a"))
+            },
+        );
+
+        assert!(result.is_err_and(|error| error.to_string().contains("selected an excluded site")));
+        assert_eq!(
+            attempts, 1,
+            "a successful wrong-site response must stop the waiter immediately"
+        );
+        response.status = 503;
+        response.provider_site = Some("pool-b".to_owned());
+        assert!(matches!(
+            classify_site_policy_route_attempt(&response, "pool-a"),
+            RegionalRouteAttempt::Retry(_)
+        ));
+    }
 
     #[test]
     fn regional_candidate_groups_default_the_preferred_group_and_keep_the_fallback_group() {

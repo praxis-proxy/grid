@@ -10105,15 +10105,18 @@ mod tests {
 
     #[test]
     fn full_mode_requires_every_source_matched_grid_image() {
-        assert!(validate_full_mode_image_overrides(DemoMode::Quick, None, None, None).is_ok());
-        assert!(
+        assert_eq!(
+            validate_full_mode_image_overrides(DemoMode::Quick, None, None, None),
+            Ok(())
+        );
+        assert_eq!(
             validate_full_mode_image_overrides(
                 DemoMode::Full,
                 Some("grid-operator:test"),
                 Some("grid-overlay-sync:test"),
                 Some("grid-gateway:test"),
-            )
-            .is_ok()
+            ),
+            Ok(())
         );
 
         let error =
@@ -10144,8 +10147,17 @@ mod tests {
         assert_eq!(should_load_embedded_gateway_image("IfNotPresent", true), Ok(true));
         assert_eq!(should_load_embedded_gateway_image("IfNotPresent", false), Ok(false));
         assert_eq!(should_load_embedded_gateway_image("Always", true), Ok(false));
-        assert!(should_load_embedded_gateway_image("Never", false).is_err());
-        assert!(should_load_embedded_gateway_image("Sometimes", true).is_err());
+        assert_eq!(
+            should_load_embedded_gateway_image("Never", false),
+            Err("embedded Grid Gateway uses pull policy Never but its image is not local".to_owned())
+        );
+        assert_eq!(
+            should_load_embedded_gateway_image("Sometimes", true),
+            Err(
+                "unsupported GRID_XTASK_IMAGE_PULL_POLICY \"Sometimes\"; expected Always, IfNotPresent, or Never"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]
