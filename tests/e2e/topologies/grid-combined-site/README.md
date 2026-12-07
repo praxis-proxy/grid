@@ -77,9 +77,13 @@ cluster under `Never` or `IfNotPresent`. If no local image exists,
 - Local-preference routing (each site prefers its own provider)
 - Dynamic provider lifecycle (secondary provider add/remove)
 - Full-mode regional-policy qualification across both `intelligent_route` and
-  embedded `grid_site_route`: affinity remains local until the central
-  provider drains, recovery restores new work locally, and a hard lock serves
-  an authoritative empty revision rather than contacting a remote provider.
+  embedded `grid_site_route`: attributed baseline traffic records each
+  consumer's selected site; a remote affinity policy moves fresh sessions to
+  a different remote site while all three sites remain eligible. Eight fresh
+  sessions per consumer must reach that site. The proof then restores central
+  affinity, checks fallback after central drains and local recovery, and
+  verifies that a hard lock serves an authoritative empty revision without
+  contacting a remote provider.
 - Provider boundary with organization-only trust
 - External provider integration (optional)
 

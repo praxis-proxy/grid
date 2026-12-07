@@ -161,6 +161,12 @@ const COMBINED_SITE_DATA_PLANE_WAIT: Duration = Duration::from_secs(180);
 /// Retry interval for serving-state convergence probes.
 const COMBINED_SITE_DATA_PLANE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Independent fresh sessions per consumer after the preferred revision is served.
+const POSITIVE_AFFINITY_SAMPLES: u8 = 8;
+
+/// Bounded baseline pairs used to find one shared contrasting remote site.
+const POSITIVE_AFFINITY_BASELINE_ATTEMPTS: u8 = 8;
+
 /// Stable clients must outlive every bounded full-mode lifecycle stage.
 const STABLE_CLIENT_LIFETIME_SECS: &str = "7200";
 
@@ -2520,6 +2526,36 @@ struct RegionalPolicyResponse {
     provider: Option<String>,
 }
 
+/// One attributed response and the fresh session that produced it.
+#[derive(Debug, Serialize)]
+struct RegionalPolicyProbe {
+    /// Unique session ID sent by the qualification client.
+    session_id: String,
+    /// Consumer routing decision and provider attribution.
+    response: RegionalPolicyResponse,
+}
+
+/// One pre-policy observation from each supported consumer.
+#[derive(Debug, Serialize)]
+struct RegionalPolicyBaselinePair {
+    /// AI-owned `intelligent_route` observation.
+    intelligent_route: RegionalPolicyProbe,
+    /// Project-owned `grid_site_route` observation.
+    grid_site_route: RegionalPolicyProbe,
+}
+
+/// Request function for one regional-policy consumer.
+type RegionalPolicyRequest = fn(&StableCurlClient, &str) -> Result<RegionalPolicyResponse, Box<dyn std::error::Error>>;
+
+/// One consumer's request path and session naming for the preference sample.
+#[derive(Clone, Copy)]
+struct RegionalPolicyConsumer {
+    /// Name used in errors and evidence.
+    name: &'static str,
+    /// Prefix for fresh session IDs.
+    session_prefix: &'static str,
+}
+
 /// Provider-boundary counters captured around locked no-route requests.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct RegionalPolicyActivity {
@@ -2668,6 +2704,153 @@ fn regional_policy_response_matches_sites(response: &RegionalPolicyResponse, all
             .provider
             .as_ref()
             .is_some_and(|site| allowed_sites.contains(site))
+}
+
+/// Choose one remote preference distinct from both consumers' observed baselines.
+fn remote_preference_after_baselines(
+    intelligent_route: &RegionalPolicyResponse,
+    grid_site_route: &RegionalPolicyResponse,
+) -> Result<&'static str, Box<dyn std::error::Error>> {
+    for (consumer, baseline) in [
+        ("intelligent_route", intelligent_route),
+        ("grid_site_route", grid_site_route),
+    ] {
+        if baseline.status != 200
+            || !baseline
+                .provider
+                .as_deref()
+                .is_some_and(|site| CLUSTERS.contains(&site))
+        {
+            return Err(format!("{consumer} baseline has no attributed combined-site provider: {baseline:?}").into());
+        }
+    }
+    ["east", "west"]
+        .into_iter()
+        .find(|site| {
+            intelligent_route.provider.as_deref() != Some(*site) && grid_site_route.provider.as_deref() != Some(*site)
+        })
+        .ok_or_else(|| {
+            format!(
+                "baseline pair leaves no shared contrasting remote site: intelligent_route={intelligent_route:?}, \
+                 grid_site_route={grid_site_route:?}"
+            )
+            .into()
+        })
+}
+
+/// Require a new affinity policy to move attributed traffic away from the observed baseline.
+fn require_combined_site_preference_shift(
+    consumer: &str,
+    baseline: &RegionalPolicyResponse,
+    preferred: &RegionalPolicyResponse,
+    preferred_site: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if baseline.status != 200 || baseline.provider.is_none() || baseline.provider.as_deref() == Some(preferred_site) {
+        return Err(format!("{consumer} baseline does not contrast with {preferred_site}: {baseline:?}").into());
+    }
+    if preferred_site == "central" || preferred.status != 200 || preferred.provider.as_deref() != Some(preferred_site) {
+        return Err(format!(
+            "{consumer} affinity did not change selection from {:?} to {preferred_site}: after={preferred:?}",
+            baseline.provider
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Retry non-success responses with fresh sessions, returning the first success for immediate validation.
+fn wait_for_regional_policy_success(
+    client: &StableCurlClient,
+    session_prefix: &str,
+    consumer: &str,
+    request: RegionalPolicyRequest,
+) -> Result<RegionalPolicyProbe, Box<dyn std::error::Error>> {
+    let mut attempts = 0_u64;
+    let deadline = Instant::now() + COMBINED_SITE_DATA_PLANE_WAIT;
+    loop {
+        attempts = attempts.saturating_add(1);
+        let session = format!("{session_prefix}-{attempts}");
+        let last_observation = match request(client, &session) {
+            Ok(response) if response.status == 200 => {
+                return Ok(RegionalPolicyProbe {
+                    session_id: session,
+                    response,
+                });
+            },
+            Ok(response) => format!("response={response:?}"),
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{consumer} regional-policy route did not become ready within {COMBINED_SITE_DATA_PLANE_WAIT:?}: {last_observation}"
+            )
+            .into());
+        }
+        std::thread::park_timeout(COMBINED_SITE_DATA_PLANE_INTERVAL);
+    }
+}
+
+/// Observe both unmodified consumers until one pair contrasts with a shared remote site.
+fn observe_combined_site_baseline(
+    client: &StableCurlClient,
+    facts: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<(Vec<RegionalPolicyBaselinePair>, usize, &'static str), Box<dyn std::error::Error>> {
+    let mut pairs = Vec::new();
+    let mut last_error = None;
+    for attempt in 0..POSITIVE_AFFINITY_BASELINE_ATTEMPTS {
+        let intelligent_route = wait_for_regional_policy_success(
+            client,
+            &format!("regional-policy-baseline-{attempt}"),
+            "intelligent_route",
+            regional_policy_request,
+        )?;
+        let grid_site_route = wait_for_regional_policy_success(
+            client,
+            &format!("embedded-regional-policy-baseline-comparison-{attempt}"),
+            "grid_site_route",
+            embedded_regional_policy_request,
+        )?;
+        let preferred_site = remote_preference_after_baselines(&intelligent_route.response, &grid_site_route.response);
+        pairs.push(RegionalPolicyBaselinePair {
+            intelligent_route,
+            grid_site_route,
+        });
+        facts.insert(
+            "positive_affinity_baseline_attempts".to_owned(),
+            serde_json::json!(pairs),
+        );
+        match preferred_site {
+            Ok(site) => return Ok((pairs, usize::from(attempt), site)),
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    Err(format!(
+        "could not observe a baseline pair with one shared contrasting remote site after \
+         {POSITIVE_AFFINITY_BASELINE_ATTEMPTS} attempts: {}",
+        last_error.as_deref().unwrap_or("no attributed baseline pair")
+    )
+    .into())
+}
+
+/// Record each successful response and reject the first one outside the preferred site.
+fn prove_combined_site_preferred_samples(
+    consumer: RegionalPolicyConsumer,
+    baseline: &RegionalPolicyResponse,
+    preferred_site: &str,
+    facts: &mut BTreeMap<String, serde_json::Value>,
+    mut request: impl FnMut(&str) -> Result<RegionalPolicyProbe, Box<dyn std::error::Error>>,
+) -> Result<Vec<RegionalPolicyProbe>, Box<dyn std::error::Error>> {
+    let mut samples = Vec::new();
+    let fact_key = format!("positive_affinity_{}_after", consumer.name);
+    for sample in 0..POSITIVE_AFFINITY_SAMPLES {
+        let prefix = format!("{}-{sample}", consumer.session_prefix);
+        let probe = request(&prefix)?;
+        let decision = require_combined_site_preference_shift(consumer.name, baseline, &probe.response, preferred_site);
+        samples.push(probe);
+        facts.insert(fact_key.clone(), serde_json::json!(samples));
+        decision?;
+    }
+    Ok(samples)
 }
 
 /// Send one request through the central consumer without requiring a successful route.
@@ -3417,7 +3600,132 @@ fn scale_central_provider(replicas: u8) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Prove affinity and lock semantics through the deployed combined-site AI consumer.
+/// Serving revisions observed after the remote preference changed both routing decisions.
+struct RemoteAffinityPhase {
+    /// Praxis AI overlay revision served for the remote preference.
+    semantic_revision: String,
+    /// Grid Gateway serving digest acknowledged for the remote preference.
+    embedded_digest: String,
+}
+
+/// Compare unmodified local routing with a remote affinity policy on both consumers.
+fn prove_combined_site_positive_affinity(
+    client: &StableCurlClient,
+    all_sites: &BTreeSet<String>,
+    facts: &mut BTreeMap<String, serde_json::Value>,
+    prior_policy: &mut Option<BTreeMap<String, Option<serde_json::Value>>>,
+) -> Result<RemoteAffinityPhase, Box<dyn std::error::Error>> {
+    let baseline_groups = regional_policy_selection_groups(&[("central", 0), ("east", 0), ("west", 0)]);
+    let baseline = read_cluster_overlay("central")?;
+    let embedded_baseline = read_combined_embedded_serving()?;
+    let baseline_sites = accepted_provider_sites_for_model(&baseline, PRIMARY_MODEL);
+    if baseline_sites != *all_sites
+        || embedded_baseline.sites != *all_sites
+        || embedded_baseline.selection_groups != baseline_groups
+    {
+        return Err(format!(
+            "regional-policy baseline did not admit all sites with equal embedded priority: overlay_sites={baseline_sites:?}, \
+             embedded_sites={:?}, embedded_groups={:?}",
+            embedded_baseline.sites, embedded_baseline.selection_groups
+        )
+        .into());
+    }
+    let baseline_serving = wait_for_central_policy_serving(&baseline.semantic_revision)?;
+    let (baseline_pairs, selected_baseline_index, preferred_site) = observe_combined_site_baseline(client, facts)?;
+    let selected_baseline = baseline_pairs
+        .get(selected_baseline_index)
+        .ok_or("selected regional-policy baseline pair is missing")?;
+    facts.insert(
+        "positive_affinity_before".to_owned(),
+        serde_json::json!({
+            "policy": null,
+            "candidate_sites": baseline_sites,
+            "grid_gateway_selection_groups": baseline_groups,
+            "semantic_revision": baseline.semantic_revision,
+            "praxis_serving_revision": baseline_serving,
+            "grid_gateway_serving_digest": embedded_baseline.digest,
+            "selected_baseline_index": selected_baseline_index,
+            "intelligent_route_request": selected_baseline.intelligent_route,
+            "grid_site_route_request": selected_baseline.grid_site_route,
+        }),
+    );
+    let remote_affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": [preferred_site],
+        "crossRegionFallback": "allow",
+    });
+    let remote_groups: BTreeMap<String, u64> = CLUSTERS
+        .iter()
+        .map(|site| ((*site).to_owned(), u64::from(*site != preferred_site)))
+        .collect();
+
+    let remote_started = OffsetDateTime::now_utc();
+    *prior_policy = Some(replace_central_regional_policy(Some(&remote_affinity))?);
+    if prior_policy
+        .as_ref()
+        .is_some_and(|policies| policies.values().any(Option::is_some))
+    {
+        return Err("regional-policy baseline already had a policy; unmodified routing was not observed".into());
+    }
+    let remote_overlay = wait_for_central_policy_overlay(all_sites, &baseline.semantic_revision)?;
+    let remote_serving = wait_for_central_policy_serving(&remote_overlay.semantic_revision)?;
+    let remote_embedded = wait_for_combined_embedded_serving(
+        all_sites,
+        &remote_groups,
+        Some(&embedded_baseline.digest),
+        remote_started,
+    )?;
+    facts.insert(
+        "positive_affinity_after".to_owned(),
+        serde_json::json!({
+            "policy": remote_affinity,
+            "preferred_site": preferred_site,
+            "candidate_sites": all_sites,
+            "grid_gateway_selection_groups": remote_groups,
+            "semantic_revision": remote_overlay.semantic_revision,
+            "praxis_serving_revision": remote_serving,
+            "grid_gateway_serving_digest": remote_embedded,
+        }),
+    );
+    let ai_consumer = RegionalPolicyConsumer {
+        name: "intelligent_route",
+        session_prefix: "regional-policy-remote-affinity",
+    };
+    let remote_requests = prove_combined_site_preferred_samples(
+        ai_consumer,
+        &selected_baseline.intelligent_route.response,
+        preferred_site,
+        facts,
+        |prefix| wait_for_regional_policy_success(client, prefix, ai_consumer.name, regional_policy_request),
+    )?;
+    let embedded_consumer = RegionalPolicyConsumer {
+        name: "grid_site_route",
+        session_prefix: "embedded-regional-policy-remote-affinity",
+    };
+    let embedded_remote_requests = prove_combined_site_preferred_samples(
+        embedded_consumer,
+        &selected_baseline.grid_site_route.response,
+        preferred_site,
+        facts,
+        |prefix| {
+            wait_for_regional_policy_success(client, prefix, embedded_consumer.name, embedded_regional_policy_request)
+        },
+    )?;
+    facts.insert(
+        "positive_affinity_sample_counts".to_owned(),
+        serde_json::json!({
+            "intelligent_route": remote_requests.len(),
+            "grid_site_route": embedded_remote_requests.len(),
+        }),
+    );
+
+    Ok(RemoteAffinityPhase {
+        semantic_revision: remote_overlay.semantic_revision,
+        embedded_digest: remote_embedded,
+    })
+}
+
+/// Prove affinity and lock semantics through both deployed combined-site consumers.
 #[expect(
     clippy::too_many_lines,
     reason = "policy mutation, serving barriers, provider lifecycle, and unconditional restoration form one proof"
@@ -3443,20 +3751,20 @@ fn assert_combined_site_regional_policy() -> AssertionResult {
     let fallback_groups = regional_policy_selection_groups(&[("east", 1), ("west", 1)]);
     let central_groups = regional_policy_selection_groups(&[("central", 0)]);
     let no_groups = BTreeMap::new();
-    let baseline = read_cluster_overlay("central")?;
-    let embedded_baseline_digest = read_combined_embedded_serving()?.digest;
     let mut prior_policy = None;
     let mut central_drained = false;
 
     let body = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let remote = prove_combined_site_positive_affinity(&client, &all_sites, &mut facts, &mut prior_policy)?;
+
         let affinity_started = OffsetDateTime::now_utc();
-        prior_policy = Some(replace_central_regional_policy(Some(&affinity))?);
-        let affinity_overlay = wait_for_central_policy_overlay(&all_sites, &baseline.semantic_revision)?;
+        replace_central_regional_policy(Some(&affinity))?;
+        let affinity_overlay = wait_for_central_policy_overlay(&all_sites, &remote.semantic_revision)?;
         let affinity_serving = wait_for_central_policy_serving(&affinity_overlay.semantic_revision)?;
         let affinity_embedded = wait_for_combined_embedded_serving(
             &all_sites,
             &affinity_groups,
-            Some(&embedded_baseline_digest),
+            Some(&remote.embedded_digest),
             affinity_started,
         )?;
         let affinity_request = regional_policy_request(&client, "regional-policy-affinity")?;
@@ -11548,6 +11856,172 @@ overlay reloaded accepted_revision="new" serving_revision="new" previous_serving
             ),
             "an attributed success from an allowed site must pass the policy proof"
         );
+    }
+
+    #[test]
+    fn positive_affinity_proof_rejects_ignored_remote_preference_for_both_consumers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (consumer, baseline_site, preferred_site) in [
+            ("intelligent_route", "central", "east"),
+            ("grid_site_route", "central", "east"),
+            ("grid_site_route", "east", "west"),
+            ("grid_site_route", "west", "east"),
+        ] {
+            let baseline = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(baseline_site.to_owned()),
+            };
+            let ignored_policy = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(baseline_site.to_owned()),
+            };
+            let preferred = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(preferred_site.to_owned()),
+            };
+            let error = require_combined_site_preference_shift(consumer, &baseline, &ignored_policy, preferred_site)
+                .err()
+                .ok_or("an ignored preference must fail")?;
+            assert!(
+                error.to_string().contains("did not change selection"),
+                "{consumer} must fail when a successful response ignores the remote preference"
+            );
+            assert!(
+                require_combined_site_preference_shift(consumer, &baseline, &preferred, preferred_site).is_ok(),
+                "{consumer} must accept an attributed change to the remote preferred site"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_preference_contrasts_with_both_consumer_baselines() -> Result<(), Box<dyn std::error::Error>> {
+        for (intelligent_route, grid_site_route, preferred) in [
+            ("east", "central", "west"),
+            ("central", "east", "west"),
+            ("west", "central", "east"),
+            ("central", "west", "east"),
+            ("central", "central", "east"),
+            ("east", "east", "west"),
+            ("west", "west", "east"),
+        ] {
+            let intelligent_route = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(intelligent_route.to_owned()),
+            };
+            let grid_site_route = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(grid_site_route.to_owned()),
+            };
+            assert_eq!(
+                remote_preference_after_baselines(&intelligent_route, &grid_site_route)?,
+                preferred,
+                "the shared preference must differ from both observed baseline selections"
+            );
+        }
+        for (intelligent_route, grid_site_route) in [("east", "west"), ("west", "east")] {
+            let intelligent_route = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(intelligent_route.to_owned()),
+            };
+            let grid_site_route = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(grid_site_route.to_owned()),
+            };
+            assert!(
+                remote_preference_after_baselines(&intelligent_route, &grid_site_route).is_err(),
+                "opposite remote baselines require another pre-policy observation"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn positive_affinity_sampling_stops_on_first_wrong_site_and_keeps_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (name, baseline_site, preferred_site) in [
+            ("intelligent_route", "central", "east"),
+            ("grid_site_route", "east", "west"),
+        ] {
+            let consumer = RegionalPolicyConsumer {
+                name,
+                session_prefix: "regression-preferred",
+            };
+            let baseline = RegionalPolicyResponse {
+                status: 200,
+                provider: Some(baseline_site.to_owned()),
+            };
+            let mut facts = BTreeMap::new();
+            let mut requests = 0;
+            let error =
+                prove_combined_site_preferred_samples(consumer, &baseline, preferred_site, &mut facts, |session_id| {
+                    requests += 1;
+                    Ok(RegionalPolicyProbe {
+                        session_id: format!("{session_id}-1"),
+                        response: RegionalPolicyResponse {
+                            status: 200,
+                            provider: Some(baseline_site.to_owned()),
+                        },
+                    })
+                })
+                .err()
+                .ok_or("an ignored preference must fail the sampling proof")?;
+            assert!(
+                error.to_string().contains("did not change selection"),
+                "{name} must reject the first success from the wrong site"
+            );
+            assert_eq!(requests, 1, "{name} must stop before sending another request");
+            assert_eq!(
+                facts
+                    .get(&format!("positive_affinity_{name}_after"))
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len),
+                Some(1),
+                "{name} must retain the wrong-site response in results.json evidence"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn positive_affinity_sampling_records_distinct_sessions() -> Result<(), Box<dyn std::error::Error>> {
+        let consumer = RegionalPolicyConsumer {
+            name: "grid_site_route",
+            session_prefix: "regression-preferred",
+        };
+        let baseline = RegionalPolicyResponse {
+            status: 200,
+            provider: Some("east".to_owned()),
+        };
+        let mut facts = BTreeMap::new();
+        let samples = prove_combined_site_preferred_samples(consumer, &baseline, "west", &mut facts, |prefix| {
+            Ok(RegionalPolicyProbe {
+                session_id: format!("{prefix}-1"),
+                response: RegionalPolicyResponse {
+                    status: 200,
+                    provider: Some("west".to_owned()),
+                },
+            })
+        })?;
+        assert_eq!(samples.len(), usize::from(POSITIVE_AFFINITY_SAMPLES));
+        assert_eq!(
+            samples
+                .iter()
+                .map(|sample| sample.session_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            samples.len(),
+            "each post-policy request must use a fresh session ID"
+        );
+        assert_eq!(
+            facts
+                .get("positive_affinity_grid_site_route_after")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(samples.len()),
+            "results.json must retain every post-policy response"
+        );
+        Ok(())
     }
 
     #[test]
