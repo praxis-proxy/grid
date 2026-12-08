@@ -55,7 +55,7 @@ dependencies = [
  "grid-signals",
  "http",
  "lru 0.19.2",
- "metrics",
+ "metrics 0.25.1",
  "percent-encoding",
  "praxis-proxy-core",
  "praxis-proxy-filter",
@@ -1596,7 +1596,7 @@ dependencies = [
  "certs",
  "httparse",
  "httpdate",
- "metrics",
+ "metrics 0.25.1",
  "openssl",
  "opentelemetry-otlp",
  "praxis-ai-filters",
@@ -1707,7 +1707,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "metrics",
+ "metrics 0.25.1",
  "openssl",
  "percent-encoding",
  "reqwest",
@@ -2464,7 +2464,7 @@ dependencies = [
  "cel 0.12.0",
  "cfg-if",
  "dashmap",
- "metrics",
+ "metrics 0.24.6",
  "moka",
  "postcard",
  "serde",
@@ -2623,6 +2623,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2631,7 +2641,7 @@ dependencies = [
  "base64 0.22.1",
  "evmap",
  "indexmap 2.14.2",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -2646,7 +2656,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.5",
  "rand_xoshiro",
@@ -3298,7 +3308,7 @@ dependencies = [
  "futures",
  "http",
  "humantime-serde",
- "metrics",
+ "metrics 0.24.6",
  "notify",
  "openssl",
  "percent-encoding",
@@ -3331,7 +3341,7 @@ dependencies = [
  "dashmap",
  "futures",
  "http",
- "metrics",
+ "metrics 0.24.6",
  "notify",
  "percent-encoding",
  "praxis-ai-apis",
@@ -3535,7 +3545,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "http",
- "metrics",
+ "metrics 0.24.6",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -3569,7 +3579,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "http",
- "metrics",
+ "metrics 0.24.6",
  "openssl",
  "opentelemetry",
  "parking_lot",
@@ -3605,7 +3615,7 @@ dependencies = [
  "futures",
  "h2",
  "http",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "praxis-proxy-core",
  "praxis-proxy-filter",
