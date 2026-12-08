@@ -68,6 +68,10 @@ const CONCURRENT_PROBE_TIMEOUT_SECS: u64 = 45;
 const WINDOW_SECS: u64 = 60;
 /// Sliding-window sub-bucket width used by the qualification rule.
 const WINDOW_BUCKET_MILLIS: u64 = 1_000;
+/// Bounded attempts to observe a shared remote contrast for both consumers.
+const REGIONAL_POLICY_BASELINE_ATTEMPTS: usize = 3;
+/// Fresh sessions required per consumer after applying a remote affinity policy.
+const REGIONAL_POLICY_REMOTE_AFFINITY_SAMPLES: usize = 2;
 /// Additional attempts allowed only when a probe receives no HTTP response.
 const TRANSPORT_RETRIES: u32 = 3;
 /// Maximum time for distributed overlays to settle after a topology or policy transition.
@@ -397,6 +401,18 @@ struct TokenRegionalSiteState {
     resource: String,
     /// Exact original optional region value.
     region: Option<serde_json::Value>,
+}
+
+/// Serving revisions and remote policy retained after the positive-affinity proof.
+struct TokenRemoteAffinityPhase {
+    /// Unmodified overlay revision observed before applying affinity.
+    baseline_revision: String,
+    /// Overlay revision served by both consumers after applying affinity.
+    affinity_revision: String,
+    /// Exact affinity policy used for the remote preference.
+    affinity: serde_json::Value,
+    /// Remote site preferred over both observed baselines.
+    preferred_site: String,
 }
 
 /// Shared session context passed to orchestration helpers.
@@ -2883,6 +2899,164 @@ fn require_site(
     Err(format!("{step}: expected HTTP 200 from {expected}, got {response:?}").into())
 }
 
+/// Record a probe and require an attributed success from one known topology site.
+fn require_known_site(
+    results: &mut Vec<HttpResult>,
+    response: HttpResult,
+    allowed_sites: &BTreeSet<String>,
+    step: &str,
+) -> Result<HttpResult, Box<dyn std::error::Error>> {
+    let expected = response
+        .provider_site
+        .clone()
+        .unwrap_or_else(|| "<missing provider-site attribution>".to_owned());
+    let response = require_site(results, response, &expected, step)?;
+    if allowed_sites.contains(&expected) {
+        Ok(response)
+    } else {
+        Err(format!("{step}: provider-site attribution is outside the topology: {expected:?}").into())
+    }
+}
+
+/// Select a remote policy preference that contrasts with both observed baselines.
+fn remote_token_preference_after_baselines(
+    consumer_a: &HttpResult,
+    consumer_b: &HttpResult,
+) -> Result<&'static str, Box<dyn std::error::Error>> {
+    for (consumer, baseline) in [(CONSUMER_A, consumer_a), (CONSUMER_B, consumer_b)] {
+        if baseline.status != 200
+            || !baseline
+                .provider_site
+                .as_deref()
+                .is_some_and(|site| CLUSTERS.contains(&site))
+        {
+            return Err(format!("{consumer} baseline has no attributed token-quota provider: {baseline:?}").into());
+        }
+    }
+    ["east", "central"]
+        .into_iter()
+        .find(|site| {
+            consumer_a.provider_site.as_deref() != Some(*site) && consumer_b.provider_site.as_deref() != Some(*site)
+        })
+        .ok_or_else(|| {
+            format!(
+                "baseline pair leaves no shared contrasting remote site: {CONSUMER_A}={consumer_a:?}, \
+                 {CONSUMER_B}={consumer_b:?}"
+            )
+            .into()
+        })
+}
+
+/// Require one consumer's affinity response to move from its baseline to the remote preference.
+fn require_token_preference_shift(
+    consumer: &str,
+    baseline: &HttpResult,
+    preferred: &HttpResult,
+    preferred_site: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if baseline.status != 200
+        || baseline.provider_site.is_none()
+        || baseline.provider_site.as_deref() == Some(preferred_site)
+    {
+        return Err(format!("{consumer} baseline does not contrast with {preferred_site}: {baseline:?}").into());
+    }
+    if preferred.status != 200 || preferred.provider_site.as_deref() != Some(preferred_site) {
+        return Err(format!(
+            "{consumer} affinity did not change selection from {:?} to {preferred_site}: after={preferred:?}",
+            baseline.provider_site
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Require every fresh-session sample from one consumer to honor remote affinity.
+fn prove_token_preferred_samples(
+    results: &mut Vec<HttpResult>,
+    consumer: &str,
+    baseline: &HttpResult,
+    preferred_site: &str,
+    session_prefix: &str,
+) -> Result<Vec<HttpResult>, Box<dyn std::error::Error>> {
+    let mut samples = Vec::with_capacity(REGIONAL_POLICY_REMOTE_AFFINITY_SAMPLES);
+    for sample in 0..REGIONAL_POLICY_REMOTE_AFFINITY_SAMPLES {
+        let session_id = if sample == 0 {
+            session_prefix.to_owned()
+        } else {
+            format!("{session_prefix}-{sample}")
+        };
+        let response = require_site(
+            results,
+            probe_with_session(
+                &format!("{session_prefix}-sample-{sample}"),
+                consumer,
+                Credential::Valid,
+                &session_id,
+            )?,
+            preferred_site,
+            &format!("{consumer} regional affinity sample {sample}"),
+        )?;
+        require_token_preference_shift(consumer, baseline, &response, preferred_site)?;
+        samples.push(response);
+    }
+    Ok(samples)
+}
+
+/// Observe both unmodified quota consumers until one pair admits a common remote preference.
+fn observe_token_regional_policy_baseline(
+    results: &mut Vec<HttpResult>,
+    all_sites: &BTreeSet<String>,
+    facts: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<(HttpResult, HttpResult, &'static str), Box<dyn std::error::Error>> {
+    let mut attempts = Vec::new();
+    let mut last_error = None;
+    for attempt in 0..REGIONAL_POLICY_BASELINE_ATTEMPTS {
+        reset_window();
+        let consumer_a = require_known_site(
+            results,
+            probe_with_session(
+                &format!("regional-baseline-a-{attempt}"),
+                CONSUMER_A,
+                Credential::Valid,
+                &format!("regional-baseline-a-{attempt}"),
+            )?,
+            all_sites,
+            "consumer A regional-policy baseline",
+        )?;
+        let consumer_b = require_known_site(
+            results,
+            probe_with_session(
+                &format!("regional-baseline-b-{attempt}"),
+                CONSUMER_B,
+                Credential::Valid,
+                &format!("regional-baseline-b-{attempt}"),
+            )?,
+            all_sites,
+            "consumer B regional-policy baseline",
+        )?;
+        let preferred_site = remote_token_preference_after_baselines(&consumer_a, &consumer_b);
+        attempts.push(serde_json::json!({
+            "attempt": attempt,
+            "consumer_a": consumer_a,
+            "consumer_b": consumer_b,
+        }));
+        facts.insert(
+            "positive_affinity_baseline_attempts".to_owned(),
+            serde_json::json!(attempts),
+        );
+        match preferred_site {
+            Ok(preferred_site) => return Ok((consumer_a, consumer_b, preferred_site)),
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    Err(format!(
+        "could not observe a baseline pair with one shared contrasting remote site after \
+         {REGIONAL_POLICY_BASELINE_ATTEMPTS} attempts: {}",
+        last_error.as_deref().unwrap_or("no attributed baseline pair")
+    )
+    .into())
+}
+
 /// Record a probe and require an attributed success from any permitted site.
 fn require_fallback_site(
     results: &mut Vec<HttpResult>,
@@ -2902,6 +3076,94 @@ fn require_fallback_site(
     Err(format!("{step}: expected HTTP 200 from {permitted:?}, got {response:?}").into())
 }
 
+/// Prove that a remote affinity policy changes selection for each quota consumer.
+fn prove_token_remote_affinity(
+    results: &mut Vec<HttpResult>,
+    all_sites: &BTreeSet<String>,
+    facts: &mut BTreeMap<String, serde_json::Value>,
+    original_policies: &mut Option<BTreeMap<String, Option<serde_json::Value>>>,
+    regional_site_geography: &mut Vec<TokenRegionalSiteState>,
+) -> Result<TokenRemoteAffinityPhase, Box<dyn std::error::Error>> {
+    let (baseline_overlays, baseline_revision) = await_regional_policy_convergence(all_sites, None, None)?;
+    let (baseline_a, baseline_b, preferred_site) = observe_token_regional_policy_baseline(results, all_sites, facts)?;
+    facts.insert(
+        "positive_affinity_before".to_owned(),
+        serde_json::json!({
+            "policy": null,
+            "revision": baseline_revision,
+            "overlays": baseline_overlays,
+            "candidate_sites": all_sites,
+            "consumer_a": baseline_a,
+            "consumer_b": baseline_b,
+            "preferred_site": preferred_site,
+        }),
+    );
+    set_token_regional_policy_geography(regional_site_geography)?;
+    facts.insert(
+        "configured_geography".to_owned(),
+        serde_json::json!(
+            regional_site_geography
+                .iter()
+                .map(|site| {
+                    serde_json::json!({
+                        "site": site.site_id,
+                        "resource": site.resource,
+                        "previous_region": site.region,
+                        "configured_region": site.site_id,
+                    })
+                })
+                .collect::<Vec<_>>()
+        ),
+    );
+    let affinity = serde_json::json!({
+        "mode": "affinity",
+        "preferredRegions": [preferred_site],
+        "crossRegionFallback": "allow",
+    });
+    let previous_baseline_policy = replace_token_regional_policy(&affinity, original_policies)?;
+    if previous_baseline_policy.values().any(Option::is_some) {
+        return Err("regional-policy baseline was not unmodified on both consumers".into());
+    }
+    let (affinity_overlays, affinity_revision) =
+        await_regional_policy_convergence(all_sites, Some(&baseline_revision), None)?;
+    reset_window();
+    facts.insert(
+        "positive_affinity_after".to_owned(),
+        serde_json::json!({
+            "policy": affinity,
+            "revision": affinity_revision,
+            "overlays": affinity_overlays,
+            "candidate_sites": all_sites,
+            "preferred_site": preferred_site,
+            "consumer_a": [],
+            "consumer_b": [],
+        }),
+    );
+    let affinity_a =
+        prove_token_preferred_samples(results, CONSUMER_A, &baseline_a, preferred_site, "regional-affinity-a")?;
+    let affinity_b =
+        prove_token_preferred_samples(results, CONSUMER_B, &baseline_b, preferred_site, "regional-affinity-b")?;
+    facts.insert(
+        "positive_affinity_after".to_owned(),
+        serde_json::json!({
+            "revision": affinity_revision,
+            "overlays": affinity_overlays,
+            "policy": affinity,
+            "candidate_sites": all_sites,
+            "preferred_site": preferred_site,
+            "consumer_a": affinity_a,
+            "consumer_b": affinity_b,
+        }),
+    );
+    reset_window();
+    Ok(TokenRemoteAffinityPhase {
+        baseline_revision,
+        affinity_revision,
+        affinity,
+        preferred_site: preferred_site.to_owned(),
+    })
+}
+
 /// Prove regional policy for both independent quota consumers.
 #[expect(
     clippy::too_many_lines,
@@ -2915,14 +3177,8 @@ fn scenario_regional_policy_consumers(
     results: &mut Vec<HttpResult>,
 ) -> Result<ScenarioResult, Box<dyn std::error::Error>> {
     let all_sites = BTreeSet::from(["west".to_owned(), "central".to_owned(), "east".to_owned()]);
-    let fallback_sites = BTreeSet::from(["central".to_owned(), "east".to_owned()]);
     let west_only = BTreeSet::from(["west".to_owned()]);
     let no_sites = BTreeSet::new();
-    let affinity = serde_json::json!({
-        "mode": "affinity",
-        "preferredRegions": ["west"],
-        "crossRegionFallback": "allow",
-    });
     let locked = serde_json::json!({
         "mode": "locked",
         "allowedRegions": ["west"],
@@ -2931,66 +3187,30 @@ fn scenario_regional_policy_consumers(
     let mut original_policies = None;
     let mut preferred = None;
     let mut preferred_withdrawn = false;
+    let mut locked_west = None;
+    let mut locked_west_withdrawn = false;
     let mut regional_site_geography = Vec::new();
     let mut baseline_revision = None;
 
     let body = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let (_, baseline) = await_regional_policy_convergence(&all_sites, None, None)?;
-        baseline_revision = Some(baseline.clone());
-        set_token_regional_policy_geography(&mut regional_site_geography)?;
-        facts.insert(
-            "configured_geography".to_owned(),
-            serde_json::json!(
-                regional_site_geography
-                    .iter()
-                    .map(|site| {
-                        serde_json::json!({
-                            "site": site.site_id,
-                            "resource": site.resource,
-                            "previous_region": site.region,
-                            "configured_region": site.site_id,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            ),
-        );
-        replace_token_regional_policy(&affinity, &mut original_policies)?;
-        let (affinity_overlays, affinity_revision) =
-            await_regional_policy_convergence(&all_sites, Some(&baseline), None)?;
-        reset_window();
-        let affinity_a = require_site(
+        let remote = prove_token_remote_affinity(
             results,
-            probe_with_session(
-                "regional-affinity-a",
-                CONSUMER_A,
-                Credential::Valid,
-                "regional-affinity-a",
-            )?,
-            "west",
-            "consumer A regional affinity",
+            &all_sites,
+            &mut facts,
+            &mut original_policies,
+            &mut regional_site_geography,
         )?;
-        let affinity_b = require_site(
-            results,
-            probe_with_session(
-                "regional-affinity-b",
-                CONSUMER_B,
-                Credential::Valid,
-                "regional-affinity-b",
-            )?,
-            "west",
-            "consumer B regional affinity",
-        )?;
-        facts.insert(
-            "affinity".to_owned(),
-            serde_json::json!({
-                "revision": affinity_revision,
-                "overlays": affinity_overlays,
-                "consumer_a": affinity_a,
-                "consumer_b": affinity_b,
-            }),
-        );
+        baseline_revision = Some(remote.baseline_revision);
+        let affinity_revision = remote.affinity_revision;
+        let affinity = remote.affinity;
+        let preferred_site = remote.preferred_site;
 
-        let preferred_snapshot = read_provider_selector("west")?;
+        let fallback_sites = all_sites
+            .iter()
+            .filter(|site| site.as_str() != preferred_site)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let preferred_snapshot = read_provider_selector(&preferred_site)?;
         let withdrawn_selector = excluded_provider_selector(&preferred_snapshot)?;
         preferred = Some(preferred_snapshot);
         preferred_withdrawn = true;
@@ -3041,13 +3261,13 @@ fn scenario_regional_policy_consumers(
         let recovered_a = require_site(
             results,
             probe("regional-recovery-a", CONSUMER_A, Credential::Valid)?,
-            "west",
+            &preferred_site,
             "consumer A affinity recovery",
         )?;
         let recovered_b = require_site(
             results,
             probe("regional-recovery-b", CONSUMER_B, Credential::Valid)?,
-            "west",
+            &preferred_site,
             "consumer B affinity recovery",
         )?;
         facts.insert(
@@ -3092,11 +3312,15 @@ fn scenario_regional_policy_consumers(
             }),
         );
 
-        let locked_preferred = preferred.as_ref().ok_or("west provider selector was not retained")?;
-        let locked_withdrawal_selector = excluded_provider_selector(locked_preferred)?;
+        let locked_west_snapshot = read_provider_selector("west")?;
+        let locked_withdrawal_selector = excluded_provider_selector(&locked_west_snapshot)?;
+        locked_west = Some(locked_west_snapshot);
         let activity_before = read_provider_activity()?;
-        preferred_withdrawn = true;
-        patch_provider_selector(locked_preferred, &locked_withdrawal_selector)?;
+        locked_west_withdrawn = true;
+        patch_provider_selector(
+            locked_west.as_ref().ok_or("west provider selector was not retained")?,
+            &locked_withdrawal_selector,
+        )?;
         let (empty_overlays, empty_revision) =
             await_regional_policy_convergence(&no_sites, Some(&locked_revision), None)?;
         let no_route_a = probe_with_session(
@@ -3140,11 +3364,17 @@ fn scenario_regional_policy_consumers(
     })();
 
     let mut restoration_errors = Vec::new();
+    if locked_west_withdrawn
+        && let Some(snapshot) = locked_west.as_ref()
+        && let Err(error) = patch_provider_selector(snapshot, &snapshot.selector)
+    {
+        restoration_errors.push(format!("west provider selector: {error}"));
+    }
     if preferred_withdrawn
         && let Some(snapshot) = preferred.as_ref()
         && let Err(error) = patch_provider_selector(snapshot, &snapshot.selector)
     {
-        restoration_errors.push(format!("west provider selector: {error}"));
+        restoration_errors.push(format!("preferred provider selector: {error}"));
     }
     if let Some(policies) = original_policies.as_ref()
         && let Err(error) = restore_token_regional_policies(policies)
@@ -4001,6 +4231,55 @@ mod tests {
         ];
         assert!(regional_policy_convergence_ready(&observations, &expected, Some("previous")).is_some());
         assert!(regional_policy_convergence_ready(&observations, &expected, Some("regional-rev")).is_none());
+    }
+
+    #[test]
+    fn regional_policy_preference_shift_rejects_one_consumer_ignoring_remote_preference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let baseline_a = HttpResult {
+            label: "baseline-a".to_owned(),
+            status: 200,
+            provider_site: Some("west".to_owned()),
+        };
+        let baseline_b = HttpResult {
+            label: "baseline-b".to_owned(),
+            status: 200,
+            provider_site: Some("west".to_owned()),
+        };
+        let preferred_a = HttpResult {
+            label: "preferred-a".to_owned(),
+            status: 200,
+            provider_site: Some("east".to_owned()),
+        };
+        let ignored_by_b = HttpResult {
+            label: "preferred-b".to_owned(),
+            status: 200,
+            provider_site: Some("west".to_owned()),
+        };
+
+        require_token_preference_shift(CONSUMER_A, &baseline_a, &preferred_a, "east")?;
+        let mut results = Vec::new();
+        let site_error = require_site(
+            &mut results,
+            ignored_by_b.clone(),
+            "east",
+            "consumer B regional affinity sample",
+        )
+        .err()
+        .ok_or("a successful response from the wrong site must fail immediately")?;
+        assert!(
+            site_error.to_string().contains("expected HTTP 200 from east"),
+            "the runtime probe gate must reject the ignored preference"
+        );
+        assert_eq!(results, vec![ignored_by_b.clone()]);
+        let error = require_token_preference_shift(CONSUMER_B, &baseline_b, &ignored_by_b, "east")
+            .err()
+            .ok_or("a consumer that ignores the remote preference must fail")?;
+        assert!(
+            error.to_string().contains("did not change selection"),
+            "the independent consumer proof must reject an attributed baseline route after the policy revision"
+        );
+        Ok(())
     }
 
     #[test]
