@@ -28,7 +28,7 @@ rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-metrics = "0.24.6"
+metrics = "0.25.1"
 version = { path = "crates/version" }
 grid-fips = { path = "crates/fips" }
 grid-openssl-fips = { path = "crates/fips/openssl" }
