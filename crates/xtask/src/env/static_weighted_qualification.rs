@@ -69,6 +69,9 @@ const RUN_NAME_PREFIX: &str = "grid258";
 /// Persistent client pod used for all weighted traffic samples.
 const STATIC_CLIENT_POD: &str = "static-weighted-client";
 
+/// Equal, bounded before/after request count for the regional-affinity proof.
+const REGIONAL_AFFINITY_SAMPLE_SIZE: usize = 60;
+
 /// Return the current run's Forge prefix, or the topology default in tests.
 fn run_name() -> &'static str {
     RUN_NAME.get().map_or(BASE_RUN_NAME, |value| value.as_str())
@@ -842,6 +845,49 @@ fn retry_reason(output: &std::process::Output) -> Option<&'static str> {
     } else {
         Some("transport failure without an HTTP response")
     }
+}
+
+/// Execute one weighted probe with the established transport-only retry policy.
+///
+/// HTTP responses are terminal, including errors and wrong-site successes.
+/// Only attempts that produced no HTTP response may be retried.
+fn run_weighted_probe_with_transport_retries(
+    context: &str,
+    curl_args: &[&str],
+) -> (Option<std::process::Output>, Vec<AttemptEvidence>) {
+    let mut attempt_results = Vec::new();
+    let mut selected_output = None;
+    for attempt in 1..=3_u8 {
+        let output = run_persistent_curl_probe(context, curl_args);
+        let (process_success, status, reason) = match &output {
+            Ok(value) => (
+                value.status.success(),
+                response_status(&value.stdout).or_else(|| response_status(&value.stderr)),
+                None,
+            ),
+            Err(error) => (false, None, Some(error.to_string())),
+        };
+        let retryable = output.as_ref().ok().and_then(retry_reason).is_some() || output.is_err();
+        let should_retry = retryable && attempt < 3;
+        attempt_results.push(AttemptEvidence {
+            attempt,
+            process_success,
+            status,
+            retried: should_retry,
+            reason: reason.unwrap_or_else(|| {
+                if retryable {
+                    "transport failure without an HTTP response".to_owned()
+                } else {
+                    "received HTTP response".to_owned()
+                }
+            }),
+        });
+        if !should_retry {
+            selected_output = output.ok();
+            break;
+        }
+    }
+    (selected_output, attempt_results)
 }
 
 /// Return whether one overlay-acceptance probe reached an eligible provider.
@@ -3692,6 +3738,26 @@ fn send_weighted_lifecycle_request(session_id: Option<&str>) -> Result<serde_jso
     weighted_lifecycle_response(session_id, &output)
 }
 
+/// Send one sampled request with transport-only retries and stable session identity.
+fn send_weighted_sample_request(session_id: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let args = weighted_lifecycle_curl_args(Some(session_id));
+    let references: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (output, attempt_results) =
+        run_weighted_probe_with_transport_retries(&cluster_context(CONSUMER_SITE), &references);
+    let output = output.ok_or_else(|| {
+        format!(
+            "weighted sample exhausted transport retries without an HTTP response: {}",
+            serde_json::to_string(&attempt_results).unwrap_or_else(|_| "attempt evidence unavailable".to_owned())
+        )
+    })?;
+    let mut response = weighted_lifecycle_response(Some(session_id), &output)?;
+    response
+        .as_object_mut()
+        .ok_or("weighted lifecycle response is not an object")?
+        .insert("attempts".to_owned(), serde_json::json!(attempt_results));
+    Ok(response)
+}
+
 /// Accept an HTTP result only when curl completed the entire transfer.
 fn weighted_lifecycle_response(
     session_id: Option<&str>,
@@ -3731,6 +3797,24 @@ fn overlay_provider_sites(overlay: &OverlayData) -> BTreeSet<String> {
         .map(|candidate| candidate.site.clone())
         .filter(|site| !site.is_empty())
         .collect()
+}
+
+/// Read the complete static traffic-weight vector from one consumer overlay.
+fn overlay_traffic_weights(overlay: &OverlayData) -> Result<BTreeMap<String, u32>, Box<dyn std::error::Error>> {
+    let mut weights = BTreeMap::new();
+    for candidate in &overlay.candidates {
+        let weight = candidate
+            .traffic_weight
+            .ok_or_else(|| format!("{}: regional-policy candidate has no traffic weight", candidate.site))?;
+        if weights.insert(candidate.site.clone(), weight).is_some() {
+            return Err(format!(
+                "{}: regional-policy overlay has duplicate provider candidates",
+                candidate.site
+            )
+            .into());
+        }
+    }
+    Ok(weights)
 }
 
 /// Wait for the expected stable site set, requiring a changed revision when one is provided.
@@ -3954,6 +4038,45 @@ fn require_weighted_regional_groups(
     Ok(())
 }
 
+/// Require every regional-policy candidate to remain eligible for new traffic.
+///
+/// This follows the readiness contract used by the existing weighted sampler:
+/// an explicit stale signal or a non-`new_and_existing` admission state is
+/// ineligible, while older images that omit either optional field remain
+/// compatible.
+fn require_weighted_candidate_eligibility(
+    overlay: &OverlayData,
+    expected_sites: &BTreeSet<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if overlay_provider_sites(overlay) != *expected_sites || overlay.candidates.len() != expected_sites.len() {
+        return Err(format!(
+            "regional-policy candidate set is not exactly {expected_sites:?}: {:?}",
+            overlay_provider_sites(overlay)
+        )
+        .into());
+    }
+    for candidate in &overlay.candidates {
+        if candidate.stable_id.is_empty() {
+            return Err(format!("{}: regional-policy candidate has no stable ID", candidate.site).into());
+        }
+        if candidate.fresh == Some(false) {
+            return Err(format!("{}: regional-policy candidate is stale", candidate.site).into());
+        }
+        if candidate
+            .admission_state
+            .as_deref()
+            .is_some_and(|state| state != "new_and_existing")
+        {
+            return Err(format!(
+                "{}: regional-policy candidate is not eligible for new traffic: {:?}",
+                candidate.site, candidate.admission_state
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Snapshot backend and provider-gateway request totals for every provider site.
 fn read_provider_activity() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let mut backends = BTreeMap::new();
@@ -4074,6 +4197,133 @@ fn require_weighted_fallback(
     Err(format!("{step}: expected HTTP 200 from {permitted:?}, got {response}").into())
 }
 
+/// Require an attributed success from one of this topology's provider sites.
+///
+/// When a preference is supplied, this fails immediately on the first
+/// successful response from another site. The caller records the response
+/// before invoking this helper, preserving the offending attribution.
+fn require_weighted_sample_site(
+    response: &serde_json::Value,
+    preferred: Option<&str>,
+    step: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let provider = response
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{step}: successful attribution is missing: {response}"))?;
+    if response.get("http_status").and_then(serde_json::Value::as_u64) != Some(200) {
+        return Err(format!("{step}: expected HTTP 200, got {response}").into());
+    }
+    if !CLUSTERS.contains(&provider) {
+        return Err(format!("{step}: provider attribution is outside the topology: {provider:?}").into());
+    }
+    if let Some(preferred) = preferred
+        && provider != preferred
+    {
+        return Err(format!("{step}: expected HTTP 200 from {preferred}, got {response}").into());
+    }
+    Ok(provider.to_owned())
+}
+
+/// Count one valid attributed sample before enforcing its policy preference.
+fn count_weighted_sample_site(
+    counts: &mut BTreeMap<String, usize>,
+    response: &serde_json::Value,
+    step: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let provider = require_weighted_sample_site(response, None, step)?;
+    *counts.entry(provider.clone()).or_default() += 1;
+    Ok(provider)
+}
+
+/// Record a fixed fresh-session sample before or after regional affinity.
+///
+/// A new session is used for every request so pre-existing affinity state
+/// cannot affect either half of the comparison. Partial evidence is written
+/// after every response, including the first wrong-site success.
+fn sample_weighted_regional_affinity(
+    facts: &mut BTreeMap<String, serde_json::Value>,
+    fact_key: &str,
+    phase: &str,
+    preferred: Option<&str>,
+) -> Result<BTreeMap<String, usize>, Box<dyn std::error::Error>> {
+    let mut counts = BTreeMap::new();
+    let mut requests = Vec::with_capacity(REGIONAL_AFFINITY_SAMPLE_SIZE);
+    for sample in 0..REGIONAL_AFFINITY_SAMPLE_SIZE {
+        let session_id = format!("regional-static-{phase}-{}-{sample:03}", run_name());
+        let response = send_weighted_sample_request(&session_id)?;
+        requests.push(response.clone());
+        facts.insert(
+            fact_key.to_owned(),
+            serde_json::json!({
+                "phase": phase,
+                "sample_size": REGIONAL_AFFINITY_SAMPLE_SIZE,
+                "preferred_site": preferred,
+                "counts": counts,
+                "requests": requests,
+            }),
+        );
+        let step = format!("regional affinity {phase} sample {sample}");
+        drop(count_weighted_sample_site(&mut counts, &response, &step)?);
+        facts.insert(
+            fact_key.to_owned(),
+            serde_json::json!({
+                "phase": phase,
+                "sample_size": REGIONAL_AFFINITY_SAMPLE_SIZE,
+                "preferred_site": preferred,
+                "counts": counts,
+                "requests": requests,
+            }),
+        );
+        drop(require_weighted_sample_site(&response, preferred, &step)?);
+    }
+    Ok(counts)
+}
+
+/// Require the policy-free sample to include a selection outside the preference.
+fn require_weighted_baseline_contrast(
+    counts: &BTreeMap<String, usize>,
+    preferred: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if counts.iter().any(|(site, count)| site != preferred && *count > 0) {
+        Ok(())
+    } else {
+        Err(format!("regional affinity baseline did not select outside {preferred}: counts={counts:?}").into())
+    }
+}
+
+/// Read the current consumer regional policy without changing the baseline.
+fn read_weighted_regional_policy() -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    let context = cluster_context(CONSUMER_SITE);
+    let network = Command::new("kubectl")
+        .args([
+            "--context",
+            &context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "gridnetwork",
+            run_name(),
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !network.status.success() {
+        return Err("static-weighted GridNetwork is unavailable while reading regional policy".into());
+    }
+    let network: serde_json::Value = serde_json::from_slice(&network.stdout)?;
+    network
+        .pointer("/spec/consumerGateways")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|gateways| {
+            gateways
+                .iter()
+                .find(|gateway| gateway.get("name").and_then(serde_json::Value::as_str) == Some("consumer-gateway"))
+        })
+        .map(|gateway| gateway.get("regionalPolicy").cloned())
+        .ok_or_else(|| "static-weighted GridNetwork has no consumer-gateway reference".into())
+}
+
 /// Prove that regional policy constrains static weighted selection before the
 /// topology's weighted picker runs.
 ///
@@ -4085,6 +4335,10 @@ fn require_weighted_fallback(
 #[expect(
     clippy::too_many_lines,
     reason = "regional-policy transitions and unconditional restoration are one auditable runtime proof"
+)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the single proof retains each transition's overlay evidence until unconditional restoration completes"
 )]
 #[expect(
     clippy::unnecessary_wraps,
@@ -4121,16 +4375,9 @@ fn assert_static_weighted_regional_policy() -> AssertionResult {
     let mut regional_site_geography = Vec::new();
 
     let body = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let baseline = wait_for_weighted_candidate_sites(&all_sites, None, Duration::from_secs(180))?;
-        let (_, baseline_serving, _) = wait_for_stable_revision(&baseline.semantic_revision)?;
-        facts.insert(
-            "baseline".to_owned(),
-            serde_json::json!({
-                "semantic_revision": baseline.semantic_revision,
-                "praxis_serving_revision": baseline_serving,
-                "candidate_sites": overlay_provider_sites(&baseline),
-            }),
-        );
+        if read_weighted_regional_policy()?.is_some() {
+            return Err("regional-affinity baseline must run without an existing regional policy".into());
+        }
 
         set_weighted_regional_policy_geography(&mut regional_site_geography)?;
         facts.insert(
@@ -4146,13 +4393,46 @@ fn assert_static_weighted_regional_policy() -> AssertionResult {
                     .collect::<Vec<_>>()
             ),
         );
+        let baseline = wait_for_weighted_candidate_sites(&all_sites, None, Duration::from_secs(180))?;
+        let (baseline_accepted, baseline_serving, _) = wait_for_stable_revision(&baseline.semantic_revision)?;
+        require_weighted_candidate_eligibility(&baseline, &all_sites)?;
+        let baseline_weights = overlay_traffic_weights(&baseline)?;
+        let baseline_counts =
+            sample_weighted_regional_affinity(&mut facts, "positive_affinity_before", "before", None)?;
+        require_weighted_baseline_contrast(&baseline_counts, "provider-a")?;
+        facts.insert(
+            "baseline".to_owned(),
+            serde_json::json!({
+                "semantic_revision": baseline.semantic_revision,
+                "praxis_accepted_revision": baseline_accepted,
+                "praxis_serving_revision": baseline_serving,
+                "candidate_sites": overlay_provider_sites(&baseline),
+                "candidate_eligibility": baseline.candidates.iter().map(|candidate| {
+                    serde_json::json!({
+                        "site": candidate.site,
+                        "fresh": candidate.fresh,
+                        "admission_state": candidate.admission_state,
+                    })
+                }).collect::<Vec<_>>(),
+                "traffic_weights": baseline_weights,
+                "counts": baseline_counts,
+            }),
+        );
         original_policy = Some(replace_weighted_regional_policy(Some(&affinity))?);
         let affinity_overlay =
             wait_for_weighted_candidate_sites(&all_sites, Some(&baseline.semantic_revision), Duration::from_secs(180))?;
         require_weighted_regional_groups(&affinity_overlay, &affinity_groups)?;
         let (affinity_accepted, affinity_serving, _) = wait_for_stable_revision(&affinity_overlay.semantic_revision)?;
-        let affinity_request = send_weighted_lifecycle_request(None)?;
-        require_weighted_provider(&affinity_request, "provider-a", "regional affinity request")?;
+        require_weighted_candidate_eligibility(&affinity_overlay, &all_sites)?;
+        let affinity_weights = overlay_traffic_weights(&affinity_overlay)?;
+        if affinity_weights != baseline_weights {
+            return Err(format!(
+                "regional affinity changed static traffic weights: before={baseline_weights:?}, after={affinity_weights:?}"
+            )
+            .into());
+        }
+        let affinity_counts =
+            sample_weighted_regional_affinity(&mut facts, "positive_affinity_after", "after", Some("provider-a"))?;
         let bound_session = format!("regional-static-weighted-{}", run_name());
         let bound_request = send_weighted_lifecycle_request(Some(&bound_session))?;
         require_weighted_provider(&bound_request, "provider-a", "regional affinity session establishment")?;
@@ -4164,7 +4444,15 @@ fn assert_static_weighted_regional_policy() -> AssertionResult {
                 "praxis_serving_revision": affinity_serving,
                 "candidate_sites": overlay_provider_sites(&affinity_overlay),
                 "selection_groups": affinity_groups,
-                "request": affinity_request,
+                "candidate_eligibility": affinity_overlay.candidates.iter().map(|candidate| {
+                    serde_json::json!({
+                        "site": candidate.site,
+                        "fresh": candidate.fresh,
+                        "admission_state": candidate.admission_state,
+                    })
+                }).collect::<Vec<_>>(),
+                "traffic_weights": affinity_weights,
+                "counts": affinity_counts,
                 "bound_session": bound_request,
             }),
         );
@@ -4651,14 +4939,15 @@ fn assert_static_weighted_withdrawal() -> AssertionResult {
 
 #[cfg(test)]
 mod static_phase_policy_tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
         OverlayCandidate, OverlayData, ProviderSelectorSnapshot, capacity_publication_diagnostic,
-        excluded_provider_selector, latest_overlay_reload_rejection, parse_local_crdt_capacity, parse_mounted_overlay,
-        phase_requires_revision_change, provider_activity_unchanged, provider_resource_name,
-        provider_selector_restored_and_reconciled, require_weighted_regional_groups, restoration_requires_new_revision,
-        sum_counter_samples,
+        count_weighted_sample_site, excluded_provider_selector, latest_overlay_reload_rejection,
+        parse_local_crdt_capacity, parse_mounted_overlay, phase_requires_revision_change, provider_activity_unchanged,
+        provider_resource_name, provider_selector_restored_and_reconciled, require_weighted_baseline_contrast,
+        require_weighted_candidate_eligibility, require_weighted_regional_groups, require_weighted_sample_site,
+        restoration_requires_new_revision, sum_counter_samples,
     };
 
     #[test]
@@ -4835,6 +5124,89 @@ mod static_phase_policy_tests {
         if let Ok(()) = require_weighted_regional_groups(&invalid, &expected) {
             std::process::abort();
         }
+    }
+
+    #[test]
+    fn regional_affinity_sample_requires_baseline_contrast_and_rejects_wrong_site_success() {
+        let only_preferred = BTreeMap::from([("provider-a".to_owned(), 60_usize)]);
+        assert!(
+            require_weighted_baseline_contrast(&only_preferred, "provider-a").is_err(),
+            "a baseline consisting only of the future preferred site cannot prove affinity changed selection"
+        );
+        let baseline = BTreeMap::from([("provider-a".to_owned(), 22_usize), ("provider-b".to_owned(), 38)]);
+        require_weighted_baseline_contrast(&baseline, "provider-a").unwrap_or_else(|_| std::process::abort());
+
+        let wrong_site = serde_json::json!({"http_status": 200, "provider": "provider-b"});
+        let mut post_policy_counts = BTreeMap::new();
+        assert_eq!(
+            count_weighted_sample_site(&mut post_policy_counts, &wrong_site, "post-affinity sample")
+                .unwrap_or_else(|_| std::process::abort()),
+            "provider-b"
+        );
+        assert_eq!(post_policy_counts.get("provider-b"), Some(&1));
+        let error = require_weighted_sample_site(&wrong_site, Some("provider-a"), "post-affinity sample")
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            error.to_string().contains("expected HTTP 200 from provider-a"),
+            "the first successful response from a non-preferred site must fail immediately"
+        );
+
+        let preferred = serde_json::json!({"http_status": 200, "provider": "provider-a"});
+        assert_eq!(
+            require_weighted_sample_site(&preferred, Some("provider-a"), "post-affinity sample")
+                .unwrap_or_else(|_| std::process::abort()),
+            "provider-a"
+        );
+    }
+
+    #[test]
+    fn regional_affinity_requires_every_candidate_to_remain_eligible() {
+        let make_candidate = |site: &str| OverlayCandidate {
+            kind: "inference_model".to_owned(),
+            name: "Qwen/Qwen3-0.6B".to_owned(),
+            site: site.to_owned(),
+            cluster: format!("vcr-{site}-provider"),
+            stable_id: format!("stable-{site}"),
+            fresh: Some(true),
+            admission_state: Some("new_and_existing".to_owned()),
+            selection_group: Some(u32::from(site != "provider-a")),
+            traffic_weight: Some(1),
+        };
+        let sites = BTreeSet::from([
+            "provider-a".to_owned(),
+            "provider-b".to_owned(),
+            "provider-c".to_owned(),
+        ]);
+        let overlay = OverlayData {
+            resource_version: "1".to_owned(),
+            semantic_revision: "affinity".to_owned(),
+            stable_ids: BTreeMap::new(),
+            candidates: vec![
+                make_candidate("provider-a"),
+                make_candidate("provider-b"),
+                make_candidate("provider-c"),
+            ],
+        };
+        require_weighted_candidate_eligibility(&overlay, &sites).unwrap_or_else(|_| std::process::abort());
+
+        let mut stale = overlay.clone();
+        stale
+            .candidates
+            .iter_mut()
+            .find(|item| item.site == "provider-b")
+            .unwrap_or_else(|| std::process::abort())
+            .fresh = Some(false);
+        assert!(require_weighted_candidate_eligibility(&stale, &sites).is_err());
+
+        let mut draining = overlay;
+        draining
+            .candidates
+            .iter_mut()
+            .find(|item| item.site == "provider-c")
+            .unwrap_or_else(|| std::process::abort())
+            .admission_state = Some("existing_only".to_owned());
+        assert!(require_weighted_candidate_eligibility(&draining, &sites).is_err());
     }
 
     #[test]
@@ -5076,34 +5448,7 @@ fn assert_provider_gateway_static(expected: [u32; 3], phase: &str) -> AssertionR
         let request_label = format!("static-weighted-rr-{request_number:03}");
         let curl_args = static_weighted_curl_args();
         let request_start = Instant::now();
-        let mut attempt_results = Vec::new();
-        let mut selected_output = None;
-        for attempt in 1..=3_u8 {
-            let output = run_persistent_curl_probe(&context, &curl_args);
-            let (process_success, status, reason) = match &output {
-                Ok(value) => (value.status.success(), response_status(&value.stdout), None),
-                Err(error) => (false, None, Some(error.to_string())),
-            };
-            let retryable = output.as_ref().ok().and_then(|value| retry_reason(value)).is_some() || output.is_err();
-            let should_retry = retryable && attempt < 3;
-            attempt_results.push(AttemptEvidence {
-                attempt,
-                process_success,
-                status,
-                retried: should_retry,
-                reason: reason.unwrap_or_else(|| {
-                    if retryable {
-                        "transport failure without an HTTP response".to_owned()
-                    } else {
-                        "received HTTP response".to_owned()
-                    }
-                }),
-            });
-            if !should_retry {
-                selected_output = output.ok();
-                break;
-            }
-        }
+        let (selected_output, attempt_results) = run_weighted_probe_with_transport_retries(&context, &curl_args);
         let latency_ms =
             u64::try_from(request_start.elapsed().as_millis().min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
         let attempts = u8::try_from(attempt_results.len()).unwrap_or(3);
