@@ -220,5 +220,4 @@ jobs:
         run: command -v cargo-deny || cargo install cargo-deny --locked
 
       - name: Run cargo deny
-        working-directory: crates/gateway
-        run: cargo deny check
+        run: cargo deny --manifest-path crates/gateway/Cargo.toml --config crates/gateway/deny.toml check
