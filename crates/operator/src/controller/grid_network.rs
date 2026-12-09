@@ -4475,10 +4475,6 @@ fn fold_serving_write(
 }
 
 /// Apply the serving config `ConfigMap` when changed, returning when to retry a deferred write.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the rendered config and dial file cross the ConfigMap API calls"
-)]
 async fn apply_serving_config(
     overlay: &routing_overlay::RoutingOverlay,
     source: &ServingSource<'_>,
@@ -6276,10 +6272,6 @@ fn legacy_overlay_payload_matches(existing: &ConfigMap, desired: &ConfigMap, rev
 ///
 /// Returns the Kubernetes `resourceVersion` of the (applied or pre-existing)
 /// `ConfigMap`.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async future over Kubernetes API types with serde_json values"
-)]
 async fn distribute_overlay_configmap(
     overlay: &routing_overlay::RoutingOverlay,
     render: &OverlayRenderResult,
