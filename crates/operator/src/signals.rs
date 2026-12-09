@@ -2305,11 +2305,12 @@ fn with_query(url: &str, query: &str) -> Option<String> {
 /// Names a hub keeps from a peer: the cross-site contract, plus the EPP pool averages and
 /// ready counts the gateway routes on until it routes on saturation. A peer's custom
 /// `signalNames` are dropped here.
-const PEER_SIGNAL_NAMES: [&str; 21] = [
+const PEER_SIGNAL_NAMES: [&str; 22] = [
     grid_signals::revision::METRIC,
     crate::readiness::READY_SIGNAL,
     crate::readiness::READY_ENDPOINTS_SIGNAL,
     crate::readiness::IN_FLIGHT_SIGNAL,
+    crate::readiness::KV_CACHE_SIGNAL,
     crate::latency::TTFT_P50_SIGNAL,
     crate::latency::TTFT_P90_SIGNAL,
     crate::latency::TPOT_SIGNAL,
@@ -2541,9 +2542,10 @@ struct Slots {
 }
 
 /// Signals that are shares, which a peer may not report above one.
-const UNIT_SIGNALS: [&str; 5] = [
+const UNIT_SIGNALS: [&str; 6] = [
     crate::readiness::READY_SIGNAL,
     crate::latency::ERROR_RATIO_SIGNAL,
+    crate::readiness::KV_CACHE_SIGNAL,
     // KV utilization is a fraction, and a provider publishing a percentage would otherwise
     // read as a hundred times saturated.
     "llm_d_epp_average_kv_cache_utilization",
@@ -6721,5 +6723,13 @@ q{pool=\"d\"} 0.35
             Some("value"),
             "the KV-cache spread is a normalized share and must stay within one"
         );
+    }
+
+    #[test]
+    fn resolved_provider_kv_cache_signal_rejects_out_of_range_peer_values() {
+        let name = crate::readiness::KV_CACHE_SIGNAL;
+        assert_eq!(refusal(&peer_sample(name, "pool-b", 0.6)), None);
+        assert_eq!(refusal(&peer_sample(name, "pool-b", 1.01)), Some("value"));
+        assert_eq!(refusal(&peer_sample(name, "pool-b", -0.01)), Some("value"));
     }
 }
