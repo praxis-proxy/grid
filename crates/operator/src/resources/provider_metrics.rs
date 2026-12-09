@@ -15,7 +15,7 @@
 //! [`GridNetwork`]: crate::crd::grid_network::GridNetwork
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
@@ -133,40 +133,49 @@ pub(crate) async fn collect_provider_signals(
     providers: &[InferenceProvider],
     client: Option<&kube::Client>,
     readiness: &crate::readiness::ReadinessStore,
-) {
+) -> BTreeSet<String> {
+    let invalid_sources = Mutex::new(BTreeSet::new());
     futures::stream::iter(
         providers
             .iter()
             .filter(|provider| provider.spec.grid_network_ref == network_name),
     )
-    .for_each_concurrent(PROVIDER_SCRAPE_CONCURRENCY, |provider| async move {
-        let Some(name) = provider.metadata.name.as_deref() else {
-            return;
-        };
-        let key = crate::readiness::key(network_name, name);
-        readiness.bind_revision(&key, provider.metadata.uid.as_deref(), provider.metadata.generation);
-        let Some(plan) = signal_scrape_plan(provider) else {
-            return;
-        };
-        match scrape_provider_signals(provider, &plan, client).await {
-            Ok(text) => record_scrape(readiness, &key, provider, &plan, &text),
-            Err(class) => {
-                crate::metrics::record_provider_scrape(crate::readiness::provider_of(&key), class.as_str());
-                readiness.record_failure(&key, class, Instant::now());
-            },
+    .for_each_concurrent(PROVIDER_SCRAPE_CONCURRENCY, |provider| {
+        let invalid_sources = &invalid_sources;
+        async move {
+            let Some(name) = provider.metadata.name.as_deref() else {
+                return;
+            };
+            let key = crate::readiness::key(network_name, name);
+            readiness.bind_revision(&key, provider.metadata.uid.as_deref(), provider.metadata.generation);
+            let Some(plan) = signal_scrape_plan(provider) else {
+                return;
+            };
+            match scrape_provider_signals(provider, &plan, client).await {
+                Ok(text) => {
+                    if record_scrape(readiness, &key, provider, &plan, &text) {
+                        invalid_sources.lock().await.insert(key);
+                    }
+                },
+                Err(class) => {
+                    crate::metrics::record_provider_scrape(crate::readiness::provider_of(&key), class.as_str());
+                    readiness.record_failure(&key, class, Instant::now());
+                },
+            }
         }
     })
     .await;
+    invalid_sources.into_inner()
 }
 
-/// Record one successful scrape: its ready-endpoint count and its declared signals.
+/// Record one successful scrape and return whether its peer-signal batch must be omitted.
 fn record_scrape(
     readiness: &crate::readiness::ReadinessStore,
     key: &str,
     provider: &InferenceProvider,
     plan: &SignalScrapePlan<'_>,
     text: &str,
-) {
+) -> bool {
     // Every sample feeds this site's own windows; only gauges are republished.
     let (parsed, republishable): (Vec<_>, Vec<_>) = crate::signals::parse_scrape(text).into_iter().unzip();
     let pool = provider
@@ -174,18 +183,10 @@ fn record_scrape(
         .metrics_config
         .as_ref()
         .and_then(|mc| mc.pool_name.as_deref());
-    let ready = readiness.thawed(
-        key,
-        crate::readiness::ready_endpoints(&parsed, plan.ready_names(), pool),
-        units_reporting(&parsed, pool),
-        Instant::now(),
-    );
-    let missing = count_scrape(crate::readiness::provider_of(key), plan, pool, ready);
-    let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
-    let latency = readiness.record_latency(key, &parsed, Instant::now());
-    let observations = parsed
-        .into_iter()
-        .zip(republishable)
+    let raw_observations: Vec<_> = parsed
+        .iter()
+        .cloned()
+        .zip(republishable.iter().copied())
         .filter_map(|(o, republishable)| republishable.then_some(o))
         .filter(|o| relayed(&o.metric))
         .filter(|o| o.metric != grid_signals::revision::METRIC)
@@ -203,10 +204,29 @@ fn record_scrape(
             o.timestamp_ms = None;
             o
         })
-        .chain(in_flight)
-        .chain(latency)
         .collect();
+    if !crate::signals::peer_signal_values_in_range(&raw_observations) {
+        crate::metrics::record_provider_scrape(crate::readiness::provider_of(key), "parse");
+        readiness.record_failure(key, crate::readiness::ScrapeClass::Parse, Instant::now());
+        return true;
+    }
+    let ready = readiness.thawed(
+        key,
+        crate::readiness::ready_endpoints(&parsed, plan.ready_names(), pool),
+        units_reporting(&parsed, pool),
+        Instant::now(),
+    );
+    let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
+    let latency = readiness.record_latency(key, &parsed, Instant::now());
+    let observations: Vec<_> = raw_observations.into_iter().chain(in_flight).chain(latency).collect();
+    if !crate::signals::peer_signal_values_in_range(&observations) {
+        crate::metrics::record_provider_scrape(crate::readiness::provider_of(key), "parse");
+        readiness.record_failure(key, crate::readiness::ScrapeClass::Parse, Instant::now());
+        return true;
+    }
+    let missing = count_scrape(crate::readiness::provider_of(key), plan, pool, ready);
     readiness.record_success(key, ready, missing, observations, Instant::now());
+    false
 }
 
 /// Whether the scrape carried a per-unit queue series for the pool: the EPP's collector for
@@ -814,7 +834,8 @@ pub(crate) fn classify_scrape_error(err: &metrics_scraper::MetricsScrapeError) -
         metrics_scraper::MetricsScrapeError::BodyTooLarge(_) => "MetricsBodyTooLarge",
         metrics_scraper::MetricsScrapeError::InvalidUrl(_)
         | metrics_scraper::MetricsScrapeError::NonOkStatus { .. }
-        | metrics_scraper::MetricsScrapeError::Encoding(_) => "MetricsScrapeError",
+        | metrics_scraper::MetricsScrapeError::Encoding(_)
+        | metrics_scraper::MetricsScrapeError::InvalidAdmissionContract => "MetricsScrapeError",
     }
 }
 
@@ -1163,6 +1184,74 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
     }
 
     #[test]
+    fn finite_out_of_range_peer_gauge_does_not_receive_freshness_credit() {
+        let readiness = crate::readiness::ReadinessStore::default();
+        let metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+        let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+
+        let invalid = record_scrape(
+            &readiness,
+            "net/p",
+            &provider,
+            &plan,
+            "llm_d_epp_average_queue_size 7\nllm_d_epp_average_queue_size -1\n",
+        );
+
+        assert!(invalid, "an out-of-range peer signal rejects the whole provider scrape");
+        assert!(
+            readiness.take_fresh("net/p").is_none(),
+            "an invalid scrape cannot refresh readiness or signal freshness"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_provider_scrape_does_not_block_healthy_provider_collection() {
+        let invalid_url = start_test_server(ok_response("llm_d_epp_average_queue_size -1\n")).await;
+        let healthy_url = start_test_server(ok_response("llm_d_epp_average_queue_size 7\n")).await;
+        let mut invalid_metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        invalid_metrics.endpoint = Some(format!("{invalid_url}/metrics"));
+        let mut healthy_metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        healthy_metrics.endpoint = Some(format!("{healthy_url}/metrics"));
+        let mut bad = provider_fixture("bad", "http://unused:9090", Some(invalid_metrics));
+        bad.spec.cluster_name = Some("bad".to_owned());
+        let mut healthy_provider = provider_fixture("healthy", "http://unused:9090", Some(healthy_metrics));
+        healthy_provider.spec.cluster_name = Some("healthy".to_owned());
+        let providers = [bad, healthy_provider];
+        let readiness = crate::readiness::ReadinessStore::default();
+
+        let invalid_sources = collect_provider_signals("net", &providers, None, &readiness).await;
+
+        assert_eq!(invalid_sources, BTreeSet::from(["net/bad".to_owned()]));
+        assert!(readiness.take_fresh("net/bad").is_none());
+        let healthy_samples = readiness.take_fresh("net/healthy").unwrap_or_default();
+        assert!(healthy_samples.iter().any(|sample| {
+            sample.metric == "llm_d_epp_average_queue_size" && (sample.value - 7.0).abs() <= f64::EPSILON
+        }));
+        let mut collected = HashMap::from([("healthy".to_owned(), healthy_samples)]);
+        crate::provider_revision::qualify(&mut collected, &providers, "net", 1, 1, &invalid_sources);
+        assert!(
+            !collected.contains_key("bad"),
+            "invalid provider has no samples or fence"
+        );
+        let qualified_healthy = collected.get("healthy").unwrap_or_else(|| std::process::abort());
+        let metadata = qualified_healthy
+            .iter()
+            .find(|sample| sample.metric == grid_signals::revision::METRIC)
+            .unwrap_or_else(|| std::process::abort());
+        let sample_count = metadata
+            .labels
+            .get(grid_signals::revision::SAMPLES_LABEL)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or_default();
+        assert_eq!(
+            sample_count,
+            qualified_healthy.len() - 1,
+            "metadata counts emitted healthy samples"
+        );
+    }
+
+    #[test]
     fn metrics_url_trims_trailing_slash_from_endpoint() {
         assert_eq!(
             metrics_url("http://backend:8080/", "/metrics"),
@@ -1457,7 +1546,7 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
             stream.write_all(&err_response(503)).await
         };
         let collect = collect_provider_signals("net", &providers, None, &readiness);
-        let ((), fast_served, slow_served) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (invalid_sources, fast_served, slow_served) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(collect, serve_fast_response, hold_slow_response)
         })
         .await
@@ -1469,6 +1558,10 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         })?;
         fast_served?;
         slow_served?;
+        assert!(
+            invalid_sources.is_empty(),
+            "neither scrape returned an out-of-range signal"
+        );
         let slow_verdict = readiness
             .verdict(
                 "net/slow",
@@ -1495,7 +1588,7 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         metrics.timeout = "1s".to_owned();
         let providers = [provider_fixture("slow", &url, Some(metrics))];
         let readiness = crate::readiness::ReadinessStore::default();
-        let ((), stream) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (invalid_sources, stream) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
                 collect_provider_signals("net", &providers, None, &readiness),
                 accept_scrape_request(&listener)
@@ -1503,6 +1596,7 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         })
         .await
         .map_err(std::io::Error::other)?;
+        assert!(invalid_sources.is_empty(), "a timeout is not an out-of-range signal");
         drop(stream?);
         let verdict = readiness
             .verdict(
