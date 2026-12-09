@@ -196,10 +196,6 @@ pub(crate) fn extract_bearer(headers: &http::HeaderMap) -> Option<&str> {
 /// error response when the token is missing (401) or does not match the
 /// expected value (403). When `expected` is `None`, any bearer token is
 /// accepted (backward-compatible behavior).
-#[expect(
-    clippy::result_large_err,
-    reason = "Response<Body> is the natural error type for HTTP handlers"
-)]
 pub(crate) fn validate_bearer(headers: &http::HeaderMap, expected: Option<&str>) -> Result<(), Response<Body>> {
     let token = extract_bearer(headers).ok_or_else(|| unauthorized("missing bearer token"))?;
     if let Some(exp) = expected
