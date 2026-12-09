@@ -226,6 +226,13 @@ async fn read_ca_for_verify(
 ///
 /// Private key bytes are passed to [`metrics_scraper::build_tls_client_config`]
 /// and are never written to logs, events, status fields, or Prometheus labels.
+#[cfg_attr(
+    not(feature = "fips"),
+    expect(
+        clippy::large_stack_frames,
+        reason = "the default TLS build holds Kubernetes Secret reads and PEM buffers in this future"
+    )
+)]
 pub(crate) async fn resolve_tls_config(
     tls_config: Option<&EndpointTlsConfig>,
     client: Option<&kube::Client>,
