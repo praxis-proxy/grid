@@ -161,6 +161,13 @@ const COMBINED_SITE_DATA_PLANE_WAIT: Duration = Duration::from_secs(180);
 /// Retry interval for serving-state convergence probes.
 const COMBINED_SITE_DATA_PLANE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// VCR startup budget for provider backend rollout and restoration.
+///
+/// The workload's startup probe permits sixty ten-second failures after its
+/// initial delay. Keep the qualification outside that Kubernetes budget so a
+/// slow or restarted VCR process is not mistaken for failed restoration.
+const COMBINED_SITE_PROVIDER_STARTUP_WAIT: Duration = Duration::from_secs(660);
+
 /// Independent fresh sessions per consumer after the preferred revision is served.
 const POSITIVE_AFFINITY_SAMPLES: u8 = 8;
 
@@ -633,6 +640,7 @@ impl StableCurlClient {
             ])
             .output()?;
         if !output.status.success() {
+            request_curl_pod_cleanup(context, &name);
             return Err(format!(
                 "failed to create stable curl client {name}: {}{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -654,24 +662,12 @@ impl StableCurlClient {
                 &format!("pod/{name}"),
                 "--timeout=75s",
             ])
-            .output()?;
+            .output()
+            .inspect_err(|_| {
+                request_curl_pod_cleanup(context, &name);
+            })?;
         if !wait.status.success() {
-            drop(
-                Command::new("timeout")
-                    .args([
-                        "30s",
-                        "kubectl",
-                        "delete",
-                        "pod",
-                        &name,
-                        "--context",
-                        context,
-                        "-n",
-                        GRID_SYSTEM_NS,
-                        "--ignore-not-found",
-                    ])
-                    .output(),
-            );
+            request_curl_pod_cleanup(context, &name);
             return Err(format!(
                 "stable curl client {name} did not become ready: {}{}",
                 String::from_utf8_lossy(&wait.stdout),
@@ -708,30 +704,7 @@ impl StableCurlClient {
 
 impl Drop for StableCurlClient {
     fn drop(&mut self) {
-        let deleted = Command::new("timeout")
-            .args([
-                "30s",
-                "kubectl",
-                "delete",
-                "pod",
-                &self.name,
-                "--context",
-                &self.context,
-                "-n",
-                GRID_SYSTEM_NS,
-                "--ignore-not-found",
-                "--wait=true",
-            ])
-            .output();
-        if let Ok(output) = deleted
-            && !output.status.success()
-        {
-            eprintln!(
-                "[WARN] stable curl client {} deletion failed: {}",
-                self.name,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        request_curl_pod_cleanup(&self.context, &self.name);
     }
 }
 
@@ -758,43 +731,66 @@ fn run_curl_probe(context: &str, pod_name: &str, curl_args: &[&str]) -> Result<s
             &overrides,
         ])
         .output();
+    request_curl_pod_cleanup(context, &unique_pod_name);
+    output
+}
+
+/// Request deletion of one curl client without waiting for kubelet finalization.
+///
+/// The probe result is already complete when this runs. Waiting for the Pod to
+/// disappear can exceed the client timeout on a busy Kind node and must not
+/// replace valid routing evidence with a cleanup timeout.
+fn request_curl_pod_cleanup(context: &str, pod_name: &str) {
     let cleanup = Command::new("timeout")
         .args([
-            "30s",
+            "10s",
             "kubectl",
             "delete",
             "pod",
-            &unique_pod_name,
+            pod_name,
             "--context",
             context,
             "-n",
             GRID_SYSTEM_NS,
             "--ignore-not-found",
-            "--wait=true",
+            "--wait=false",
+            "--request-timeout=5s",
         ])
-        .output()?;
-    if !cleanup.status.success() {
-        return Err(std::io::Error::other(format!(
-            "failed to clean ephemeral curl pod {unique_pod_name}: {}",
-            String::from_utf8_lossy(&cleanup.stderr).trim()
-        )));
+        .output();
+    match cleanup {
+        Ok(output) if !output.status.success() => eprintln!(
+            "[WARN] failed to request cleanup for curl pod {pod_name}: status={:?}, stdout={:?}, stderr={:?}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ),
+        Err(error) => eprintln!("[WARN] failed to start cleanup for curl pod {pod_name}: {error}"),
+        Ok(_) => {},
     }
-    output
 }
 
 /// Retry a combined-site serving assertion across all overlay propagation boundaries.
 fn wait_for_combined_site_data_plane<T>(
     description: &str,
+    check: impl FnMut() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    wait_for_combined_site_data_plane_with_timeout(description, COMBINED_SITE_DATA_PLANE_WAIT, check)
+}
+
+/// Retry one combined-site serving assertion through an explicit bounded window.
+fn wait_for_combined_site_data_plane_with_timeout<T>(
+    description: &str,
+    timeout: Duration,
     mut check: impl FnMut() -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + COMBINED_SITE_DATA_PLANE_WAIT;
+    let deadline = Instant::now() + timeout;
     let mut last_observation = String::from("no observation captured");
     loop {
         match check() {
             Ok(value) => return Ok(value),
             Err(error) if Instant::now() >= deadline => {
                 return Err(format!(
-                    "{description} did not converge within {COMBINED_SITE_DATA_PLANE_WAIT:?}; last observed failure: {last_observation}; final failure: {error}"
+                    "{description} did not converge within {timeout:?}; last observed failure: {last_observation}; final failure: {error}"
                 )
                 .into());
             },
@@ -871,27 +867,7 @@ fn run_curl_probe_with_flags(
         ])
         .args(extra_kubectl_args)
         .output();
-    let cleanup = Command::new("timeout")
-        .args([
-            "30s",
-            "kubectl",
-            "delete",
-            "pod",
-            &unique_pod_name,
-            "--context",
-            context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output()?;
-    if !cleanup.status.success() {
-        return Err(std::io::Error::other(format!(
-            "failed to clean ephemeral curl pod {unique_pod_name}: {}",
-            String::from_utf8_lossy(&cleanup.stderr).trim()
-        )));
-    }
+    request_curl_pod_cleanup(context, &unique_pod_name);
     output
 }
 
@@ -1569,29 +1545,55 @@ fn assert_overlay_acceptance() -> AssertionResult {
                 .parse::<u32>()
                 .is_ok_and(|n| n > 0);
 
-        // Step 4: A valid request proves that the accepted overlay is serving.
-        // Praxis health endpoints are exposed only on the pod-local admin listener.
-        let routing_output = run_curl_probe(
-            &context,
-            &format!("overlay-routing-{cluster}"),
-            &[
-                "curl",
-                "--fail-with-body",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "10",
-                "--header",
-                "Content-Type: application/json",
-                "--header",
-                "Authorization: Bearer consumer-token",
-                "--data",
-                r#"{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"overlay probe"}],"max_tokens":16}"#,
-                "http://consumer-gateway.grid-system.svc.cluster.local:8080/v1/chat/completions",
-            ],
-        )?;
+        // Step 4: An attributed response proves that the accepted overlay is
+        // serving. Reuse one stable client while the normal overlay and
+        // endpoint propagation boundaries converge.
+        let attempts = std::cell::Cell::new(0_u64);
+        let last_observation = std::cell::RefCell::new("no request attempted".to_owned());
+        let routing_result = match StableCurlClient::create(&context, &format!("overlay-routing-{cluster}")) {
+            Ok(client) => {
+                wait_for_combined_site_data_plane(&format!("{cluster} consumer serving accepted overlay"), || {
+                    attempts.set(attempts.get() + 1);
+                    let output = client.request(&[
+                        "--include",
+                        "--silent",
+                        "--show-error",
+                        "--max-time",
+                        "15",
+                        "--header",
+                        "Content-Type: application/json",
+                        "--header",
+                        "Authorization: Bearer consumer-token",
+                        "--data",
+                        r#"{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"overlay probe"}],"max_tokens":16}"#,
+                        "http://consumer-gateway.grid-system.svc.cluster.local:8080/v1/chat/completions",
+                    ])
+                    .map_err(|error| {
+                        *last_observation.borrow_mut() = format!("curl client execution failed: {error}");
+                        error
+                    })?;
+                    let status = response_status(&output.stdout);
+                    let provider = response_header(&output.stdout, "x-grid-combined-provider-gateway");
+                    let transport_error = curl_transport_error(&output);
+                    *last_observation.borrow_mut() = format!(
+                        "status={status:?}, provider_gateway={}, transport_error={}",
+                        provider.as_deref().unwrap_or("missing"),
+                        transport_error.as_deref().unwrap_or("none"),
+                    );
+                    if output.status.success() && primary_response_is_trusted(&output.stdout) {
+                        Ok(provider.unwrap_or_else(|| "missing".to_owned()))
+                    } else {
+                        Err(last_observation.borrow().clone().into())
+                    }
+                })
+            },
+            Err(error) => {
+                *last_observation.borrow_mut() = format!("curl client creation failed: {error}");
+                Err(error)
+            },
+        };
 
-        let routing_ok = routing_output.status.success();
+        let routing_ok = routing_result.is_ok();
 
         let overlay_accepted = overlay_exists && has_data && gateway_ready && routing_ok;
         if !overlay_accepted {
@@ -1612,6 +1614,25 @@ fn assert_overlay_acceptance() -> AssertionResult {
             serde_json::Value::Bool(routing_ok),
         );
         observed_facts.insert(
+            format!("{cluster}_overlay_routing_attempts"),
+            serde_json::json!(attempts.get()),
+        );
+        observed_facts.insert(
+            format!("{cluster}_overlay_routing_error"),
+            routing_result
+                .as_ref()
+                .err()
+                .map_or(serde_json::Value::Null, |error| serde_json::json!(error.to_string())),
+        );
+        observed_facts.insert(
+            format!("{cluster}_overlay_routing_provider"),
+            routing_result.map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        observed_facts.insert(
+            format!("{cluster}_overlay_routing_last_observation"),
+            serde_json::Value::String(last_observation.into_inner()),
+        );
+        observed_facts.insert(
             format!("{cluster}_resource_version"),
             serde_json::Value::String(resource_version),
         );
@@ -1624,7 +1645,7 @@ fn assert_overlay_acceptance() -> AssertionResult {
 
     if all_accepted {
         Ok(proof_success(
-            "All sites: overlay ConfigMap exists with data, gateway ready, health check passes",
+            "All sites: overlay ConfigMap exists with data, gateway ready, and attributed routing converged",
             observed_facts,
             start.elapsed(),
         ))
@@ -4362,6 +4383,93 @@ fn wait_for_remote_session(
     })
 }
 
+/// Read bounded rollout state for a provider backend.
+fn read_provider_backend_state(
+    context: &str,
+    deployment_name: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let output = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "-n",
+            GRID_SYSTEM_NS,
+            "get",
+            "deployment",
+            deployment_name,
+            "-o",
+            "json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not read provider deployment {deployment_name}: status={:?}, stderr={:?}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )
+        .into());
+    }
+    let deployment: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let conditions = deployment
+        .pointer("/status/conditions")
+        .and_then(serde_json::Value::as_array)
+        .map(|conditions| {
+            conditions
+                .iter()
+                .map(|condition| {
+                    serde_json::json!({
+                        "type": condition.get("type"),
+                        "status": condition.get("status"),
+                        "reason": condition.get("reason"),
+                        "message": condition.get("message"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "generation": deployment.pointer("/metadata/generation"),
+        "spec_replicas": deployment.pointer("/spec/replicas"),
+        "observed_generation": deployment.pointer("/status/observedGeneration"),
+        "updated_replicas": deployment.pointer("/status/updatedReplicas"),
+        "ready_replicas": deployment.pointer("/status/readyReplicas"),
+        "available_replicas": deployment.pointer("/status/availableReplicas"),
+        "unavailable_replicas": deployment.pointer("/status/unavailableReplicas"),
+        "conditions": conditions,
+    }))
+}
+
+/// Return whether a provider backend has completed its requested one-replica rollout.
+fn provider_backend_is_ready(state: &serde_json::Value) -> bool {
+    let generation = state.get("generation").and_then(serde_json::Value::as_u64);
+    let observed_generation = state.get("observed_generation").and_then(serde_json::Value::as_u64);
+    state.get("spec_replicas").and_then(serde_json::Value::as_u64) == Some(1)
+        && state.get("updated_replicas").and_then(serde_json::Value::as_u64) == Some(1)
+        && state.get("ready_replicas").and_then(serde_json::Value::as_u64) == Some(1)
+        && state.get("available_replicas").and_then(serde_json::Value::as_u64) == Some(1)
+        && generation.is_some_and(|generation| observed_generation.is_some_and(|observed| observed >= generation))
+}
+
+/// Wait for a fully observed provider backend rollout within the caller's budget.
+fn wait_for_provider_backend_ready(
+    context: &str,
+    deployment_name: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    wait_for_combined_site_data_plane_with_timeout(
+        &format!("provider backend {deployment_name} readiness"),
+        timeout,
+        || {
+            let state = read_provider_backend_state(context, deployment_name)?;
+            if provider_backend_is_ready(&state) {
+                Ok(state)
+            } else {
+                Err(format!("deployment_state={}", serde_json::to_string(&state)?).into())
+            }
+        },
+    )
+}
+
 /// Guarantee central provider restoration regardless of test outcome.
 fn ensure_central_provider_restored() -> Result<(), Box<dyn std::error::Error>> {
     let central_context = "kind-grid-combined-central";
@@ -4385,31 +4493,11 @@ fn ensure_central_provider_restored() -> Result<(), Box<dyn std::error::Error>> 
         .into());
     }
 
-    poll_until(
-        || {
-            let ready_output = Command::new("kubectl")
-                .args([
-                    "get",
-                    &format!("deployment/{CENTRAL_PROVIDER_BACKEND}"),
-                    "--context",
-                    central_context,
-                    "-n",
-                    "grid-system",
-                    "-o",
-                    "jsonpath={.status.readyReplicas}",
-                ])
-                .output();
-            match ready_output {
-                Ok(output) if output.status.success() => {
-                    let count = String::from_utf8_lossy(&output.stdout);
-                    if count.trim() == "1" { Ok(Some(())) } else { Ok(None) }
-                },
-                _ => Ok(None),
-            }
-        },
-        Duration::from_secs(60),
-        Duration::from_secs(3),
-    )?;
+    drop(wait_for_provider_backend_ready(
+        central_context,
+        CENTRAL_PROVIDER_BACKEND,
+        COMBINED_SITE_DATA_PLANE_WAIT,
+    )?);
     wait_for_site_model_on_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
     Ok(())
 }
@@ -4448,77 +4536,27 @@ fn assert_provider_restoration(client: &StableCurlClient) -> AssertionResult {
         ));
     }
 
-    // Poll until provider is actually ready
-    let timeout = Duration::from_secs(60);
-    let interval = Duration::from_secs(3);
-    let restoration_result = poll_until(
-        || {
-            let ready_output = Command::new("kubectl")
-                .args([
-                    "get",
-                    &format!("deployment/{CENTRAL_PROVIDER_BACKEND}"),
-                    "--context",
-                    central_context,
-                    "-n",
-                    "grid-system",
-                    "-o",
-                    "jsonpath={.status.readyReplicas}",
-                ])
-                .output();
-
-            match ready_output {
-                Ok(output) if output.status.success() => {
-                    let ready_count = String::from_utf8_lossy(&output.stdout);
-                    if ready_count.trim() == "1" {
-                        Ok(Some(()))
-                    } else {
-                        Ok(None)
-                    }
-                },
-                _ => Ok(None),
-            }
+    let provider_state = match wait_for_provider_backend_ready(
+        central_context,
+        CENTRAL_PROVIDER_BACKEND,
+        COMBINED_SITE_PROVIDER_STARTUP_WAIT,
+    ) {
+        Ok(state) => state,
+        Err(error) => {
+            observed_facts.insert(
+                "restoration_timeout_reason".to_owned(),
+                serde_json::Value::String(error.to_string()),
+            );
+            return Ok(proof_failure(
+                "Provider restoration did not complete within the VCR startup budget",
+                observed_facts,
+                start.elapsed(),
+            ));
         },
-        timeout,
-        interval,
-    );
-
-    if restoration_result.is_err() {
-        observed_facts.insert(
-            "restoration_timeout_reason".to_owned(),
-            serde_json::Value::String("Provider backend did not become ready within timeout".to_owned()),
-        );
-        return Ok(proof_failure(
-            "Provider restoration did not complete within timeout",
-            observed_facts,
-            start.elapsed(),
-        ));
-    }
-
-    // Verify provider gateway is ready
-    let ready_output = Command::new("kubectl")
-        .args([
-            "get",
-            &format!("deployment/{CENTRAL_PROVIDER_BACKEND}"),
-            "--context",
-            central_context,
-            "-n",
-            "grid-system",
-            "-o",
-            "jsonpath={.status.readyReplicas}",
-        ])
-        .output()?;
-
-    let provider_ready = if ready_output.status.success() {
-        let ready_count = String::from_utf8_lossy(&ready_output.stdout);
-        ready_count.trim() == "1"
-    } else {
-        false
     };
 
-    observed_facts.insert(
-        "provider_backend_ready".to_owned(),
-        serde_json::Value::Bool(provider_ready),
-    );
+    observed_facts.insert("provider_backend_ready".to_owned(), serde_json::Value::Bool(true));
+    observed_facts.insert("provider_backend_state".to_owned(), provider_state);
 
     wait_for_site_model_on_all_sites("central", PRIMARY_MODEL, Duration::from_secs(180))?;
 
@@ -4563,7 +4601,7 @@ fn assert_provider_restoration(client: &StableCurlClient) -> AssertionResult {
         serde_json::Value::String(last_restoration_observation.into_inner()),
     );
 
-    if provider_ready && restored_candidate_selected {
+    if restored_candidate_selected {
         Ok(proof_success(
             "Provider restoration re-admitted the provider to the accepted round-robin group",
             observed_facts,
@@ -8450,18 +8488,30 @@ spec:
               value: "{SECONDARY_MODEL}"
             - name: MOCK_PD_ROLE
               value: "both"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: VLLM_PORT
               value: "8000"
             - name: MOCK_MAX_NUM_SEQS
               value: "4"
             - name: MOCK_KV_CACHE_SIZE
               value: "64"
+            - name: MOCK_TOKENS_PER_BLOCK
+              value: "16"
             - name: MOCK_MAX_MODEL_LEN
               value: "512"
             - name: MOCK_TTFT_MS
               value: "50"
             - name: MOCK_ITL_MS
               value: "20"
+            - name: MOCK_TIME_FACTOR_UNDER_LOAD
+              value: "2.0"
           ports:
             - name: http
               containerPort: 8000
@@ -8471,12 +8521,22 @@ spec:
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 3
           startupProbe:
             httpGet:
               path: /v1/models
               port: 8000
+            initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: false
@@ -8549,24 +8609,8 @@ spec:
     kubectl::apply_manifest(&context, &service)?;
     kubectl::apply_manifest(&context, &inference_provider)?;
 
-    let rollout = Command::new("kubectl")
-        .args([
-            "--context",
-            &context,
-            "-n",
-            GRID_SYSTEM_NS,
-            "rollout",
-            "status",
-            &format!("deployment/{deploy_name}"),
-            "--timeout=120s",
-        ])
-        .output()?;
-    if !rollout.status.success() {
-        return Err(format!(
-            "secondary VCR provider deployment rollout failed: {}",
-            String::from_utf8_lossy(&rollout.stderr)
-        )
-        .into());
+    if let Err(error) = wait_for_provider_backend_ready(&context, &deploy_name, COMBINED_SITE_PROVIDER_STARTUP_WAIT) {
+        return Err(format!("secondary VCR provider deployment did not become ready: {error}").into());
     }
     eprintln!("  [OK] {site}: secondary VCR provider deployed ({deploy_name}, {provider_name})");
     Ok(())
@@ -10649,6 +10693,46 @@ mod tests {
     fn deployment_zero_rejects_desired_or_active_replicas() {
         assert!(!deployment_scaled_to_zero("1:1:1:1"));
         assert!(!deployment_scaled_to_zero("0:1::"));
+    }
+
+    #[test]
+    fn provider_backend_requires_a_fully_observed_available_replica() {
+        let ready = serde_json::json!({
+            "generation": 7,
+            "spec_replicas": 1,
+            "observed_generation": 7,
+            "updated_replicas": 1,
+            "ready_replicas": 1,
+            "available_replicas": 1,
+        });
+        assert!(provider_backend_is_ready(&ready));
+
+        for field in [
+            "spec_replicas",
+            "updated_replicas",
+            "ready_replicas",
+            "available_replicas",
+        ] {
+            let mut incomplete = ready.clone();
+            incomplete
+                .as_object_mut()
+                .unwrap_or_else(|| std::process::abort())
+                .insert(field.to_owned(), serde_json::json!(0));
+            assert!(
+                !provider_backend_is_ready(&incomplete),
+                "restoration must reject an incomplete {field} counter"
+            );
+        }
+
+        let mut stale = ready;
+        stale
+            .as_object_mut()
+            .unwrap_or_else(|| std::process::abort())
+            .insert("observed_generation".to_owned(), serde_json::json!(6));
+        assert!(
+            !provider_backend_is_ready(&stale),
+            "restoration must reject status from an older Deployment generation"
+        );
     }
 
     #[test]
