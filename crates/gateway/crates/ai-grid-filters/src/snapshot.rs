@@ -58,7 +58,7 @@ pub struct RouteSnapshot {
     /// (site, cluster) pairs within the series cap; over-cap pairs get noop decision counters.
     admitted_pairs: BTreeSet<SitePair>,
 
-    /// Each candidate's site decision counters, parallel to `candidates`.
+    /// Each inference candidate's site/cluster/model counters, parallel to `candidates`.
     pub decisions: Vec<SiteDecisions>,
 
     /// Models answering 503 because every healthy site serving them is past full.
@@ -601,7 +601,7 @@ pub(crate) fn decisions_for(candidates: &[RouteCandidate], admitted: &BTreeSet<S
         .map(|candidate| {
             let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
             if admitted.contains(&key) {
-                SiteDecisions::new(&candidate.site, &candidate.cluster)
+                SiteDecisions::new(candidate)
             } else {
                 SiteDecisions::noop()
             }
