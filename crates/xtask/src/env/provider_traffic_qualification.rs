@@ -4959,7 +4959,7 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         let gateway_posts_before: BTreeMap<String, u64> = PROVIDER_RESOURCES
             .iter()
-            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count(site)?)))
+            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count_cold(site)?)))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         let empty_receipt_boundary = embedded_serving_log_boundary()?;
         patch_provider_selector(provider_a_state, "grid258-regional-locked-withdrawn")?;
@@ -4991,7 +4991,7 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         let gateway_posts_after: BTreeMap<String, u64> = PROVIDER_RESOURCES
             .iter()
-            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count(site)?)))
+            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count_cold(site)?)))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         if metrics_before != metrics_after {
             return Err(format!(
@@ -7289,6 +7289,7 @@ mod tests {
             "a cold gateway has no POST series until it handles a POST"
         );
         assert_eq!(parse_provider_gateway_post_count("").ok(), None);
+        assert!(parse_provider_gateway_post_count("praxis_http_requests_total{method=\"POST\"} invalid").is_err());
     }
 
     #[test]

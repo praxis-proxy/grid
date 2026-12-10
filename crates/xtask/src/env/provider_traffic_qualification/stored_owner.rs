@@ -272,7 +272,7 @@ fn tagged_id(body: &Value, prefix: &str, owner: &str) -> Result<String, Box<dyn 
         .and_then(|(_, rest)| rest.split_once('.'))
         .filter(|(mark, _)| is_hex(mark, 8))
         .and_then(|(_, rest)| rest.split_once('.'))
-        .is_some_and(|(mac, upstream)| (mac.is_empty() || is_hex(mac, 16)) && upstream.starts_with(prefix));
+        .is_some_and(|(mac, upstream)| (mac.is_empty() || is_hex(mac, 16)) && !upstream.is_empty());
     if !valid {
         return Err(format!("state ID lacks the expected Grid {owner} tag: {id}").into());
     }
@@ -335,7 +335,7 @@ fn require_receipt_delta(
 fn gateway_counts() -> Result<BTreeMap<String, u64>, Box<dyn std::error::Error>> {
     PROVIDER_RESOURCES
         .iter()
-        .map(|(site, _)| Ok(((*site).to_owned(), super::read_provider_gateway_post_count(site)?)))
+        .map(|(site, _)| Ok(((*site).to_owned(), super::read_provider_gateway_post_count_cold(site)?)))
         .collect()
 }
 
@@ -526,10 +526,11 @@ mod tests {
     #[test]
     fn state_ids_require_the_expected_site_and_grid_tag() -> Result<(), Box<dyn std::error::Error>> {
         for prefix in ["resp_", "conv_"] {
-            let id = format!("{prefix}provider-a.0123abcd..{prefix}provider-a-1");
+            let id = format!("{prefix}provider-a.0123abcd..provider-a-1");
             assert_eq!(tagged_id(&json!({"id": id}), prefix, "provider-a")?, id);
             for (invalid, owner) in [
                 (id, "provider-b"),
+                (format!("{prefix}provider-a.0123abcd.."), "provider-a"),
                 (format!("{prefix}provider-a-1"), "provider-a"),
                 (format!("{prefix}provider-a.not-hex..{prefix}upstream"), "provider-a"),
             ] {
@@ -555,7 +556,7 @@ mod tests {
 
     #[test]
     fn successful_state_probes_require_json_and_two_matching_attributions() -> Result<(), Box<dyn std::error::Error>> {
-        let response = parse_response(b"HTTP/1.1 200 OK\r\nx-grid-test-provider: provider-a\r\nx-grid-provider-traffic-provider-gateway: provider-a\r\n\r\n{\"id\":\"resp_provider-a.0123abcd..resp_provider-a-1\"}\nGRID258_HTTP_STATUS:200\n")?;
+        let response = parse_response(b"HTTP/1.1 200 OK\r\nx-grid-test-provider: provider-a\r\nx-grid-provider-traffic-provider-gateway: provider-a\r\n\r\n{\"id\":\"resp_provider-a.0123abcd..provider-a-1\"}\nGRID258_HTTP_STATUS:200\n")?;
         require_owner(&response, "provider-a")?;
         let wrong_owner = require_owner(&response, "provider-b")
             .err()
