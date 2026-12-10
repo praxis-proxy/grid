@@ -3238,12 +3238,14 @@ fn add_combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> Result<
 
 /// Build the embedded `grid_site_route` reference and its delegated config contract.
 ///
-/// `grid_site_route` follows the operator-rendered endpoint inventory rather
-/// than declared provider hops. The delegated chart rolls each revision only
-/// after the operator has staged its generated Praxis config and serving data.
+/// Only the central provider is explicit because it is this site's own backend.
+/// Remote providers must remain in peer catalogs so the operator can derive their
+/// verified hops from the enrolled `GridSite` records. The delegated chart rolls
+/// each revision only after the operator stages its generated config and serving data.
 fn combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> serde_json::Value {
     let cluster_endpoints: Vec<_> = endpoints
         .iter()
+        .filter(|endpoint| endpoint.get("site").and_then(serde_json::Value::as_str) == Some("central"))
         .map(|endpoint| {
             serde_json::json!({
                 "cluster": endpoint.get("cluster"),
@@ -8280,14 +8282,7 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
             let (gateway, signals) = endpoints.get(remote).ok_or("missing peer endpoints")?;
             peers.insert(
                 (*remote).to_owned(),
-                serde_json::json!({
-                    "address": gateway,
-                    "digest": certs::site_certificate_fingerprint(remote)?,
-                    "signalsEndpoint": {
-                        "address": signals,
-                        "serverName": format!("{remote}.grid.internal"),
-                    },
-                }),
+                local_peer_values(remote, gateway, signals, &certs::site_certificate_fingerprint(remote)?),
             );
         }
         let context = format!("kind-grid-combined-{local}");
@@ -8325,6 +8320,20 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("  [OK] {local}: both declared peers Active");
     }
     Ok(())
+}
+
+/// Build the Local peer values, including topology geography used by regional policies.
+fn local_peer_values(remote: &str, gateway: &str, signals: &str, digest: &str) -> serde_json::Value {
+    serde_json::json!({
+        "address": gateway,
+        "digest": digest,
+        "region": remote,
+        "zone": format!("{remote}-1"),
+        "signalsEndpoint": {
+            "address": signals,
+            "serverName": format!("{remote}.grid.internal"),
+        },
+    })
 }
 
 /// Build the only values override passed to the Local peer-declaration Helm upgrade.
@@ -10536,13 +10545,26 @@ mod tests {
     }
 
     #[test]
-    fn embedded_grid_site_route_ref_allows_operator_serving_config_publication() {
+    fn embedded_grid_site_route_ref_keeps_remote_clusters_in_peer_catalogs() {
         let endpoint = serde_json::json!({
+            "site": "central",
             "cluster": "vcr-central-provider",
             "address": "10.0.0.2:30443",
             "transport": {"mode": "mutual_tls", "sni": "central.grid.internal"},
         });
-        let gateway = combined_embedded_gateway_ref(&[endpoint]);
+        let east = serde_json::json!({
+            "site": "east",
+            "cluster": "vcr-east-provider",
+            "address": "10.0.0.4:30443",
+            "transport": {"mode": "mutual_tls", "sni": "east.grid.internal"},
+        });
+        let west = serde_json::json!({
+            "site": "west",
+            "cluster": "vcr-west-provider",
+            "address": "10.0.0.3:30443",
+            "transport": {"mode": "mutual_tls", "sni": "west.grid.internal"},
+        });
+        let gateway = combined_embedded_gateway_ref(&[endpoint, east, west]);
 
         assert_eq!(
             gateway.get("name").and_then(serde_json::Value::as_str),
@@ -10584,6 +10606,21 @@ mod tests {
                 .map(Vec::len),
             Some(0),
             "grid_site_route derives verified hops from its rendered cluster endpoints"
+        );
+        assert_eq!(
+            gateway
+                .pointer("/praxisConfig/clusterEndpoints")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(1),
+            "only the central site's own provider cluster is locally reserved"
+        );
+        assert_eq!(
+            gateway
+                .pointer("/praxisConfig/clusterEndpoints/0/cluster")
+                .and_then(serde_json::Value::as_str),
+            Some("vcr-central-provider"),
+            "remote provider endpoints remain derived from peer catalogs and GridSite egress"
         );
     }
 
@@ -12417,14 +12454,12 @@ spec:
                 for remote in CLUSTERS.iter().filter(|remote| **remote != *cluster) {
                     peers.insert(
                         (*remote).to_owned(),
-                        serde_json::json!({
-                            "address": format!("https://{remote}.grid.internal:8443"),
-                            "digest": format!("{remote}-certificate-digest"),
-                            "signalsEndpoint": {
-                                "address": format!("https://{remote}.grid.internal:9091"),
-                                "serverName": format!("{remote}.grid.internal"),
-                            },
-                        }),
+                        local_peer_values(
+                            remote,
+                            &format!("https://{remote}.grid.internal:8443"),
+                            &format!("https://{remote}.grid.internal:9091"),
+                            &format!("{remote}-certificate-digest"),
+                        ),
                     );
                 }
                 let peer_override = local_peers_values_override(peers);
@@ -12451,6 +12486,19 @@ spec:
                     Some(CLUSTERS.len() - 1),
                     "{cluster} peer upgrade declares both remote sites"
                 );
+                for remote in CLUSTERS.iter().filter(|remote| **remote != *cluster) {
+                    assert_eq!(
+                        at(&effective_values, &["peers", remote, "region"]).as_str(),
+                        Some(*remote),
+                        "{cluster} declares {remote}'s region for regional routing"
+                    );
+                    let expected_zone = format!("{remote}-1");
+                    assert_eq!(
+                        at(&effective_values, &["peers", remote, "zone"]).as_str(),
+                        Some(expected_zone.as_str()),
+                        "{cluster} declares {remote}'s zone for regional routing"
+                    );
+                }
             }
         }
     }
