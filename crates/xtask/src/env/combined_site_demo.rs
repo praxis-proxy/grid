@@ -3210,7 +3210,7 @@ fn add_combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> Result<
     {
         return Ok(());
     }
-    gateways.push(combined_embedded_gateway_ref(endpoints));
+    gateways.push(combined_embedded_gateway_ref(endpoints, membership()));
     let patch = serde_json::json!({"spec": {"consumerGateways": gateways}}).to_string();
     let patched = Command::new("kubectl")
         .args([
@@ -3238,14 +3238,17 @@ fn add_combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> Result<
 
 /// Build the embedded `grid_site_route` reference and its delegated config contract.
 ///
-/// Only the central provider is explicit because it is this site's own backend.
-/// Remote providers must remain in peer catalogs so the operator can derive their
-/// verified hops from the enrolled `GridSite` records. The delegated chart rolls
+/// Local membership declares only the central endpoint and derives remote hops
+/// from verified peer catalogs. SWIM membership keeps explicit endpoints for all
+/// providers. The delegated chart rolls
 /// each revision only after the operator stages its generated config and serving data.
-fn combined_embedded_gateway_ref(endpoints: &[serde_json::Value]) -> serde_json::Value {
+fn combined_embedded_gateway_ref(endpoints: &[serde_json::Value], membership: Membership) -> serde_json::Value {
     let cluster_endpoints: Vec<_> = endpoints
         .iter()
-        .filter(|endpoint| endpoint.get("site").and_then(serde_json::Value::as_str) == Some("central"))
+        .filter(|endpoint| {
+            membership == Membership::Swim
+                || endpoint.get("site").and_then(serde_json::Value::as_str) == Some("central")
+        })
         .map(|endpoint| {
             serde_json::json!({
                 "cluster": endpoint.get("cluster"),
@@ -10564,7 +10567,20 @@ mod tests {
             "address": "10.0.0.3:30443",
             "transport": {"mode": "mutual_tls", "sni": "west.grid.internal"},
         });
-        let gateway = combined_embedded_gateway_ref(&[endpoint, east, west]);
+        let endpoints = [endpoint, east, west];
+        let gateway = combined_embedded_gateway_ref(&endpoints, Membership::Local);
+        let swim_gateway = combined_embedded_gateway_ref(&endpoints, Membership::Swim);
+        let swim_clusters: Vec<_> = swim_gateway
+            .pointer("/praxisConfig/clusterEndpoints")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|endpoint| endpoint.get("cluster").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            swim_clusters,
+            ["vcr-central-provider", "vcr-east-provider", "vcr-west-provider"]
+        );
 
         assert_eq!(
             gateway.get("name").and_then(serde_json::Value::as_str),
