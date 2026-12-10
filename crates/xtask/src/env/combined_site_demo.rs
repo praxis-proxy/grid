@@ -7020,12 +7020,26 @@ fn render_config_for_mode(
     external_site: Option<&str>,
     mode: DemoMode,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    render_config_for_membership(content, external_provider, external_site, mode, membership())
+}
+
+/// Render the Forge configuration for an explicit membership mode.
+///
+/// Keeping membership explicit here lets tests exercise the same image, signal, and site-value layering as
+/// production without depending on the process-wide run state.
+fn render_config_for_membership(
+    content: &str,
+    external_provider: Option<&ExternalProviderDescriptor>,
+    external_site: Option<&str>,
+    mode: DemoMode,
+    membership: Membership,
+) -> Result<String, Box<dyn std::error::Error>> {
     let mut config: serde_yaml::Value = serde_yaml::from_str(content)?;
     apply_image_overrides(&mut config)?;
     if mode == DemoMode::Full {
         apply_poll_signal_transport(&mut config)?;
     }
-    if membership() == Membership::Local {
+    if membership == Membership::Local {
         apply_local_membership(&mut config)?;
     }
     match (external_provider, external_site) {
@@ -7116,6 +7130,10 @@ fn apply_local_membership(config: &mut serde_yaml::Value) -> Result<(), Box<dyn 
             {
                 network.remove("seeds");
                 network.remove("swim");
+                if let Some(tls) = network.get_mut("tls").and_then(serde_yaml::Value::as_mapping_mut) {
+                    tls.remove("swimKeyRef");
+                    tls.remove("swimKeySecretRef");
+                }
             }
             values.insert("grid".into(), local.clone());
         }
@@ -8287,7 +8305,7 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
                 "--reuse-values",
                 "--set-json",
             ])
-            .arg(format!("peers={}", serde_json::Value::Object(peers)))
+            .arg(local_peers_values_override(peers))
             .output()?;
         if !output.status.success() {
             return Err(format!(
@@ -8307,6 +8325,11 @@ fn declare_local_peers() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("  [OK] {local}: both declared peers Active");
     }
     Ok(())
+}
+
+/// Build the only values override passed to the Local peer-declaration Helm upgrade.
+fn local_peers_values_override(peers: serde_json::Map<String, serde_json::Value>) -> String {
+    format!("peers={}", serde_json::Value::Object(peers))
 }
 
 /// Configure external provider in the specified site with site-specific placement.
@@ -12310,7 +12333,7 @@ spec:
     }
 
     #[test]
-    fn local_membership_rewrites_every_site_without_swim() {
+    fn local_render_and_peer_upgrade_omit_swim_key_for_every_site() {
         /// The value at `path`. An absent node aborts the test.
         fn at<'value>(value: &'value serde_yaml::Value, path: &[&str]) -> &'value serde_yaml::Value {
             path.iter()
@@ -12330,39 +12353,145 @@ spec:
         }
 
         let source = include_str!("../../../../tests/e2e/topologies/grid-combined-site/forge.yaml");
-        let mut config: serde_yaml::Value = serde_yaml::from_str(source).unwrap();
-        apply_local_membership(&mut config).unwrap();
-        for cluster in CLUSTERS {
-            let operator = format!("{cluster}-operator-base");
-            let values = at(step(&config, &operator, "helm"), &["values"]);
-            assert_eq!(
-                at(values, &["grid", "membership", "source"]),
-                "Local",
-                "{cluster} operator runs Local"
-            );
-            let swim: serde_yaml::Value = serde_yaml::from_str(&format!("siteName: {cluster}")).unwrap();
-            assert_eq!(at(values, &["swim"]), &swim, "{cluster} keeps only its site name");
-            assert_eq!(
-                at(values, &["signals", "service", "type"]),
-                "NodePort",
-                "{cluster} signals are reachable"
-            );
+        for mode in [DemoMode::Quick, DemoMode::Full] {
+            let rendered = render_config_for_membership(source, None, None, mode, Membership::Local)
+                .unwrap_or_else(|_| std::process::abort());
+            let config: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap_or_else(|_| std::process::abort());
 
-            let site = at(step(&config, &format!("{cluster}-site"), "helm"), &["values"]);
-            assert_eq!(
-                at(site, &["grid", "membership", "source"]),
-                "Local",
-                "{cluster} GridNetwork declares Local"
-            );
-            assert!(site.get("commonLabels").is_none(), "{cluster} has no discovery label");
-            assert!(
-                at(site, &["gridNetwork"]).get("swim").is_none(),
-                "{cluster} has no SWIM block"
-            );
-            assert!(
-                at(site, &["gridNetwork"]).get("seeds").is_none(),
-                "{cluster} has no SWIM seeds"
-            );
+            for cluster in CLUSTERS {
+                let operator = format!("{cluster}-operator-base");
+                let operator_values = at(step(&config, &operator, "helm"), &["values"]);
+                assert_eq!(
+                    at(operator_values, &["grid", "membership", "source"]),
+                    "Local",
+                    "{cluster} operator runs Local in {mode:?} mode"
+                );
+                let swim: serde_yaml::Value =
+                    serde_yaml::from_str(&format!("siteName: {cluster}")).unwrap_or_else(|_| std::process::abort());
+                assert_eq!(
+                    at(operator_values, &["swim"]),
+                    &swim,
+                    "{cluster} keeps only its site name in {mode:?} mode"
+                );
+                assert_eq!(
+                    at(operator_values, &["signals", "service", "type"]),
+                    "NodePort",
+                    "{cluster} signals are reachable in {mode:?} mode"
+                );
+
+                let site_name = format!("{cluster}-site");
+                let site = at(step(&config, &site_name, "helm"), &["values"]).clone();
+                assert_eq!(
+                    at(&site, &["grid", "membership", "source"]),
+                    "Local",
+                    "{cluster} GridNetwork declares Local in {mode:?} mode"
+                );
+                assert!(site.get("commonLabels").is_none(), "{cluster} has no discovery label");
+                assert!(
+                    at(&site, &["gridNetwork"]).get("swim").is_none(),
+                    "{cluster} has no SWIM block"
+                );
+                assert!(
+                    at(&site, &["gridNetwork"]).get("seeds").is_none(),
+                    "{cluster} has no SWIM seeds"
+                );
+                let tls = at(&site, &["gridNetwork", "tls"]);
+                assert!(
+                    tls.get("swimKeyRef").is_none() && tls.get("swimKeySecretRef").is_none(),
+                    "{cluster} has no SWIM key reference in {mode:?} mode"
+                );
+                assert!(tls.get("caSecretRef").is_some(), "{cluster} keeps its CA reference");
+                assert!(
+                    tls.get("siteSecretRef").is_some(),
+                    "{cluster} keeps its site identity reference"
+                );
+                if mode == DemoMode::Full {
+                    assert_eq!(
+                        at(&site, &["gridNetwork", "signalTransport", "mode"]),
+                        "poll",
+                        "{cluster} Full-mode values use poll signals"
+                    );
+                }
+
+                let mut peers = serde_json::Map::new();
+                for remote in CLUSTERS.iter().filter(|remote| **remote != *cluster) {
+                    peers.insert(
+                        (*remote).to_owned(),
+                        serde_json::json!({
+                            "address": format!("https://{remote}.grid.internal:8443"),
+                            "digest": format!("{remote}-certificate-digest"),
+                            "signalsEndpoint": {
+                                "address": format!("https://{remote}.grid.internal:9091"),
+                                "serverName": format!("{remote}.grid.internal"),
+                            },
+                        }),
+                    );
+                }
+                let peer_override = local_peers_values_override(peers);
+                let (override_key, override_json) =
+                    peer_override.split_once('=').unwrap_or_else(|| std::process::abort());
+                assert_eq!(override_key, "peers", "the peer upgrade only overrides peers");
+                let peer_values: serde_json::Value =
+                    serde_json::from_str(override_json).unwrap_or_else(|_| std::process::abort());
+                let peer_values = serde_yaml::to_value(peer_values).unwrap_or_else(|_| std::process::abort());
+                let mut effective_values = site;
+                effective_values
+                    .as_mapping_mut()
+                    .unwrap_or_else(|| std::process::abort())
+                    .insert(serde_yaml::Value::String("peers".to_owned()), peer_values);
+                let effective_tls = at(&effective_values, &["gridNetwork", "tls"]);
+                assert!(
+                    effective_tls.get("swimKeyRef").is_none() && effective_tls.get("swimKeySecretRef").is_none(),
+                    "{cluster} peer-declaration --reuse-values upgrade keeps SWIM key refs absent"
+                );
+                assert_eq!(
+                    at(&effective_values, &["peers"])
+                        .as_mapping()
+                        .map(serde_yaml::Mapping::len),
+                    Some(CLUSTERS.len() - 1),
+                    "{cluster} peer upgrade declares both remote sites"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swim_render_keeps_swim_key_reference_for_every_site() {
+        let source = include_str!("../../../../tests/e2e/topologies/grid-combined-site/forge.yaml");
+        for mode in [DemoMode::Quick, DemoMode::Full] {
+            let rendered = render_config_for_membership(source, None, None, mode, Membership::Swim)
+                .unwrap_or_else(|_| std::process::abort());
+            let config: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap_or_else(|_| std::process::abort());
+            for cluster in CLUSTERS {
+                let site = config
+                    .get("spec")
+                    .and_then(|spec| spec.get("stacks"))
+                    .and_then(|stacks| stacks.get(format!("{cluster}-site")))
+                    .and_then(|site| site.get("steps"))
+                    .and_then(serde_yaml::Value::as_sequence)
+                    .and_then(|steps| {
+                        steps
+                            .iter()
+                            .find(|step| step.get("type").and_then(serde_yaml::Value::as_str) == Some("helm"))
+                    })
+                    .and_then(|step| step.get("values"))
+                    .unwrap_or_else(|| std::process::abort());
+                let swim_key_name = site
+                    .get("gridNetwork")
+                    .and_then(|value| value.get("tls"))
+                    .and_then(|value| value.get("swimKeySecretRef"))
+                    .and_then(|value| value.get("name"))
+                    .and_then(serde_yaml::Value::as_str)
+                    .unwrap_or_else(|| std::process::abort());
+                assert_eq!(
+                    swim_key_name, "grid-swim-key",
+                    "{cluster} retains SWIM key in {mode:?} mode"
+                );
+                assert!(
+                    site.get("commonLabels").is_some(),
+                    "{cluster} retains the discovery label in {mode:?} mode"
+                );
+            }
         }
     }
 }
