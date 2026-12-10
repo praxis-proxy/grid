@@ -1,4 +1,6 @@
 //! Narrated, evidence-backed provider-traffic qualification scenarios.
+mod stored_owner;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -4667,6 +4669,7 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
     let mut original_policies = None;
     let mut provider_a = None;
     let mut provider_a_withdrawn = false;
+    let mut state_backends = Vec::new();
 
     let body = (|| -> Result<(), Box<dyn std::error::Error>> {
         if !embedded_gateway_enabled {
@@ -4847,6 +4850,12 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
         );
 
         let recovered_digest = serving_snapshot_digest(&recovered_serving)?;
+        stored_owner::qualify_owner_exclusion(
+            &mut state_backends,
+            &mut facts,
+            &recovered.semantic_revision,
+            &recovered_serving,
+        )?;
         let locked_policy = qualification_locked_policy();
         let locked_receipt_boundary = embedded_serving_log_boundary()?;
         let locked_previous = set_regional_policy(Some(&locked_policy))?;
@@ -4874,9 +4883,8 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
             "locked grid_site_route request",
         )?;
 
-        // Bind one session through each consumer before making the lock empty.
-        // The subsequent empty revision must invalidate those bindings rather
-        // than retain an otherwise excluded provider for existing work.
+        // Only intelligent_route consumes X-Session-Id. Embedded stored-owner
+        // routing is qualified separately with Grid-tagged API identifiers.
         let locked_session = "grid258-regional-locked-session";
         require_provider(
             &send_lifecycle_request(Some(locked_session))?,
@@ -4886,8 +4894,9 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
         require_provider(
             &send_embedded_lifecycle_request(Some(locked_session))?,
             "provider-a",
-            "locked grid_site_route session establishment",
+            "locked grid_site_route ordinary chat request",
         )?;
+        let locked_owners = stored_owner::establish(&mut facts, "locked")?;
 
         // Kubernetes rejects an invalid public policy update; its currently serving revision must remain intact.
         let context = cluster_context(CONSUMER_SITE);
@@ -4950,7 +4959,7 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         let gateway_posts_before: BTreeMap<String, u64> = PROVIDER_RESOURCES
             .iter()
-            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count(site)?)))
+            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count_cold(site)?)))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         let empty_receipt_boundary = embedded_serving_log_boundary()?;
         patch_provider_selector(provider_a_state, "grid258-regional-locked-withdrawn")?;
@@ -4975,13 +4984,14 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
         for (index, response) in no_route_requests.iter().enumerate() {
             require_no_route(response, &format!("locked no-route request {index}"))?;
         }
+        stored_owner::require_excluded(&locked_owners, &mut facts, "empty_overlay")?;
         let metrics_after: BTreeMap<String, u64> = PROVIDER_RESOURCES
             .iter()
             .map(|(site, _)| Ok(((*site).to_owned(), read_backend_success_count(site)?)))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         let gateway_posts_after: BTreeMap<String, u64> = PROVIDER_RESOURCES
             .iter()
-            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count(site)?)))
+            .map(|(site, _)| Ok(((*site).to_owned(), read_provider_gateway_post_count_cold(site)?)))
             .collect::<Result<_, Box<dyn std::error::Error>>>()?;
         if metrics_before != metrics_after {
             return Err(format!(
@@ -4996,6 +5006,10 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
             .into());
         }
         facts.insert("locked_empty_overlay".to_owned(), serde_json::json!(empty.candidates));
+        facts.insert(
+            "locked_empty_revision".to_owned(),
+            serde_json::json!(empty.semantic_revision),
+        );
         facts.insert("locked_empty_serving_config".to_owned(), empty_serving);
         facts.insert(
             "locked_empty_serving_log".to_owned(),
@@ -5034,11 +5048,14 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
     let policy_restore_serving = read_grid_serving_snapshot(&cluster_context(CONSUMER_SITE)).ok();
     let policy_restore_receipt_boundary = embedded_serving_log_boundary();
     let mut restoration_error = None;
+    if let Err(error) = stored_owner::restore(&state_backends) {
+        restoration_error = Some(format!("stored-state backends: {error}"));
+    }
     if provider_a_withdrawn
         && let Some(provider_a) = provider_a.as_ref()
         && let Err(error) = patch_provider_selector(provider_a, &provider_a.selector_value)
     {
-        restoration_error = Some(format!("provider A selector: {error}"));
+        restoration_error.get_or_insert_with(|| format!("provider A selector: {error}"));
     }
     if let Some(original_policies) = original_policies.as_ref()
         && let Err(error) = replace_regional_policies(original_policies)
@@ -5101,7 +5118,7 @@ fn assert_regional_policy_consumers(embedded_gateway_enabled: bool) -> ProofResu
 
     match (body, restoration_error) {
         (Ok(()), None) => proof_success(
-            "affinity, sovereignty, hard lock, revision acceptance, session safety, and backend non-contact passed for both consumers",
+            "regional policy and revision acceptance passed for both consumers; sessions and stored-state owners were rejected without backend contact",
             facts,
             started.elapsed(),
         ),
@@ -5676,6 +5693,16 @@ fn send_lifecycle_request(session_id: Option<&str>) -> Result<LifecycleRequest, 
 
 /// Read a workload's pod-local metrics through a scoped port-forward.
 fn read_workload_metrics(site: &str, resource: &str, remote_port: u16) -> Result<String, Box<dyn std::error::Error>> {
+    read_workload_http(site, resource, remote_port, "/metrics")
+}
+
+/// Read one HTTP endpoint through a scoped workload port-forward.
+fn read_workload_http(
+    site: &str,
+    resource: &str,
+    remote_port: u16,
+    path: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let context = cluster_context(site);
     let local_port = find_local_tcp_port()?;
     let mapping = format!("{local_port}:{remote_port}");
@@ -5696,10 +5723,10 @@ fn read_workload_metrics(site: &str, resource: &str, remote_port: u16) -> Result
         .spawn()?;
     let _port_forward = BackendMetricsPortForward { child: Some(child) };
     if !wait_for_local_tcp_port(local_port, Duration::from_secs(10)) {
-        return Err(format!("{site}: {resource} metrics port-forward did not become ready").into());
+        return Err(format!("{site}: {resource} port-forward for {path} did not become ready").into());
     }
 
-    let url = format!("http://127.0.0.1:{local_port}/metrics");
+    let url = format!("http://127.0.0.1:{local_port}{path}");
     let output = Command::new("curl")
         .args([
             "--fail",
@@ -5714,7 +5741,7 @@ fn read_workload_metrics(site: &str, resource: &str, remote_port: u16) -> Result
         .output()?;
     if !output.status.success() {
         return Err(format!(
-            "{site}: {resource} /metrics probe through the run-scoped port-forward failed: {}",
+            "{site}: {resource} {path} probe through the run-scoped port-forward failed: {}",
             safe_truncate_str(String::from_utf8_lossy(&output.stderr).trim(), 300)
         )
         .into());
@@ -7262,6 +7289,7 @@ mod tests {
             "a cold gateway has no POST series until it handles a POST"
         );
         assert_eq!(parse_provider_gateway_post_count("").ok(), None);
+        assert!(parse_provider_gateway_post_count("praxis_http_requests_total{method=\"POST\"} invalid").is_err());
     }
 
     #[test]
