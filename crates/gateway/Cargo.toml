@@ -16,11 +16,11 @@ rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-praxis-proxy = { version = "0.8.0", default-features = false }
-praxis-core = { version = "0.8.0", package = "praxis-proxy-core", default-features = false }
-praxis-filter = { version = "0.8.0", package = "praxis-proxy-filter", default-features = false }
-praxis-protocol = { version = "0.8.0", package = "praxis-proxy-protocol", default-features = false }
-praxis-tls = { version = "0.8.0", package = "praxis-proxy-tls", default-features = false }
+praxis-proxy = { git = "https://github.com/praxis-proxy/praxis", branch = "main", default-features = false }
+praxis-core = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-core", default-features = false }
+praxis-filter = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-filter", default-features = false }
+praxis-protocol = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-protocol", default-features = false }
+praxis-tls = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-tls", default-features = false }
 httpdate = "1.0.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_yaml = { version = "0.10.7", package = "yaml_serde" }
@@ -342,26 +342,26 @@ policy-jwt-fips = ["praxis-proxy/policy-jwt-fips"]
 # package against its parent workspace. Keep Praxis releases explicit here;
 # member crates can inherit them from this workspace normally.
 version = { path = "../version" }
-praxis-proxy = { version = "0.8.0", default-features = false, features = [
+praxis-proxy = { git = "https://github.com/praxis-proxy/praxis", branch = "main", default-features = false, features = [
   "pingora",
   "config-reload",
   "admin-api",
   "otel",
   "spiffe",
 ] }
-praxis-filter = { version = "0.8.0", package = "praxis-proxy-filter", default-features = false }
-praxis-core = { version = "0.8.0", package = "praxis-proxy-core", default-features = false }
+praxis-filter = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-filter", default-features = false }
+praxis-core = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-core", default-features = false }
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = [
   "tls-provider-agnostic",
 ] }
-praxis-ai-filters = { git = "https://github.com/praxis-proxy/ai.git", rev = "0c6fd76f597f90d49cbee005ec9461ce8896b0f5", default-features = false, features = [
+praxis-ai-filters = { git = "https://github.com/praxis-proxy/ai.git", tag = "v0.14.0", default-features = false, features = [
   "opentelemetry",
 ] }
 ai-grid-filters = { path = "crates/ai-grid-filters" }
 tracing = "0.1.44"
-praxis-protocol = { version = "0.8.0", package = "praxis-proxy-protocol", default-features = false }
-praxis-tls = { version = "0.8.0", package = "praxis-proxy-tls", default-features = false }
-tokio = { version = "1.53.1", features = ["io-util", "net", "rt", "sync", "time"] }
+praxis-protocol = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-protocol", default-features = false }
+praxis-tls = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-tls", default-features = false }
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["logging", "tls12"] }
 httparse = "1.10.1"
 serde.workspace = true
@@ -379,7 +379,7 @@ tikv-jemallocator = { version = "0.7.0", features = ["background_threads"] }
 certs = { path = "../certs", default-features = false, features = ["verifier"] }
 httpdate = { workspace = true }
 rustls = { version = "0.23.46", features = ["ring"] }
-tokio = { version = "1.53.1", features = ["macros"] }
+tokio = { version = "1.54.1", features = ["macros"] }
 
 # `praxis-proxy` is imported as `praxis`; `opentelemetry-otlp` enables the
 # TLS-provider-agnostic exporter feature used by Praxis core.
