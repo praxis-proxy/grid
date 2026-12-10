@@ -139,6 +139,8 @@ docker build -f deploy/gateway/Containerfile \
   -t grid-gateway:provider-traffic-qualification .
 docker build -f crates/overlay-sync/Containerfile \
   -t grid-overlay-sync:provider-traffic-qualification .
+docker build -f crates/mock-providers/Containerfile \
+  -t grid-mock-providers:provider-traffic-qualification .
 
 # From the Praxis AI repository.
 docker build -f Containerfile \
@@ -161,6 +163,7 @@ export GRID_XTASK_GATEWAY_IMAGE=praxis-ai:provider-traffic-qualification
 export GRID_XTASK_SESSION_AFFINITY_STORE=local
 export GRID_XTASK_GRID_GATEWAY_IMAGE=grid-gateway:provider-traffic-qualification
 export GRID_XTASK_OVERLAY_SYNC_IMAGE=grid-overlay-sync:provider-traffic-qualification
+export GRID_XTASK_MOCK_PROVIDER_IMAGE=grid-mock-providers:provider-traffic-qualification
 export GRID_XTASK_SIM_IMAGE=ghcr.io/neuralmagic/vllm-vcr:vllm0.23
 export GRID_XTASK_IMAGE_PULL_POLICY=Never
 
@@ -229,9 +232,15 @@ A qualifying run demonstrates:
   Provider A while its preferred group is viable, then use only Provider B
   after A becomes unavailable and fallback is allowed; Provider C is never
   eligible because its sovereignty zone is disallowed;
+- in full mode, stored Responses and Conversations created through
+  `grid_site_route` return Grid-tagged IDs and successfully continue at their
+  owning Provider A. A restrictive policy excludes A while new requests still
+  reach B; both stored IDs are rejected without rebinding or backend contact;
 - in full mode, a locked policy admits only Provider A; after A is withdrawn,
-  an authoritative empty overlay and serving config invalidate previously
-  bound sessions without provider or backend contact;
+  an authoritative empty overlay and serving config reject previously bound
+  `intelligent_route` sessions and embedded stored-state IDs without provider
+  or backend contact. Embedded chat probes establish ordinary no-route
+  behavior, since `grid_site_route` does not consume `X-Session-Id`;
 - in full mode, last-route withdrawal publishes a new empty revision that the
   overlay-backed and embedded Grid gateway consumers both accept and serve;
 - in full mode, new and previously bound overlay-backed requests and, when
@@ -247,6 +256,21 @@ Provider identity comes from request-scoped HTTP response attribution, not only
 from logs or expected configuration. A balanced count without a repeating
 ordered cycle is insufficient for the strict round-robin proof. The cycle's
 starting provider is not significant.
+
+The regional stored-owner phase temporarily installs the existing
+`grid-mock-providers` chart in each run-owned cluster. Provider gateways retain
+their mTLS, candidate validation and credential injection, with an additional
+exact `/v1/conversations` path and a private state-mock endpoint. VCR stays in
+place for operator discovery and metrics. Conversation follow-ups use
+`POST /v1/responses` with a `conversation` reference, so they exercise owner
+selection through the same exact inference path as Response continuations.
+Backend receipts include process identity and total requests, allowing the
+qualification to detect accidental contact, rebinding and backend restarts.
+Each policy phase retains its serving digest and a receipt after the mutation
+boundary. Cleanup restores provider configurations, waits for their rollouts,
+and removes the state mocks even when a probe fails. The mock image defaults
+to `grid-mock-providers:latest`; the explicit source-built override above is
+recommended for full-mode qualification.
 
 ## Example sequence
 
