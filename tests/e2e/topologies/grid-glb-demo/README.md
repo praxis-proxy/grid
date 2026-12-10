@@ -25,7 +25,10 @@ cargo xtask env run-grid-glb-demo \
 ```
 
 The local gateway image must be built from a `praxis-proxy/ai` revision that
-contains [`provider_route`](https://github.com/praxis-proxy/ai/pull/386).
+contains [`provider_route`](https://github.com/praxis-proxy/ai/pull/386) and
+supports `session_affinity.store: local`. The xtask renders that explicit
+store setting for image overrides; the published `ai:0.7.0` default uses its
+older affinity configuration without the field.
 
 The Grid `Triggered Integration Test` workflow runs this checked-in Forge
 topology through the same `cargo xtask env run-grid-glb-demo` command. It tests
@@ -42,6 +45,11 @@ workflow, including a fork branch.
 - Secure provider boundary (mTLS, peer identity, credential replacement)
 - Edge withdrawal and recovery
 - Hot-reload failure safety
+- Full mode: both edge consumers independently prove cross-region affinity,
+  permitted fallback, recovery, hard-lock no-route, and no contact with the excluded
+  provider gateway or any of its backends. In both demo modes, this policy
+  proof sends in-cluster Jobs to edge Services. Run global ingress and
+  `--no-ingress` workload mode to qualify the two overall topologies.
 
 ## Public quickstarts
 

@@ -160,7 +160,7 @@ const DEFAULT_OPERATOR_IMAGE: &str = "ghcr.io/praxis-proxy/grid-operator:v0.1.4"
 const DEFAULT_EPP_IMAGE: &str = "ghcr.io/llm-d/llm-d-router-endpoint-picker:v0.11.0";
 
 /// Default deterministic llm-d-sim image reference required by this demo.
-const DEFAULT_VCR_IMAGE: &str = "llm-d-inference-sim:deterministic";
+const DEFAULT_VCR_IMAGE: &str = "ghcr.io/llm-d/llm-d-inference-sim:v0.10.2";
 
 /// Default overlay-sync sidecar image tag.
 const DEFAULT_OVERLAY_SYNC_IMAGE: &str = "ghcr.io/praxis-proxy/grid-overlay-sync:v0.1.4";
@@ -795,7 +795,6 @@ fn tag_images_for_forge(images: &ResolvedImages) -> Result<(), Box<dyn std::erro
         (&images.gateway, "praxis-ai:llmd-pool-metrics-demo"),
         (&images.operator, "grid-operator:llmd-pool-metrics-demo"),
         (&images.epp, "llm-d-epp:llmd-pool-metrics-demo"),
-        (&images.vcr, "llm-d-inference-sim:deterministic"),
         (&images.overlay_sync, "grid-overlay-sync:llmd-pool-metrics-demo"),
     ];
     for (source, target) in forge_expected {
@@ -985,7 +984,12 @@ fn run_proof_scenarios(context: &DemoContext, mode: DemoMode) -> BTreeMap<String
         // Proof 5: EPP metrics cross the operator poll relay and drive the
         // embedded Grid Gateway's live site route without a gateway restart.
         results.insert("cross_site_signal_poll".to_owned(), cross_site::proof(context));
-        // Proof 6: llm-d sites are read by their saturation and weighed by ready units.
+        // Proof 6: regional groups constrain both consumers before queue/KV scoring.
+        results.insert(
+            "regional_policy_consumers".to_owned(),
+            cross_site::regional_policy_proof(context),
+        );
+        // Proof 7: llm-d sites are read by their saturation and weighed by ready units.
         results.insert("site_saturation".to_owned(), site_saturation::proof(context));
     }
 
@@ -2252,11 +2256,11 @@ fn print_live_table_row(row: &LiveTableRow<'_>) {
 // ---------------------------------------------------------------------------
 
 /// Send an inference request and capture gateway attribution headers.
-fn send_inference_request(
+fn send_inference_probe(
     kube_context: &str,
     model: &str,
     phase: &str,
-) -> Result<InferenceResponse, Box<dyn std::error::Error>> {
+) -> Result<(CurlProbeOutput, String), Box<dyn std::error::Error>> {
     let body = format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"test"}}]}}"#,);
     let session_id = format!("probe-{}", format_utc_timestamp());
     let curl_cmd = format!(
@@ -2296,7 +2300,17 @@ fn send_inference_request(
             })
         )
     })?;
-    if probe.status != 200 {
+    Ok((probe, session_id))
+}
+
+/// Require a successful, fully attributed inference response.
+fn send_inference_request(
+    kube_context: &str,
+    model: &str,
+    phase: &str,
+) -> Result<InferenceResponse, Box<dyn std::error::Error>> {
+    let (probe, session_id) = send_inference_probe(kube_context, model, phase)?;
+    if probe.status != 200 || probe.curl_exit_code != 0 {
         let reason = if probe.status == 0 {
             "no HTTP response (HTTP status 000)"
         } else {
@@ -3288,6 +3302,14 @@ fn materialize_config_with_images(
         result = scope_forge_config_to_run(&result, run_id)?;
     }
     if let Some(images) = images {
+        let session_affinity_store_line = configured_session_affinity_store_line(&images.gateway)?;
+        result = checked_replace(
+            &result,
+            "sessionAffinityStoreLine: \"\"",
+            &format!("sessionAffinityStoreLine: \"{session_affinity_store_line}\""),
+            2,
+            "consumer session-affinity store",
+        )?;
         let image_pull_policy =
             std::env::var("GRID_XTASK_IMAGE_PULL_POLICY").unwrap_or_else(|_| "IfNotPresent".to_owned());
         if image_pull_policy != "IfNotPresent" {
@@ -3469,6 +3491,36 @@ fn materialize_config_with_images(
 
     fs::write(&resolved, result)?;
     Ok(resolved)
+}
+
+/// Read the explicit session-affinity contract selected for an overridden image.
+fn configured_session_affinity_store_line(gateway_image: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
+    let store_override = match std::env::var("GRID_XTASK_SESSION_AFFINITY_STORE") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(format!("invalid GRID_XTASK_SESSION_AFFINITY_STORE: {error}").into()),
+    };
+    session_affinity_store_line(gateway_image, store_override.as_deref())
+}
+
+/// Select the session-affinity syntax by explicit image contract.
+fn session_affinity_store_line(
+    gateway_image: &str,
+    store_override: Option<&str>,
+) -> Result<&'static str, Box<dyn std::error::Error>> {
+    match store_override {
+        Some("local") => Ok("store: local"),
+        Some("omit") => Ok(""),
+        Some(other) => Err(format!(
+            "GRID_XTASK_SESSION_AFFINITY_STORE must be local or omit, got {other:?}"
+        )
+        .into()),
+        None if gateway_image == DEFAULT_GATEWAY_IMAGE => Ok(""),
+        None => Err(format!(
+            "Praxis image {gateway_image:?} differs from the llm-d topology default; set GRID_XTASK_SESSION_AFFINITY_STORE=local or omit before creating clusters"
+        )
+        .into()),
+    }
 }
 
 /// Scope the Forge prefix, shared Docker network, and explicit `kubectl` contexts to one run.
@@ -5044,6 +5096,78 @@ mod tests {
     }
 
     #[test]
+    fn consumer_config_leaves_the_session_store_to_the_selected_image_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source =
+            include_str!("../../../../tests/e2e/topologies/grid-llmd-pool-metrics/configs/consumer/praxis.yaml");
+        let default_config: serde_yaml::Value =
+            serde_yaml::from_str(&source.replace("{{ cluster.properties.sessionAffinityStoreLine }}", ""))?;
+        let local_config: serde_yaml::Value = serde_yaml::from_str(&source.replace(
+            "{{ cluster.properties.sessionAffinityStoreLine }}",
+            session_affinity_store_line("praxis-ai:regional-policy-e2e", Some("local"))?,
+        ))?;
+        let default_affinity = default_config
+            .get("filter_chains")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|chains| chains.first())
+            .and_then(|chain| chain.get("filters"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|filters| {
+                filters.iter().find(|filter| {
+                    filter.get("filter").and_then(serde_yaml::Value::as_str) == Some("intelligent_route")
+                })
+            })
+            .and_then(|route| route.get("session_affinity"))
+            .ok_or("llm-d consumer must configure intelligent-route session affinity")?;
+        assert_eq!(
+            default_affinity.get("enabled").and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "regional-policy session tests require affinity to be enabled"
+        );
+        assert!(
+            default_affinity.get("store").is_none(),
+            "the published default image rejects an explicit session store"
+        );
+        let local_affinity = local_config
+            .get("filter_chains")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|chains| chains.first())
+            .and_then(|chain| chain.get("filters"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|filters| {
+                filters.iter().find(|filter| {
+                    filter.get("filter").and_then(serde_yaml::Value::as_str) == Some("intelligent_route")
+                })
+            })
+            .and_then(|route| route.get("session_affinity"))
+            .ok_or("local llm-d consumer must configure intelligent-route session affinity")?;
+        assert_eq!(
+            local_affinity.get("store").and_then(serde_yaml::Value::as_str),
+            Some("local"),
+            "the local image requires an explicit local session-affinity store"
+        );
+        assert!(source.contains("{{ cluster.properties.sessionAffinityStoreLine }}"));
+        assert_eq!(
+            session_affinity_store_line(DEFAULT_GATEWAY_IMAGE, None)?,
+            "",
+            "the topology default has the checked-in legacy affinity contract"
+        );
+        assert_eq!(
+            session_affinity_store_line("praxis-ai:regional-policy-e2e", Some("local"))?,
+            "store: local",
+            "an overridden image must select its local-store contract explicitly"
+        );
+        let error = session_affinity_store_line("praxis-ai:regional-policy-e2e", None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("GRID_XTASK_SESSION_AFFINITY_STORE=local or omit"),
+            "an overridden image without a declared affinity contract must fail before cluster creation"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn run_scoped_forge_config_updates_every_explicit_kubectl_context() -> Result<(), Box<dyn std::error::Error>> {
         let config = include_str!("../../../../tests/e2e/topologies/grid-llmd-pool-metrics/forge.yaml");
         let run_id = "20261011T120000Z-12345";
@@ -5153,6 +5277,11 @@ mod tests {
         assert_eq!(CLUSTERS.len(), 2);
         assert!(CLUSTERS.contains(&"pool-a"));
         assert!(CLUSTERS.contains(&"pool-b"));
+    }
+
+    #[test]
+    fn default_simulator_supports_fake_metrics_configuration() {
+        assert_eq!(DEFAULT_VCR_IMAGE, "ghcr.io/llm-d/llm-d-inference-sim:v0.10.2");
     }
 
     #[test]

@@ -55,6 +55,9 @@ pub struct RouteSnapshot {
     /// Why each candidate has no score, parallel to `candidates`.
     score_unavailable: Vec<Option<ScoreUnavailable>>,
 
+    /// (site, cluster) pairs within the series cap; over-cap pairs get noop decision counters.
+    admitted_pairs: BTreeSet<SitePair>,
+
     /// Each inference candidate's site/cluster/model counters, parallel to `candidates`.
     pub decisions: Vec<SiteDecisions>,
 
@@ -94,14 +97,19 @@ impl RouteSnapshot {
     pub fn from_static(candidates: Vec<RouteCandidate>, local_site: Arc<str>) -> Self {
         let scores = vec![f64::INFINITY; candidates.len()];
         let score_unavailable = vec![None; candidates.len()];
+        let admitted_pairs: BTreeSet<SitePair> = candidates
+            .iter()
+            .map(|candidate| (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster)))
+            .collect();
         Self {
-            decisions: decisions_for(&candidates),
+            decisions: decisions_for(&candidates, &admitted_pairs),
             candidates,
             local_site,
             scores,
             score_unavailable,
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
+            admitted_pairs,
         }
     }
 
@@ -129,17 +137,28 @@ impl RouteSnapshot {
         // Score each candidate once, then sort the pairs: load_of allocates a
         // store key and scans a window, too costly to repeat inside sort_by.
         let mut reset_pairs = BTreeSet::new();
+        let mut admitted_pairs: BTreeSet<SitePair> = BTreeSet::new();
         let mut ranked: Vec<_> = candidates
             .into_iter()
             .map(|candidate| {
                 let local = *candidate.site == *local_site;
-                Self::resolve(candidate, local, inputs, &mut reset_pairs)
+                let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
+                if inputs.learned.series.admit_pair(&key) {
+                    admitted_pairs.insert(key);
+                    Self::resolve(candidate, local, inputs, &mut reset_pairs)
+                } else {
+                    // Past the cap the pair still routes; only its series are withheld.
+                    metrics::with_local_recorder(&metrics::NoopRecorder, || {
+                        Self::resolve(candidate, local, inputs, &mut reset_pairs)
+                    })
+                }
             })
             .collect();
         weigh_alike(&mut ranked);
         Self::ranked(
             Self::explore_floor(ranked, inputs.availability.explore_floor),
             local_site,
+            admitted_pairs,
         )
     }
 
@@ -440,7 +459,8 @@ impl RouteSnapshot {
                 (demoted, candidate, score_unavailable)
             })
             .collect();
-        let mut ordered = Self::ranked(ranked, self.local_site);
+        let admitted_pairs = self.admitted_pairs;
+        let mut ordered = Self::ranked(ranked, self.local_site, admitted_pairs);
         ordered.provider_hop_clusters = self.provider_hop_clusters;
         ordered
     }
@@ -450,7 +470,10 @@ impl RouteSnapshot {
     /// The gauge is the score the order used, NaN when the candidate is excluded or
     /// demoted. A pair in `published` but no longer in the topology is set to NaN,
     /// since the exporter keeps a series until restart. `published` becomes this
-    /// snapshot's pairs.
+    /// snapshot's pairs. A pair or triple past [`MAX_SERIES_KEYS`] still routes but
+    /// publishes nothing, here or when it leaves. `grid_route_series_withheld` is set
+    /// to the current withheld count; `grid_route_series_withheld_total` increments
+    /// once per distinct key the first time it is withheld.
     #[must_use]
     pub(crate) fn published(self, gauged: &mut Gauged) -> Self {
         let Gauged {
@@ -468,25 +491,43 @@ impl RouteSnapshot {
             .collect();
         let mut current = BTreeSet::new();
         let mut naming: BTreeSet<SiteModel> = BTreeSet::new();
+        let mut withheld: u64 = 0;
+        let mut newly_withheld: u64 = 0;
         for (candidate, score) in self.candidates.iter().zip(&self.scores) {
             let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
             // Only inference models name a `model`; a tool with the same name is not one.
             if candidate.kind == CapabilityKind::InferenceModel {
-                naming.insert((Arc::clone(&key.0), Arc::clone(&key.1), Arc::clone(&candidate.name)));
+                let triple = (Arc::clone(&key.0), Arc::clone(&key.1), Arc::clone(&candidate.name));
+                if learned.series.admit_model(&triple) {
+                    naming.insert(triple);
+                } else {
+                    withheld = withheld.saturating_add(1);
+                    if learned.series.note_withheld_model(&triple) {
+                        newly_withheld = newly_withheld.saturating_add(1);
+                    }
+                }
             }
             // The front entry for a pair is its best; later ones are other models.
-            if current.insert(key.clone()) {
-                site_score(&key, *score);
-                let unavailable = unavailable_by_pair.get(&key).copied();
-                publish_score_unavailable(&key, |reason| f64::from(u8::from(unavailable == Some(reason))));
-                site_gauge("grid_route_site_rho", &key, candidate.rho.unwrap_or(f64::NAN));
-                site_gauge("grid_route_site_weight", &key, candidate.capacity.unwrap_or(f64::NAN));
-                // The limits are set where they are learned; an unmeasured site must not keep
-                // showing the last ones it had, or a seed taken during an outage reads them.
-                if candidate.capacity.is_none() {
-                    clear_measured(&key);
-                    site_gauge("grid_route_site_rho_reported", &key, candidate.rho.unwrap_or(f64::NAN));
+            if !current.insert(key.clone()) {
+                continue;
+            }
+            if !learned.series.admit_pair(&key) {
+                withheld = withheld.saturating_add(1);
+                if learned.series.note_withheld_pair(&key) {
+                    newly_withheld = newly_withheld.saturating_add(1);
                 }
+                continue;
+            }
+            site_score(&key, *score);
+            let unavailable = unavailable_by_pair.get(&key).copied();
+            publish_score_unavailable(&key, |reason| f64::from(u8::from(unavailable == Some(reason))));
+            site_gauge("grid_route_site_rho", &key, candidate.rho.unwrap_or(f64::NAN));
+            site_gauge("grid_route_site_weight", &key, candidate.capacity.unwrap_or(f64::NAN));
+            // The limits are set where they are learned; an unmeasured site must not keep
+            // showing the last ones it had, or a seed taken during an outage reads them.
+            if candidate.capacity.is_none() {
+                clear_measured(&key);
+                site_gauge("grid_route_site_rho_reported", &key, candidate.rho.unwrap_or(f64::NAN));
             }
         }
         for (site, cluster, model) in &naming {
@@ -496,15 +537,22 @@ impl RouteSnapshot {
             candidate_info(site, cluster, model, 0.0);
         }
         *named = naming;
+        metrics::gauge!("grid_route_series_withheld").set(f64::from(u32::try_from(withheld).unwrap_or(u32::MAX)));
+        if newly_withheld > 0 {
+            metrics::counter!("grid_route_series_withheld_total").increment(newly_withheld);
+        }
         for gone in published.difference(&current) {
-            site_score(gone, f64::NAN);
-            publish_score_unavailable(gone, |_| f64::NAN);
-            site_gauge("grid_route_site_silent", gone, f64::NAN);
-            site_gauge("grid_route_site_last_sample_age_seconds", gone, f64::NAN);
-            site_gauge("grid_route_site_round_age_seconds", gone, f64::NAN);
-            site_gauge("grid_route_site_rho", gone, f64::NAN);
-            site_gauge("grid_route_site_weight", gone, f64::NAN);
-            clear_measured(gone);
+            // A pair past the cap never had a series, so leaving must not create one.
+            if learned.series.has_pair(gone) {
+                site_score(gone, f64::NAN);
+                publish_score_unavailable(gone, |_| f64::NAN);
+                site_gauge("grid_route_site_silent", gone, f64::NAN);
+                site_gauge("grid_route_site_last_sample_age_seconds", gone, f64::NAN);
+                site_gauge("grid_route_site_round_age_seconds", gone, f64::NAN);
+                site_gauge("grid_route_site_rho", gone, f64::NAN);
+                site_gauge("grid_route_site_weight", gone, f64::NAN);
+                clear_measured(gone);
+            }
             // Learned bounds outlive their samples, so a pair that leaves must not keep them:
             // a site rebuilt under the same name would resume them untaught.
             learned.load.remove(gone);
@@ -516,7 +564,11 @@ impl RouteSnapshot {
     }
 
     /// Sort `ranked` ascending by score, stable among equals, and wrap it.
-    fn ranked(mut ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>)>, local_site: Arc<str>) -> Self {
+    fn ranked(
+        mut ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>)>,
+        local_site: Arc<str>,
+        admitted_pairs: BTreeSet<SitePair>,
+    ) -> Self {
         ranked.sort_by(|(left, ..), (right, ..)| left.total_cmp(right));
         let mut scores = Vec::with_capacity(ranked.len());
         let mut ordered = Vec::with_capacity(ranked.len());
@@ -527,20 +579,34 @@ impl RouteSnapshot {
             score_unavailable.push(unavailable);
         }
         Self {
-            decisions: decisions_for(&ordered),
+            decisions: decisions_for(&ordered, &admitted_pairs),
             candidates: ordered,
             scores,
             score_unavailable,
             local_site,
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
+            admitted_pairs,
         }
     }
 }
 
 /// Decision counters for each of `candidates`, in order.
-pub(crate) fn decisions_for(candidates: &[RouteCandidate]) -> Vec<SiteDecisions> {
-    candidates.iter().map(SiteDecisions::new).collect()
+///
+/// Pairs present in `admitted` get real counters; pairs past the series cap get
+/// [`SiteDecisions::noop`] so their `grid_route_decisions_total` series are never registered.
+pub(crate) fn decisions_for(candidates: &[RouteCandidate], admitted: &BTreeSet<SitePair>) -> Vec<SiteDecisions> {
+    candidates
+        .iter()
+        .map(|candidate| {
+            let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
+            if admitted.contains(&key) {
+                SiteDecisions::new(candidate)
+            } else {
+                SiteDecisions::noop()
+            }
+        })
+        .collect()
 }
 
 /// A candidate's site and cluster, the labels of its score gauge.
@@ -832,7 +898,7 @@ struct Measured {
     relieved: Option<bool>,
 }
 
-/// Per-site learned load state, kept across refreshes.
+/// Per-site learned load state, and the pairs and triples handed a series, kept across refreshes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Learned {
     /// What each site's own load has taught.
@@ -841,6 +907,85 @@ pub(crate) struct Learned {
     silence: BTreeMap<SitePair, Silence>,
     /// The first poller round each remote pair was judged against, for one never heard from.
     judged_since: BTreeMap<SitePair, i64>,
+    /// Every pair and triple handed a series since start, and those seen past the cap.
+    pub(crate) series: Series,
+}
+
+/// Most `(site, cluster)` pairs, and separately most `(site, cluster, model)` triples, the
+/// gateway hands a series before restart: twice the candidates one revision may hold, so a
+/// full candidate set can be replaced once.
+pub(crate) const MAX_SERIES_KEYS: usize = 2 * crate::descriptor::MAX_CANDIDATES;
+
+/// The pairs and triples handed a series. The exporter keeps every series until restart, so
+/// a departed one stays as a tombstone; this set is what bounds them. Past the cap a new pair
+/// or triple still routes but publishes nothing. `grid_route_series_withheld` gauges the
+/// current count; `grid_route_series_withheld_total` counts each distinct key the first time
+/// it crosses the cap. The withheld tracking sets are themselves bounded at [`MAX_SERIES_KEYS`];
+/// once full, new withheld keys are not counted, so the counter may undercount under extreme
+/// churn while the gauge remains accurate.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Series {
+    /// Pairs with per-site gauges.
+    pairs: BTreeSet<SitePair>,
+    /// Triples with a `grid_route_candidate_info` series.
+    models: BTreeSet<SiteModel>,
+    /// Pairs seen past the cap; used to count each key only on its first withheld refresh.
+    withheld_pairs: BTreeSet<SitePair>,
+    /// Triples seen past the cap; used to count each key only on its first withheld refresh.
+    withheld_models: BTreeSet<SiteModel>,
+}
+
+impl Series {
+    /// Whether `key` may publish, admitting it when there is room.
+    fn admit_pair(&mut self, key: &SitePair) -> bool {
+        admit(&mut self.pairs, key)
+    }
+
+    /// Whether `triple` may publish, admitting it when there is room.
+    fn admit_model(&mut self, triple: &SiteModel) -> bool {
+        admit(&mut self.models, triple)
+    }
+
+    /// Whether `key` was handed per-site gauges.
+    fn has_pair(&self, key: &SitePair) -> bool {
+        self.pairs.contains(key)
+    }
+
+    /// Notes `key` as withheld; returns `true` the first time it is seen past the cap.
+    ///
+    /// The withheld set is itself bounded at [`MAX_SERIES_KEYS`]; once full, insertion is
+    /// silently dropped and the return value is `false`, so the counter may undercount under
+    /// extreme churn but the gauge remains accurate.
+    fn note_withheld_pair(&mut self, key: &SitePair) -> bool {
+        if self.withheld_pairs.contains(key) {
+            return false;
+        }
+        admit(&mut self.withheld_pairs, key)
+    }
+
+    /// Notes `triple` as withheld; returns `true` the first time it is seen past the cap.
+    ///
+    /// See [`note_withheld_pair`] for the bounding behaviour.
+    ///
+    /// [`note_withheld_pair`]: Self::note_withheld_pair
+    fn note_withheld_model(&mut self, triple: &SiteModel) -> bool {
+        if self.withheld_models.contains(triple) {
+            return false;
+        }
+        admit(&mut self.withheld_models, triple)
+    }
+}
+
+/// Whether `key` is in `admitted`, inserting it while `admitted` is under the cap.
+fn admit<K: Ord + Clone>(admitted: &mut BTreeSet<K>, key: &K) -> bool {
+    if admitted.contains(key) {
+        return true;
+    }
+    if admitted.len() >= MAX_SERIES_KEYS {
+        return false;
+    }
+    admitted.insert(key.clone());
+    true
 }
 
 /// A silent site on its way back: the newest sample seen while silent, and how many new
@@ -861,7 +1006,8 @@ const RETURN_SAMPLES: u8 = 2;
 /// site's load has taught the gateway.
 #[derive(Debug, Default)]
 pub(crate) struct Gauged {
-    /// `(site, cluster)` pairs with a published score.
+    /// `(site, cluster)` pairs the last snapshot listed. Only those in `learned.series` have a
+    /// score series.
     pub(crate) published: BTreeSet<SitePair>,
     /// `(site, cluster, model)` triples with a published candidate info series.
     pub(crate) named: BTreeSet<SiteModel>,
@@ -1368,7 +1514,7 @@ fn clear_measured(key: &SitePair) {
 
 /// `grid_route_candidate_info`: 1 while the snapshot lists `model` as a candidate at `cluster` on
 /// `site`, 0 once it no longer does. The 0 is a tombstone the exporter keeps until restart, so a
-/// join filters on `== 1`.
+/// join filters on `== 1`; [`Series`] bounds how many triples ever get one.
 fn candidate_info(site: &Arc<str>, cluster: &Arc<str>, model: &Arc<str>, value: f64) {
     metrics::gauge!(
         "grid_route_candidate_info",
@@ -2541,6 +2687,268 @@ mod tests {
         fn register_histogram(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Histogram {
             metrics::Histogram::noop()
         }
+    }
+
+    /// Every gauge and counter, keyed `name{label=value,...}` in label order.
+    #[derive(Default)]
+    struct Keyed(std::sync::Mutex<BTreeMap<String, Arc<metrics::atomics::AtomicU64>>>);
+
+    impl Keyed {
+        fn cell(&self, key: &metrics::Key) -> Arc<metrics::atomics::AtomicU64> {
+            let labels: Vec<String> = key
+                .labels()
+                .map(|label| format!("{}={}", label.key(), label.value()))
+                .collect();
+            let name = format!("{}{{{}}}", key.name(), labels.join(","));
+            Arc::clone(self.0.lock().unwrap().entry(name).or_default())
+        }
+
+        fn gauge(&self, name: &str) -> Option<f64> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(|value| f64::from_bits(value.load(std::sync::atomic::Ordering::Relaxed)))
+        }
+
+        fn counter(&self, name: &str) -> u64 {
+            self.0
+                .lock()
+                .unwrap()
+                .get(name)
+                .map_or(0, |value| value.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// The series naming `needle`, other than the per-request decision counters.
+        fn published_for(&self, needle: &str) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.contains(needle) && !key.starts_with("grid_route_decisions_total{"))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl metrics::Recorder for Keyed {
+        fn describe_counter(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+
+        fn describe_gauge(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+
+        fn describe_histogram(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+
+        fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+            metrics::Counter::from_arc(self.cell(key))
+        }
+
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::from_arc(self.cell(key))
+        }
+
+        fn register_histogram(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    /// One revision of `MAX_CANDIDATES` candidates at `site`, each on its own cluster.
+    fn renamed(site: &str, round: usize) -> Vec<RouteCandidate> {
+        validate_candidates(
+            (0..crate::descriptor::MAX_CANDIDATES)
+                .map(|index| {
+                    cand(
+                        &format!("model-{round}-{index}"),
+                        site,
+                        &format!("pool-{round}-{index}"),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_peer_renaming_every_round_stops_growing_the_series_at_the_cap() {
+        let recorder = Keyed::default();
+        metrics::with_local_recorder(&recorder, || {
+            let mut gauged = Gauged::new();
+            let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+            for round in 0..rounds {
+                drop(RouteSnapshot::from_static(renamed("east", round), Arc::from("hub")).published(&mut gauged));
+            }
+            assert_eq!(
+                recorder.gauge("grid_route_candidate_info{site=east,cluster=pool-0-0,model=model-0-0}"),
+                Some(0.0),
+                "a departed triple under the cap keeps its tombstone"
+            );
+            assert_eq!(
+                recorder.counter("grid_route_series_withheld_total{}"),
+                0,
+                "nothing past the cap yet"
+            );
+            assert_eq!(
+                recorder.gauge("grid_route_series_withheld{}"),
+                Some(0.0),
+                "gauge is zero while nothing is withheld"
+            );
+
+            let late = RouteSnapshot::from_static(renamed("east", rounds), Arc::from("hub")).published(&mut gauged);
+            assert_eq!(
+                late.candidates.len(),
+                crate::descriptor::MAX_CANDIDATES,
+                "a candidate past the cap still routes"
+            );
+            let renamed_late = format!("-{rounds}-");
+            assert_eq!(
+                recorder.published_for(&renamed_late),
+                Vec::<String>::new(),
+                "a pair or triple past the cap names no series"
+            );
+            let cap_withheld = u64::try_from(2 * crate::descriptor::MAX_CANDIDATES).unwrap();
+            assert_eq!(
+                recorder.gauge("grid_route_series_withheld{}"),
+                Some(f64::from(u32::try_from(cap_withheld).unwrap_or(u32::MAX))),
+                "gauge reflects the current withheld count"
+            );
+            assert_eq!(
+                recorder.counter("grid_route_series_withheld_total{}"),
+                cap_withheld,
+                "each withheld pair and triple is counted once on first appearance"
+            );
+
+            drop(RouteSnapshot::from_static(renamed("east", 0), Arc::from("hub")).published(&mut gauged));
+            assert_eq!(
+                recorder.gauge("grid_route_candidate_info{site=east,cluster=pool-0-0,model=model-0-0}"),
+                Some(1.0),
+                "a triple admitted before the cap publishes again when it returns"
+            );
+            assert_eq!(
+                recorder.published_for(&renamed_late),
+                Vec::<String>::new(),
+                "the withheld pairs leaving create no tombstones"
+            );
+            assert_eq!(
+                recorder.gauge("grid_route_series_withheld{}"),
+                Some(0.0),
+                "gauge drops to zero when no withheld keys are in the current snapshot"
+            );
+            assert_eq!(
+                recorder.counter("grid_route_series_withheld_total{}"),
+                cap_withheld,
+                "counter does not grow when already-known keys are absent from the snapshot"
+            );
+        });
+    }
+
+    #[test]
+    fn publishing_the_same_past_cap_snapshot_twice_does_not_grow_the_counter() {
+        let recorder = Keyed::default();
+        metrics::with_local_recorder(&recorder, || {
+            let mut gauged = Gauged::new();
+            let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+            for round in 0..=rounds {
+                drop(RouteSnapshot::from_static(renamed("east", round), Arc::from("hub")).published(&mut gauged));
+            }
+            let after_first = recorder.counter("grid_route_series_withheld_total{}");
+            assert!(after_first > 0, "some keys must be withheld to exercise the path");
+
+            // publish the same over-cap snapshot a second time
+            drop(RouteSnapshot::from_static(renamed("east", rounds), Arc::from("hub")).published(&mut gauged));
+            assert_eq!(
+                recorder.counter("grid_route_series_withheld_total{}"),
+                after_first,
+                "counter must not grow when already-withheld keys reappear"
+            );
+        });
+    }
+
+    #[test]
+    fn over_cap_pairs_name_no_decision_counter_series() {
+        let recorder = Keyed::default();
+        metrics::with_local_recorder(&recorder, || {
+            let mut gauged = Gauged::new();
+            let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+            for round in 0..rounds {
+                drop(RouteSnapshot::from_static(renamed("east", round), Arc::from("hub")).published(&mut gauged));
+            }
+            let store = LoadStore::new(Duration::from_secs(60));
+            let overcap = renamed("east", rounds);
+            let snapshot = RouteSnapshot::from_store(
+                overcap,
+                Arc::from("hub"),
+                &mut Inputs {
+                    signals: &store,
+                    now_ms: 1_000,
+                    window_ms: 60_000,
+                    horizon_ms: 60_000,
+                    availability: &AvailabilitySettings::default(),
+                    learned: &mut gauged.learned,
+                },
+            );
+            assert_eq!(
+                snapshot.candidates.len(),
+                crate::descriptor::MAX_CANDIDATES,
+                "over-cap pairs still route"
+            );
+            let renamed_late = format!("-{rounds}-");
+            let decision_series: Vec<_> = recorder
+                .0
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .keys()
+                .filter(|k| k.starts_with("grid_route_decisions_total{") && k.contains(&renamed_late))
+                .cloned()
+                .collect();
+            assert_eq!(
+                decision_series,
+                Vec::<String>::new(),
+                "over-cap pairs must not register decision counter series"
+            );
+        });
+    }
+
+    /// The series `from_store` publishes for one measured candidate at west, given `learned`.
+    fn resolved_series(learned: &mut Learned) -> Vec<String> {
+        let recorder = Keyed::default();
+        metrics::with_local_recorder(&recorder, || {
+            let store = LoadStore::new(Duration::from_secs(60));
+            store.ingest_at(&line("west", "pool-west", 2.0, 1_000), 1_000, 1_000, "local");
+            let candidates = validate_candidates(vec![cand("llama", "west", "pool-west")]).unwrap();
+            let snapshot = RouteSnapshot::from_store(
+                candidates,
+                Arc::from("hub"),
+                &mut Inputs {
+                    signals: &store,
+                    now_ms: 1_000,
+                    window_ms: 60_000,
+                    horizon_ms: 60_000,
+                    availability: &AvailabilitySettings::default(),
+                    learned,
+                },
+            );
+            assert_eq!(snapshot.candidates.len(), 1, "the pair routes either way");
+        });
+        recorder.published_for("pool-west")
+    }
+
+    #[test]
+    fn a_pair_past_the_cap_publishes_none_of_its_measured_gauges() {
+        assert!(
+            !resolved_series(&mut Learned::default()).is_empty(),
+            "under the cap a measured pair publishes its gauges"
+        );
+        let mut full = Learned::default();
+        for index in 0..MAX_SERIES_KEYS {
+            assert!(
+                full.series
+                    .admit_pair(&(Arc::from("east"), Arc::from(format!("pool-{index}"))))
+            );
+        }
+        assert_eq!(
+            resolved_series(&mut full),
+            Vec::<String>::new(),
+            "past the cap it publishes none"
+        );
     }
 
     #[test]

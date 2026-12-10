@@ -15,67 +15,53 @@ spec:
 
   clusters:
     - name: west
-      stacks: [metallb, west-operator-base, vcr-backend, west-site, provider-gateway, consumer-gateway]
+      stacks: [west-operator-base, vcr-backend, west-site, provider-gateway, consumer-gateway]
       properties:
         region: west
         role: combined
         siteName: west
         gatewayImage: "ghcr.io/praxis-proxy/ai:0.7.0"
-        operatorImage: "ghcr.io/praxis-proxy/grid-operator:v0.1.4"
+        operatorImage: "ghcr.io/praxis-proxy/grid-operator:v0.3.0"
         vcrImage: "ghcr.io/neuralmagic/vllm-vcr:vllm0.23"
         imagePullPolicy: IfNotPresent
         gatewayImageRepo: "ghcr.io/praxis-proxy/ai"
         gatewayImageTag: "0.7.0"
         operatorImageRepo: "ghcr.io/praxis-proxy/grid-operator"
-        operatorImageTag: "v0.1.4"
+        operatorImageTag: "v0.3.0"
 
     - name: central
-      stacks: [metallb, central-operator-base, vcr-backend, central-site, provider-gateway, consumer-gateway]
+      stacks: [central-operator-base, vcr-backend, central-site, provider-gateway, consumer-gateway]
       properties:
         region: central
         role: combined
         siteName: central
         gatewayImage: "ghcr.io/praxis-proxy/ai:0.7.0"
-        operatorImage: "ghcr.io/praxis-proxy/grid-operator:v0.1.4"
+        operatorImage: "ghcr.io/praxis-proxy/grid-operator:v0.3.0"
         vcrImage: "ghcr.io/neuralmagic/vllm-vcr:vllm0.23"
         imagePullPolicy: IfNotPresent
         gatewayImageRepo: "ghcr.io/praxis-proxy/ai"
         gatewayImageTag: "0.7.0"
         operatorImageRepo: "ghcr.io/praxis-proxy/grid-operator"
-        operatorImageTag: "v0.1.4"
+        operatorImageTag: "v0.3.0"
 
     - name: east
-      stacks: [metallb, east-operator-base, vcr-backend, east-site, provider-gateway, consumer-gateway]
+      stacks: [east-operator-base, vcr-backend, east-site, provider-gateway, consumer-gateway]
       properties:
         region: east
         role: combined
         siteName: east
         gatewayImage: "ghcr.io/praxis-proxy/ai:0.7.0"
-        operatorImage: "ghcr.io/praxis-proxy/grid-operator:v0.1.4"
+        operatorImage: "ghcr.io/praxis-proxy/grid-operator:v0.3.0"
         vcrImage: "ghcr.io/neuralmagic/vllm-vcr:vllm0.23"
         imagePullPolicy: IfNotPresent
         gatewayImageRepo: "ghcr.io/praxis-proxy/ai"
         gatewayImageTag: "0.7.0"
         operatorImageRepo: "ghcr.io/praxis-proxy/grid-operator"
-        operatorImageTag: "v0.1.4"
+        operatorImageTag: "v0.3.0"
 
   stacks:
-    metallb:
-      description: MetalLB load balancer with auto-configured address pool
-      steps:
-        - type: url
-          url: https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml
-          sha256: 951065e85692aa106f1bb5d5a487d9306154923a794ab1d82122881cbaf588e4
-        - type: wait
-          resource: deployment/controller
-          namespace: metallb-system
-          condition: available
-          timeout: "120s"
-        - type: metallb-auto-pool
-          name: forge-pool
-
     west-operator-base:
-      description: West Grid operator initial deployment with SWIM LoadBalancer
+      description: West Grid operator initial deployment with SWIM NodePort
       steps:
         - type: helm
           release: grid-operator
@@ -92,7 +78,7 @@ spec:
               seeds: ""
               service:
                 enabled: true
-                type: "LoadBalancer"
+                type: "NodePort"
             gateway:
               serviceName: "provider-gateway"
               port: "8443"
@@ -101,16 +87,8 @@ spec:
           namespace: grid-system
           condition: available
           timeout: "120s"
-        - type: capture
-          resource: svc/grid-operator-swim
-          namespace: grid-system
-          jsonpath: "{.status.loadBalancer.ingress[0].ip}"
-          key: swim-lb-ip
-          timeout: "60s"
-          interval: "2s"
-
     central-operator-base:
-      description: Central Grid operator initial deployment with SWIM LoadBalancer
+      description: Central Grid operator initial deployment with SWIM NodePort
       steps:
         - type: helm
           release: grid-operator
@@ -127,7 +105,7 @@ spec:
               seeds: ""
               service:
                 enabled: true
-                type: "LoadBalancer"
+                type: "NodePort"
             gateway:
               serviceName: "provider-gateway"
               port: "8443"
@@ -136,16 +114,8 @@ spec:
           namespace: grid-system
           condition: available
           timeout: "120s"
-        - type: capture
-          resource: svc/grid-operator-swim
-          namespace: grid-system
-          jsonpath: "{.status.loadBalancer.ingress[0].ip}"
-          key: swim-lb-ip
-          timeout: "60s"
-          interval: "2s"
-
     east-operator-base:
-      description: East Grid operator initial deployment with SWIM LoadBalancer
+      description: East Grid operator initial deployment with SWIM NodePort
       steps:
         - type: helm
           release: grid-operator
@@ -162,7 +132,7 @@ spec:
               seeds: ""
               service:
                 enabled: true
-                type: "LoadBalancer"
+                type: "NodePort"
             gateway:
               serviceName: "provider-gateway"
               port: "8443"
@@ -171,14 +141,6 @@ spec:
           namespace: grid-system
           condition: available
           timeout: "120s"
-        - type: capture
-          resource: svc/grid-operator-swim
-          namespace: grid-system
-          jsonpath: "{.status.loadBalancer.ingress[0].ip}"
-          key: swim-lb-ip
-          timeout: "60s"
-          interval: "2s"
-
     vcr-backend:
       description: vllm-vcr inference backend for demo scenarios
       steps:
@@ -417,7 +379,7 @@ spec:
               containerPort: 8443
               name: "https-mtls"
             service:
-              type: "LoadBalancer"
+              type: "NodePort"
               port: 8443
             health:
               readiness:
@@ -444,30 +406,9 @@ spec:
           namespace: grid-system
           condition: available
           timeout: "120s"
-        - type: capture
-          resource: svc/provider-gateway
-          namespace: grid-system
-          jsonpath: "{.status.loadBalancer.ingress[0].ip}"
-          key: provider-gateway-ip
-          timeout: "60s"
-          interval: "2s"
-
     consumer-gateway:
       description: Praxis consumer gateway with operator-managed overlay
       steps:
-        - type: template-file
-          source: configs/consumer/praxis.yaml
-          target: .forge/runtime/{{ cluster.name }}/consumer/praxis.yaml
-        - type: exec
-          command:
-            - bash
-            - -c
-            - >-
-              kubectl --context kind-grid-combined-{{ cluster.name }} -n grid-system
-              create configmap consumer-gateway-config
-              --from-file=praxis.yaml=.forge/runtime/{{ cluster.name }}/consumer/praxis.yaml
-              --dry-run=client -o yaml |
-              kubectl --context kind-grid-combined-{{ cluster.name }} apply -f -
         - type: helm
           release: consumer-gateway
           chart: charts/praxis-gateway
@@ -493,7 +434,7 @@ spec:
               byo:
                 configMapName: "consumer-gateway-config"
             service:
-              type: "LoadBalancer"
+              type: "ClusterIP"
             grid:
               networkName: grid-combined-site
               siteName: "{{ cluster.name }}"
@@ -514,10 +455,3 @@ spec:
           namespace: grid-system
           condition: available
           timeout: "120s"
-        - type: capture
-          resource: svc/consumer-gateway
-          namespace: grid-system
-          jsonpath: "{.status.loadBalancer.ingress[0].ip}"
-          key: consumer-gateway-ip
-          timeout: "60s"
-          interval: "2s"

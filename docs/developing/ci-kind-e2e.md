@@ -66,6 +66,35 @@ table:
   lifecycle and metrics checks. It does not create an AGN network. See the
   [standalone Gateway guide](https://github.com/praxis-proxy/grid/blob/main/tests/e2e/topologies/praxis-gateway-standalone/README.md).
 
+## Regional-policy routing coverage matrix
+
+This is the authoritative coverage matrix for the regional-policy requirement.
+It covers every routing `xtask`, names its deployed routing consumer, and
+distinguishes a runtime policy proof from a topology that cannot make a
+cross-region routing decision. A manifest or unit assertion alone is not a
+qualification result: an applicable row is **passed** only when the command's
+Full-mode `results.json` records its named proof as successful and teardown
+also succeeds. The PR description links to those evidence files and may
+summarize this table, but does not replace it.
+
+| Routing xtask / required mode | Consumer(s) | Regional-policy cases | Evidence status |
+|---|---|---|---|
+| `run-grid-provider-traffic-qualification --full` | `intelligent_route`, embedded `grid_site_route` | Trusted affinity; permitted fallback; recovery; sovereignty-aware hard lock; accepted and serving revisions; session invalidation; empty locked overlay; provider-gateway and backend non-contact. | `regional_policy_consumers` |
+| `run-grid-combined-site-demo --full` | `intelligent_route`, embedded `grid_site_route` | Affinity; permitted fallback; recovery; hard lock; session safety; authoritative empty revision; serving-revision acceptance; backend non-contact. | `regional_policy_intelligent_route` |
+| `run-grid-llmd-pool-metrics-demo --full` | `intelligent_route`, embedded `grid_site_route` | Queue-score ordering cannot bypass affinity or lock; permitted fallback and recovery; both consumer serving paths. | `regional_policy_consumers` |
+| `run-grid-llmd-pool-metrics-demo --full --kv-cache` | `intelligent_route`, embedded `grid_site_route` | The same contract while KV-cache pressure, rather than queue depth, drives the candidate score. | `regional_policy_consumers` |
+| `run-grid-glb-demo --full` | `intelligent_route` on `east-edge` and `west-edge` | Cross-region affinity that differs from geography-first routing; each edge's permitted fallback and recovery after its preferred provider is withdrawn; per-edge hard lock and session-safe no-route after the allowed region disappears; live ineligible provider-gateway and every backend non-contact, with pod identities guarding counter resets. The named policy capability uses in-cluster Jobs; the global demo also tests GTM ingress separately. | `Regional policy enforcement` capability |
+| `run-grid-glb-demo --no-ingress --full` | `intelligent_route` on `east-edge` and `west-edge` | The same policy proof uses in-cluster Jobs to reach edge Services. This run qualifies the workload topology without GTM ingress; it does not add a different request origin to the named policy capability. | `Regional policy enforcement` capability |
+| `run-grid-static-weighted-qualification --full` | `intelligent_route` | Regional policy before `weightedRandom`: preferred selection; permitted fallback; recovery; locked empty serving revision; session-safe no-route; backend and provider-gateway non-contact. | `regional_policy_intelligent_route` |
+| `run-grid-token-rate-limit-qualification` | `intelligent_route` on `consumer-gateway-a` and `consumer-gateway-b` | Both consumers: affinity; permitted fallback; recovery; hard lock; accepted and serving revisions; session safety; backend and provider-gateway non-contact. | `regional_policy_consumers` |
+| `run-grid-single-cluster-multi-gateway-qualification` | Two same-site consumers | Not applicable. The topology has one `GridSite` and no remote region from which a policy could select or exclude capacity. Its multi-consumer lifecycle and isolation coverage remains required independently. | N/A — single-site topology |
+| `run-grid-operator-routing-qualification` | One local embedded Grid Gateway | Not applicable. The topology has one local site and no alternate regional candidate. It qualifies local dial derivation and passive-health recovery, not regional selection. | N/A — single-site topology |
+
+When an applicable topology changes, its row must be re-run with the source
+images under test. The PR records: command, commit SHA, evidence directory,
+the named proof/capability result, and `teardown_success` (or the topology's
+equivalent cleanup field). A skipped or missing result is not a pass.
+
 For focused checks instead of a full scenario, choose from these groups:
 
 - **Membership and state propagation:** <code>verify-swim-membership</code>,

@@ -15,7 +15,7 @@
 //! [`GridNetwork`]: crate::crd::grid_network::GridNetwork
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
@@ -133,40 +133,49 @@ pub(crate) async fn collect_provider_signals(
     providers: &[InferenceProvider],
     client: Option<&kube::Client>,
     readiness: &crate::readiness::ReadinessStore,
-) {
+) -> BTreeSet<String> {
+    let invalid_sources = Mutex::new(BTreeSet::new());
     futures::stream::iter(
         providers
             .iter()
             .filter(|provider| provider.spec.grid_network_ref == network_name),
     )
-    .for_each_concurrent(PROVIDER_SCRAPE_CONCURRENCY, |provider| async move {
-        let Some(name) = provider.metadata.name.as_deref() else {
-            return;
-        };
-        let key = crate::readiness::key(network_name, name);
-        readiness.bind_revision(&key, provider.metadata.uid.as_deref(), provider.metadata.generation);
-        let Some(plan) = signal_scrape_plan(provider) else {
-            return;
-        };
-        match scrape_provider_signals(provider, &plan, client).await {
-            Ok(text) => record_scrape(readiness, &key, provider, &plan, &text),
-            Err(class) => {
-                crate::metrics::record_provider_scrape(crate::readiness::provider_of(&key), class.as_str());
-                readiness.record_failure(&key, class, Instant::now());
-            },
+    .for_each_concurrent(PROVIDER_SCRAPE_CONCURRENCY, |provider| {
+        let invalid_sources = &invalid_sources;
+        async move {
+            let Some(name) = provider.metadata.name.as_deref() else {
+                return;
+            };
+            let key = crate::readiness::key(network_name, name);
+            readiness.bind_revision(&key, provider.metadata.uid.as_deref(), provider.metadata.generation);
+            let Some(plan) = signal_scrape_plan(provider) else {
+                return;
+            };
+            match scrape_provider_signals(provider, &plan, client).await {
+                Ok(text) => {
+                    if record_scrape(readiness, &key, provider, &plan, &text) {
+                        invalid_sources.lock().await.insert(key);
+                    }
+                },
+                Err(class) => {
+                    crate::metrics::record_provider_scrape(crate::readiness::provider_of(&key), class.as_str());
+                    readiness.record_failure(&key, class, Instant::now());
+                },
+            }
         }
     })
     .await;
+    invalid_sources.into_inner()
 }
 
-/// Record one successful scrape: its ready-endpoint count and its declared signals.
+/// Record one successful scrape and return whether its peer-signal batch must be omitted.
 fn record_scrape(
     readiness: &crate::readiness::ReadinessStore,
     key: &str,
     provider: &InferenceProvider,
     plan: &SignalScrapePlan<'_>,
     text: &str,
-) {
+) -> bool {
     // Every sample feeds this site's own windows; only gauges are republished.
     let (parsed, republishable): (Vec<_>, Vec<_>) = crate::signals::parse_scrape(text).into_iter().unzip();
     let pool = provider
@@ -174,19 +183,20 @@ fn record_scrape(
         .metrics_config
         .as_ref()
         .and_then(|mc| mc.pool_name.as_deref());
-    let ready = readiness.thawed(
-        key,
-        crate::readiness::ready_endpoints(&parsed, plan.ready_names(), pool),
-        units_reporting(&parsed, pool),
-        Instant::now(),
-    );
-    let missing = count_scrape(crate::readiness::provider_of(key), plan, pool, ready);
-    let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
-    let latency = readiness.record_latency(key, &parsed, Instant::now());
-    let observations = parsed
-        .into_iter()
-        .zip(republishable)
+    let gauges = parsed
+        .iter()
+        .cloned()
+        .zip(republishable.iter().copied())
         .filter_map(|(o, republishable)| republishable.then_some(o))
+        // KV aliases are optional inputs to the normalized signal; an invalid
+        // alias must not poison otherwise valid provider observations.
+        .filter(|o| {
+            !KV_CACHE_METRICS.contains(&o.metric.as_str()) || (o.value.is_finite() && (0.0..=1.0).contains(&o.value))
+        })
+        .collect::<Vec<_>>();
+    let kv_cache = kv_cache_observation(&gauges, pool, plan.identity);
+    let raw_observations: Vec<_> = gauges
+        .into_iter()
         .filter(|o| relayed(&o.metric))
         .filter(|o| o.metric != grid_signals::revision::METRIC)
         .filter(|o| {
@@ -203,10 +213,77 @@ fn record_scrape(
             o.timestamp_ms = None;
             o
         })
+        .collect();
+    if !crate::signals::peer_signal_values_in_range(&raw_observations) {
+        crate::metrics::record_provider_scrape(crate::readiness::provider_of(key), "parse");
+        readiness.record_failure(key, crate::readiness::ScrapeClass::Parse, Instant::now());
+        return true;
+    }
+    let ready = readiness.thawed(
+        key,
+        crate::readiness::ready_endpoints(&parsed, plan.ready_names(), pool),
+        units_reporting(&parsed, pool),
+        Instant::now(),
+    );
+    let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
+    let latency = readiness.record_latency(key, &parsed, Instant::now());
+    let observations: Vec<_> = raw_observations
+        .into_iter()
         .chain(in_flight)
+        .chain(kv_cache)
         .chain(latency)
         .collect();
+    if !crate::signals::peer_signal_values_in_range(&observations) {
+        crate::metrics::record_provider_scrape(crate::readiness::provider_of(key), "parse");
+        readiness.record_failure(key, crate::readiness::ScrapeClass::Parse, Instant::now());
+        return true;
+    }
+    let missing = count_scrape(crate::readiness::provider_of(key), plan, pool, ready);
     readiness.record_success(key, ready, missing, observations, Instant::now());
+    false
+}
+
+/// EPP and legacy pool gauges accepted as normalized KV-cache utilization.
+const KV_CACHE_METRICS: [&str; 3] = [
+    "llm_d_epp_average_kv_cache_utilization",
+    "inference_pool_average_kv_cache_utilization",
+    "llm_d_router_epp_average_kv_cache_utilization",
+];
+
+/// Resolve the provider's normalized KV-cache utilization for the relay contract.
+fn kv_cache_observation(
+    parsed: &[crate::signals::Observation],
+    pool: Option<&str>,
+    identity: &str,
+) -> Option<crate::signals::Observation> {
+    let value = parsed
+        .iter()
+        .find(|observation| {
+            KV_CACHE_METRICS.contains(&observation.metric.as_str())
+                && pool.is_none_or(|pool| {
+                    observation
+                        .labels
+                        .get("name")
+                        .or_else(|| observation.labels.get(crate::signals::POOL_LABEL))
+                        .is_some_and(|name| name == pool)
+                })
+        })?
+        .value;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return None;
+    }
+    tracing::debug!(
+        provider = identity,
+        kv_cache = value,
+        "signals: provider KV-cache resolved"
+    );
+    Some(crate::signals::Observation {
+        metric: crate::readiness::KV_CACHE_SIGNAL.to_owned(),
+        labels: std::collections::BTreeMap::new(),
+        value,
+        timestamp_ms: None,
+        age: Duration::ZERO,
+    })
 }
 
 /// Whether the scrape carried a per-unit queue series for the pool: the EPP's collector for
@@ -814,7 +891,8 @@ pub(crate) fn classify_scrape_error(err: &metrics_scraper::MetricsScrapeError) -
         metrics_scraper::MetricsScrapeError::BodyTooLarge(_) => "MetricsBodyTooLarge",
         metrics_scraper::MetricsScrapeError::InvalidUrl(_)
         | metrics_scraper::MetricsScrapeError::NonOkStatus { .. }
-        | metrics_scraper::MetricsScrapeError::Encoding(_) => "MetricsScrapeError",
+        | metrics_scraper::MetricsScrapeError::Encoding(_)
+        | metrics_scraper::MetricsScrapeError::InvalidAdmissionContract => "MetricsScrapeError",
     }
 }
 
@@ -826,7 +904,7 @@ pub(crate) fn classify_scrape_error(err: &metrics_scraper::MetricsScrapeError) -
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
     #[test]
     fn a_pool_with_no_configured_signal_scores_neutrally() {
@@ -855,6 +933,22 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test utilities
     // -----------------------------------------------------------------------
+
+    /// Accept a scrape connection and consume its request headers before replying.
+    async fn accept_scrape_request(listener: &tokio::net::TcpListener) -> std::io::Result<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).await? == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            if line == b"\r\n" {
+                return Ok(reader.into_inner());
+            }
+        }
+    }
 
     /// Start a one-shot HTTP server that returns the given raw response bytes.
     ///
@@ -1095,6 +1189,99 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         assert_eq!(observations.first().map(|sample| sample.value), Some(2.0));
     }
 
+    #[test]
+    fn kv_cache_signal_uses_the_llmd_name_pool_label() {
+        let readiness = crate::readiness::ReadinessStore::default();
+        let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        metrics.pool_name = Some("a".to_owned());
+        let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+        let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+        record_scrape(
+            &readiness,
+            "net/p",
+            &provider,
+            &plan,
+            "llm_d_epp_average_queue_size{name=\"a\"} 0\nllm_d_epp_average_kv_cache_utilization{name=\"a\"} 0.6\n",
+        );
+        let observations = readiness.take_fresh("net/p").unwrap_or_default();
+        assert_eq!(
+            observations
+                .iter()
+                .find(|sample| sample.metric == crate::readiness::KV_CACHE_SIGNAL)
+                .map(|sample| sample.value),
+            Some(0.6),
+            "the normalized provider signal must preserve llm-d's selected pool"
+        );
+    }
+
+    #[test]
+    fn kv_cache_counters_are_not_republished_as_normalized_gauges() {
+        for alias in KV_CACHE_METRICS {
+            let readiness = crate::readiness::ReadinessStore::default();
+            let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+            metrics.pool_name = Some("a".to_owned());
+            let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+            let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+            record_scrape(
+                &readiness,
+                "net/p",
+                &provider,
+                &plan,
+                &format!(
+                    "# TYPE {alias} counter\n{alias}{{name=\"a\"}} 0.6\nllm_d_epp_average_queue_size{{name=\"a\"}} 2\n"
+                ),
+            );
+            let observations = readiness.take_fresh("net/p").unwrap_or_default();
+            assert!(
+                !observations
+                    .iter()
+                    .any(|sample| sample.metric == crate::readiness::KV_CACHE_SIGNAL || sample.metric == alias),
+                "counter alias {alias} must not bypass the gauge-only relay contract"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|sample| sample.metric == "llm_d_epp_average_queue_size"),
+                "other gauges must survive"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_kv_cache_gauges_do_not_poison_other_provider_signals() {
+        for alias in KV_CACHE_METRICS {
+            for value in ["-0.01", "1.01", "NaN", "+Inf"] {
+                let readiness = crate::readiness::ReadinessStore::default();
+                let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+                metrics.pool_name = Some("a".to_owned());
+                let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+                let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+                record_scrape(
+                    &readiness,
+                    "net/p",
+                    &provider,
+                    &plan,
+                    &format!(
+                        "# TYPE {alias} gauge\n{alias}{{name=\"a\"}} {value}\nllm_d_epp_average_queue_size{{name=\"a\"}} 2\n"
+                    ),
+                );
+                let observations = readiness.take_fresh("net/p").unwrap_or_default();
+                assert!(
+                    !observations
+                        .iter()
+                        .any(|sample| sample.metric == crate::readiness::KV_CACHE_SIGNAL || sample.metric == alias),
+                    "{alias}={value} must not create an invalid normalized signal"
+                );
+                assert!(
+                    observations
+                        .iter()
+                        .any(|sample| sample.metric == "llm_d_epp_average_queue_size"),
+                    "other gauges must survive an invalid KV alias"
+                );
+            }
+        }
+    }
+
     fn mc_with_queue(metric_name: &str) -> MetricsConfig {
         MetricsConfig {
             path: "/metrics".to_owned(),
@@ -1143,6 +1330,74 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         assert_eq!(
             metrics_url("http://backend:8080", "/metrics"),
             "http://backend:8080/metrics"
+        );
+    }
+
+    #[test]
+    fn finite_out_of_range_peer_gauge_does_not_receive_freshness_credit() {
+        let readiness = crate::readiness::ReadinessStore::default();
+        let metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+        let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+
+        let invalid = record_scrape(
+            &readiness,
+            "net/p",
+            &provider,
+            &plan,
+            "llm_d_epp_average_queue_size 7\nllm_d_epp_average_queue_size -1\n",
+        );
+
+        assert!(invalid, "an out-of-range peer signal rejects the whole provider scrape");
+        assert!(
+            readiness.take_fresh("net/p").is_none(),
+            "an invalid scrape cannot refresh readiness or signal freshness"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_provider_scrape_does_not_block_healthy_provider_collection() {
+        let invalid_url = start_test_server(ok_response("llm_d_epp_average_queue_size -1\n")).await;
+        let healthy_url = start_test_server(ok_response("llm_d_epp_average_queue_size 7\n")).await;
+        let mut invalid_metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        invalid_metrics.endpoint = Some(format!("{invalid_url}/metrics"));
+        let mut healthy_metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        healthy_metrics.endpoint = Some(format!("{healthy_url}/metrics"));
+        let mut bad = provider_fixture("bad", "http://unused:9090", Some(invalid_metrics));
+        bad.spec.cluster_name = Some("bad".to_owned());
+        let mut healthy_provider = provider_fixture("healthy", "http://unused:9090", Some(healthy_metrics));
+        healthy_provider.spec.cluster_name = Some("healthy".to_owned());
+        let providers = [bad, healthy_provider];
+        let readiness = crate::readiness::ReadinessStore::default();
+
+        let invalid_sources = collect_provider_signals("net", &providers, None, &readiness).await;
+
+        assert_eq!(invalid_sources, BTreeSet::from(["net/bad".to_owned()]));
+        assert!(readiness.take_fresh("net/bad").is_none());
+        let healthy_samples = readiness.take_fresh("net/healthy").unwrap_or_default();
+        assert!(healthy_samples.iter().any(|sample| {
+            sample.metric == "llm_d_epp_average_queue_size" && (sample.value - 7.0).abs() <= f64::EPSILON
+        }));
+        let mut collected = HashMap::from([("healthy".to_owned(), healthy_samples)]);
+        crate::provider_revision::qualify(&mut collected, &providers, "net", 1, 1, &invalid_sources);
+        assert!(
+            !collected.contains_key("bad"),
+            "invalid provider has no samples or fence"
+        );
+        let qualified_healthy = collected.get("healthy").unwrap_or_else(|| std::process::abort());
+        let metadata = qualified_healthy
+            .iter()
+            .find(|sample| sample.metric == grid_signals::revision::METRIC)
+            .unwrap_or_else(|| std::process::abort());
+        let sample_count = metadata
+            .labels
+            .get(grid_signals::revision::SAMPLES_LABEL)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or_default();
+        assert_eq!(
+            sample_count,
+            qualified_healthy.len() - 1,
+            "metadata counts emitted healthy samples"
         );
     }
 
@@ -1411,36 +1666,104 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_slow_signal_scrape_does_not_delay_its_siblings() {
-        let slow_url = crate::resources::test_doubles::start_delayed_http_server(
-            ok_response("slow_queue 0.1\n"),
-            Duration::from_millis(300),
-        )
-        .await;
-        let fast_url = start_test_server(ok_response("fast_queue 0.2\n")).await;
+    #[tokio::test]
+    async fn one_slow_signal_scrape_does_not_delay_its_siblings() -> std::io::Result<()> {
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let slow_url = format!("http://{}", slow_listener.local_addr()?);
+        let fast_url = format!("http://{}", fast_listener.local_addr()?);
         let mut slow_metrics = mc_with_queue("slow_queue");
-        slow_metrics.timeout = "100ms".to_owned();
-        let slow = provider_fixture("slow", &slow_url, Some(slow_metrics));
-        let fast = provider_fixture("fast", &fast_url, Some(mc_with_queue("fast_queue")));
+        slow_metrics.timeout = "30s".to_owned();
+        let mut fast_metrics = mc_with_queue("fast_queue");
+        fast_metrics.timeout = slow_metrics.timeout.clone();
+        let providers = [
+            provider_fixture("fast", &fast_url, Some(fast_metrics)),
+            provider_fixture("slow", &slow_url, Some(slow_metrics)),
+        ];
         let readiness = crate::readiness::ReadinessStore::default();
-        let started = tokio::time::Instant::now();
-
-        collect_provider_signals("net", &[slow, fast], None, &readiness).await;
-
-        let elapsed = started.elapsed();
+        let slow_requested = tokio::sync::Notify::new();
+        let serve_fast_response = async {
+            let mut stream = accept_scrape_request(&fast_listener).await?;
+            slow_requested.notified().await;
+            stream.write_all(&ok_response("fast_queue 0.2\n")).await
+        };
+        let hold_slow_response = async {
+            let mut stream = accept_scrape_request(&slow_listener).await?;
+            slow_requested.notify_one();
+            while readiness.take_fresh("net/fast").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stream.write_all(&err_response(503)).await
+        };
+        let collect = collect_provider_signals("net", &providers, None, &readiness);
+        let (invalid_sources, fast_served, slow_served) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(collect, serve_fast_response, hold_slow_response)
+        })
+        .await
+        .map_err(|elapsed| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("fast scrape must publish while the slow response is held: {elapsed}"),
+            )
+        })?;
+        fast_served?;
+        slow_served?;
         assert!(
-            elapsed < Duration::from_millis(200),
-            "a fast sibling must not wait for a slow provider's timeout: {elapsed:?}"
+            invalid_sources.is_empty(),
+            "neither scrape returned an out-of-range signal"
         );
+        let slow_verdict = readiness
+            .verdict(
+                "net/slow",
+                false,
+                Duration::ZERO,
+                Instant::now()
+                    .checked_add(Duration::from_millis(1))
+                    .unwrap_or_else(|| std::process::abort()),
+            )
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(slow_verdict.reason, crate::readiness::Reason::ScrapeFailed);
         assert!(
-            readiness.take_fresh("net/fast").is_some(),
-            "the fast sibling still records its scrape"
+            slow_verdict.message.ends_with(": http"),
+            "expected HTTP failure: {slow_verdict:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_provider_signals_records_a_scrape_timeout() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let mut metrics = mc_with_queue("slow_queue");
+        metrics.timeout = "1s".to_owned();
+        let providers = [provider_fixture("slow", &url, Some(metrics))];
+        let readiness = crate::readiness::ReadinessStore::default();
+        let (invalid_sources, stream) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                collect_provider_signals("net", &providers, None, &readiness),
+                accept_scrape_request(&listener)
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        assert!(invalid_sources.is_empty(), "a timeout is not an out-of-range signal");
+        drop(stream?);
+        let verdict = readiness
+            .verdict(
+                "net/slow",
+                false,
+                Duration::ZERO,
+                Instant::now()
+                    .checked_add(Duration::from_millis(1))
+                    .unwrap_or_else(|| std::process::abort()),
+            )
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(verdict.reason, crate::readiness::Reason::ScrapeTimedOut);
         assert!(
             readiness.take_fresh("net/slow").is_none(),
-            "the slow provider records a failure, not a fresh sample"
+            "a timeout publishes no fresh signals"
         );
+        Ok(())
     }
 
     #[tokio::test]

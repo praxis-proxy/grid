@@ -168,27 +168,34 @@ impl FenceCause {
     }
 }
 
-/// One inference candidate's counters: routed, then fallback.
+/// One inference candidate's counters: routed, then fallback; absent past the series cap.
 #[derive(Debug)]
-pub struct SiteDecisions([Counter; 2]);
+pub struct SiteDecisions(Option<[Counter; 2]>);
 
 impl SiteDecisions {
     /// Register this candidate's configured site, cluster and model off the request path.
-    /// Non-inference candidates use no-op handles and publish no model series.
+    /// Non-inference candidates publish no model series.
     pub(crate) fn new(candidate: &RouteCandidate) -> Self {
         if candidate.kind != CapabilityKind::InferenceModel {
-            return Self([Counter::noop(), Counter::noop()]);
+            return Self::noop();
         }
         let (site, cluster, model) = (&candidate.site, &candidate.cluster, &candidate.name);
-        Self(
+        Self(Some(
             [Outcome::Routed, Outcome::Fallback]
                 .map(|outcome| metrics::counter!(METRIC, "site" => Arc::clone(site), "cluster" => Arc::clone(cluster), "model" => Arc::clone(model), "reason" => outcome.as_str())),
-        )
+        ))
+    }
+
+    /// A noop decision counter for a pair past the series cap; [`Self::record`] is a no-op.
+    pub(crate) fn noop() -> Self {
+        Self(None)
     }
 
     /// Count one request sent to this site, as a fallback when no healthy or live site was left.
     pub(crate) fn record(&self, fallback: bool) {
-        if let Some(counter) = self.0.get(usize::from(fallback)) {
+        if let Some(counters) = &self.0
+            && let Some(counter) = counters.get(usize::from(fallback))
+        {
             counter.increment(1);
         }
     }

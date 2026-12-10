@@ -16,7 +16,27 @@ proves that each site's EPP signals cross the operator mTLS poll relay, reach
 the Gateway through its local operator, and change live site selection without
 a Gateway restart. It also checks that a stale local signal is excluded while
 SWIM remains connected and that a peer with the wrong pinned identity cannot
-replace an accepted signal.
+replace an accepted signal. The full cross-site proof requires the site with
+the polling Grid Gateway to report a current-generation
+`SignalRelayCapacity=False/WithinBudget` condition. It checks that provider-batch
+omission counters are present and zero at both operators, for their local and
+peer stores. It does not require a completed local relay at the site without a
+polling Gateway. This checks the ordinary two-pool relay path; the 256-provider
+capacity envelope is covered by operator tests, not this small Kind topology.
+
+The full cross-site proof restarts the task-owned receiving operator after the
+two-provider candidate set is active. In the restarted process it requires a
+source-ranked catalog to be staged and then promoted after a matching signals
+digest, relayed samples to return, the same exact serving candidate set to be
+present in the current serving config, and attributed baseline traffic to
+succeed. The catalog counters establish the source-ranked staging and
+promotion, but the evidence does not capture raw endpoint header values or
+digest strings. It also does not establish that the serving config received a
+new revision. Because the semantic candidate set is unchanged, this proof does
+not claim a new serving-config revision. It is integration coverage for a small
+two-provider topology; it does not exercise the 256-provider limit or divergent
+receiver histories or provider UID recreation, which remain controlled operator
+tests.
 
 Build the Grid operator and Gateway from this checkout before a full local run:
 
@@ -51,10 +71,12 @@ must make both sites full and recover when it drains. Neither site may publish
 a learned ceiling. The proof restores simulator load and replica counts on
 success and failure.
 
-For pressure-driven routing, the full-mode cross-site proof checks the live
-Gateway queue-score order and compares attributed responses with its measured
-two-site capacity-weighted share. This preserves the routing assertion after
-Grid's selector began weighting capacity and smoothed saturation.
+For pressure-driven routing, the full-mode cross-site proof checks the active
+signal for each flavor. Queue-depth requires the preferred site to have a
+strictly lower queue-derived score. KV-cache requires the matching provider
+signal to lower the preferred site's `rho`; tied queue scores remain valid for
+that flavor. Both compare attributed responses with the measured two-site
+capacity-weighted share.
 
 The cross-site proof uses two waiting requests per simulator endpoint against
 the topology's queue capacity of four. That changes the EPP queue score while
@@ -97,8 +119,20 @@ The default gateway image is
 `ghcr.io/praxis-proxy/ai:0.7.0`, which contains the provider-side filters used
 by this topology. For local development, set
 `GRID_XTASK_GATEWAY_IMAGE` to an AI image containing
-[`provider_route`](https://github.com/praxis-proxy/ai/pull/386) and set
-`GRID_XTASK_IMAGE_PULL_POLICY=Never` explicitly.
+[`provider_route`](https://github.com/praxis-proxy/ai/pull/386), select its
+session-affinity contract explicitly, and set `GRID_XTASK_IMAGE_PULL_POLICY=Never`:
+
+```console
+export GRID_XTASK_GATEWAY_IMAGE=praxis-ai:dev
+export GRID_XTASK_SESSION_AFFINITY_STORE=local
+export GRID_XTASK_IMAGE_PULL_POLICY=Never
+```
+
+`GRID_XTASK_SESSION_AFFINITY_STORE` is intentionally an explicit image-contract
+choice, not a version check: use `local` for images that require
+`session_affinity.store: local`, or `omit` for images using the legacy syntax.
+The checked-in default retains its legacy syntax automatically. An overridden
+gateway image without this selection fails before any cluster is created.
 
 ### Flags
 
@@ -127,6 +161,12 @@ by this topology. For local development, set
 - Full-mode network partition with both sites' operators and the Gateway
   running, traffic probes during loss, stale remote-route exclusion, and
   reconvergence after the run-owned network link is restored
+- Full-mode regional-policy proof for both `intelligent_route` and
+  `grid_site_route`: a better remote queue/KV signal cannot bypass an admitted
+  local affinity group or lock. An EPP outage under locked policy proves
+  fail-closed behavior without provider contact. After EPP recovery, the
+  affinity proof withdraws the local provider through its selector, verifies
+  permitted remote fallback, and restores the selector to prove local recovery.
 
 ## Coverage boundaries
 
