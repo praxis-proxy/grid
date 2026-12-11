@@ -29,14 +29,29 @@ COPY . .
 # Select dev for faster local and Helm CI builds; releases use release.
 ARG CARGO_PROFILE=release
 
+# grid-gateway features. Empty keeps the defaults; a list replaces them.
+ARG CARGO_FEATURES=
+
+# Non-empty also builds the standalone `praxis` binary (the praxis-ai server
+# gateway-controller runs) with these features, e.g. "responses,aws-sigv4".
+ARG PRAXIS_FEATURES=
+
 # gateway is its own workspace (own Cargo.toml/lock), not a root member, so build
-# through its manifest, which resolves crates/gateway/Cargo.lock.
+# through its manifest, which resolves crates/gateway/Cargo.lock. Each binary is a
+# separate cargo invocation so their features are not unified.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/crates/gateway/target \
     case "${CARGO_PROFILE}" in dev) profile_dir=debug ;; *) profile_dir="${CARGO_PROFILE}" ;; esac \
-    && cargo build --profile "${CARGO_PROFILE}" --manifest-path crates/gateway/Cargo.toml --bin grid-gateway \
-    && cp "crates/gateway/target/${profile_dir}/grid-gateway" /usr/local/bin/grid-gateway
+    && mkdir -p /out \
+    && if [ -n "${CARGO_FEATURES}" ]; then set -- --no-default-features --features "${CARGO_FEATURES}"; fi \
+    && cargo build --profile "${CARGO_PROFILE}" --manifest-path crates/gateway/Cargo.toml -p gateway --bin grid-gateway "$@" \
+    && cp "crates/gateway/target/${profile_dir}/grid-gateway" /out/ \
+    && if [ -n "${PRAXIS_FEATURES}" ]; then \
+         cargo build --profile "${CARGO_PROFILE}" --manifest-path crates/gateway/Cargo.toml -p praxis-standalone \
+           --no-default-features --features "${PRAXIS_FEATURES}" \
+         && cp "crates/gateway/target/${profile_dir}/praxis" /out/; \
+       fi
 
 # ------------------------------------------------------------------------------
 # Stage 2: Runtime
@@ -58,8 +73,7 @@ RUN apk add --no-cache ca-certificates \
     && addgroup -S grid \
     && adduser -S -G grid -h /nonexistent -s /sbin/nologin grid
 
-COPY --from=builder --chown=root:root --chmod=0555 \
-    /usr/local/bin/grid-gateway /usr/local/bin/grid-gateway
+COPY --from=builder --chown=root:root --chmod=0555 /out/ /usr/local/bin/
 
 USER 100:101
 

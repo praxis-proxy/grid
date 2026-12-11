@@ -166,6 +166,11 @@ impl MetricsListener {
     /// Returns a message when the serving certificate does not load, no crypto
     /// provider is installed, or the address does not bind.
     pub(crate) fn spawn(self) -> Result<JoinHandle<()>, String> {
+        // Hashed before the load so a rotation landing in between still triggers a reload.
+        let baseline = [&self.pair.cert_path, &self.pair.key_path]
+            .into_iter()
+            .map(|path| std::fs::read(path).ok().and_then(|data| sha256(&data).ok()))
+            .collect();
         let resolver = ReloadableCertResolver::new(&self.pair)
             .map_err(|err| format!("metrics listener certificate {}: {err}", self.pair.cert_path))?;
         let current = resolver.arc();
@@ -176,7 +181,7 @@ impl MetricsListener {
             .map_err(|err| format!("metrics listener bind {}: {err}", self.addr))?;
         // A dropped sender leaves the watcher running for the life of the process.
         let (_, shutdown) = tokio::sync::watch::channel(false);
-        drop(CertWatcher::spawn(current, self.pair, None, shutdown));
+        drop(CertWatcher::spawn(current, self.pair, None, shutdown, baseline));
         let addr = self.addr;
         std::thread::Builder::new()
             .name("grid-metrics".to_owned())
