@@ -71,10 +71,12 @@ must make both sites full and recover when it drains. Neither site may publish
 a learned ceiling. The proof restores simulator load and replica counts on
 success and failure.
 
-For pressure-driven routing, the full-mode cross-site proof checks the live
-Gateway queue-score order and compares attributed responses with its measured
-two-site capacity-weighted share. This preserves the routing assertion after
-Grid's selector began weighting capacity and smoothed saturation.
+For pressure-driven routing, the full-mode cross-site proof checks the active
+signal for each flavor. Queue-depth requires the preferred site to have a
+strictly lower queue-derived score. KV-cache requires the matching provider
+signal to lower the preferred site's `rho`; tied queue scores remain valid for
+that flavor. Both compare attributed responses with the measured two-site
+capacity-weighted share.
 
 The cross-site proof uses two waiting requests per simulator endpoint against
 the topology's queue capacity of four. That changes the EPP queue score while
@@ -117,8 +119,20 @@ The default gateway image is
 `ghcr.io/praxis-proxy/ai:0.7.0`, which contains the provider-side filters used
 by this topology. For local development, set
 `GRID_XTASK_GATEWAY_IMAGE` to an AI image containing
-[`provider_route`](https://github.com/praxis-proxy/ai/pull/386) and set
-`GRID_XTASK_IMAGE_PULL_POLICY=Never` explicitly.
+[`provider_route`](https://github.com/praxis-proxy/ai/pull/386), select its
+session-affinity contract explicitly, and set `GRID_XTASK_IMAGE_PULL_POLICY=Never`:
+
+```console
+export GRID_XTASK_GATEWAY_IMAGE=praxis-ai:dev
+export GRID_XTASK_SESSION_AFFINITY_STORE=local
+export GRID_XTASK_IMAGE_PULL_POLICY=Never
+```
+
+`GRID_XTASK_SESSION_AFFINITY_STORE` is intentionally an explicit image-contract
+choice, not a version check: use `local` for images that require
+`session_affinity.store: local`, or `omit` for images using the legacy syntax.
+The checked-in default retains its legacy syntax automatically. An overridden
+gateway image without this selection fails before any cluster is created.
 
 ### Flags
 
@@ -147,6 +161,12 @@ by this topology. For local development, set
 - Full-mode network partition with both sites' operators and the Gateway
   running, traffic probes during loss, stale remote-route exclusion, and
   reconvergence after the run-owned network link is restored
+- Full-mode regional-policy proof for both `intelligent_route` and
+  `grid_site_route`: a better remote queue/KV signal cannot bypass an admitted
+  local affinity group or lock. An EPP outage under locked policy proves
+  fail-closed behavior without provider contact. After EPP recovery, the
+  affinity proof withdraws the local provider through its selector, verifies
+  permitted remote fallback, and restores the selector to prove local recovery.
 
 ## Coverage boundaries
 
