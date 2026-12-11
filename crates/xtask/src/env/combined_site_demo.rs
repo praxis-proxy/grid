@@ -10549,7 +10549,7 @@ mod tests {
 
     #[test]
     fn embedded_grid_site_route_ref_keeps_remote_clusters_in_peer_catalogs() {
-        let endpoint = serde_json::json!({
+        let central = serde_json::json!({
             "site": "central",
             "cluster": "vcr-central-provider",
             "address": "10.0.0.2:30443",
@@ -10567,7 +10567,7 @@ mod tests {
             "address": "10.0.0.3:30443",
             "transport": {"mode": "mutual_tls", "sni": "west.grid.internal"},
         });
-        let endpoints = [endpoint, east, west];
+        let endpoints = [central, east, west];
         let gateway = combined_embedded_gateway_ref(&endpoints, Membership::Local);
         let swim_gateway = combined_embedded_gateway_ref(&endpoints, Membership::Swim);
         let swim_clusters: Vec<_> = swim_gateway
