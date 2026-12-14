@@ -1013,9 +1013,9 @@ fn proof_provenance(mtls: bool) -> ProofResult {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Ok(metrics_text) = kubectl_exec_epp_metrics(cluster, mtls) {
-                let has_kv = any_metric_present(&metrics_text, EPP_KV_CACHE_METRICS);
-                let has_queue = any_metric_present(&metrics_text, EPP_QUEUE_SIZE_METRICS);
-                let has_ready = any_metric_present(&metrics_text, EPP_READY_METRICS);
+                let has_kv = any_metric_present(&metrics_text, EPP_KV_CACHE_METRICS, cluster);
+                let has_queue = any_metric_present(&metrics_text, EPP_QUEUE_SIZE_METRICS, cluster);
+                let has_ready = any_metric_present(&metrics_text, EPP_READY_METRICS, cluster);
                 if has_kv && has_queue && has_ready {
                     observations.push(format!("{cluster}: all 3 EPP pool metrics present"));
                     metrics_ok = true;
@@ -1566,9 +1566,9 @@ fn set_simulator_fake_metrics_with_endpoint_kv(
     let mut last_observed = String::from("no valid EPP metric sample");
     while Instant::now() < deadline {
         match kubectl_exec_epp_metrics(cluster, mtls) {
-            Ok(text) => match parse_required_epp_metrics(&text) {
+            Ok(text) => match parse_required_epp_metrics(&text, cluster) {
                 Ok(metrics) => {
-                    let observed_endpoints = first_prom_value(&text, EPP_READY_METRICS);
+                    let observed_endpoints = first_prom_value(&text, EPP_READY_METRICS, cluster);
                     last_observed = format!(
                         "queue-size={}, KV-cache mean={}, ready endpoints={observed_endpoints:?}, per-deployment ready replicas={ready_replicas:?}",
                         metrics.queue_size, metrics.kv_cache,
@@ -1976,16 +1976,15 @@ struct EppMetrics {
 /// In direct-HTTP mode, uses the Kubernetes API proxy to reach the Service.
 fn scrape_epp_metrics(cluster: &str, mtls: bool) -> EppMetrics {
     let text = kubectl_exec_epp_metrics(cluster, mtls).unwrap_or_default();
-    parse_epp_metrics(&text)
+    parse_epp_metrics(&text, cluster)
 }
 
 /// EPP Prometheus metric names accepted for each reading, in priority order.
 ///
-/// The endpoint picker's metric names have changed across releases: the
-/// current `llm-d-router-endpoint-picker` build emits the `llm_d_epp_*`
-/// series, older `llm-d-inference-scheduler` builds emit `inference_pool_*`,
-/// and an intermediate build emitted `llm_d_router_epp_*`. Keeping the names
-/// as data lets one accessor serve whichever EPP image the topology pins.
+/// Verified v0.9.0 and v0.10.0 releases emit both `llm_d_epp_*` and deprecated
+/// `inference_pool_*` names; v0.11.0 emits only `llm_d_epp_*` for these gauges.
+/// The `llm_d_router_epp_*` fallback is retained for compatibility but is not
+/// emitted by any release in the verified matrix.
 /// Average per-pool request queue depth, newest EPP series first.
 const EPP_QUEUE_SIZE_METRICS: &[&str] = &[
     "llm_d_epp_average_queue_size",
@@ -2015,18 +2014,18 @@ const EPP_READY_METRICS: &[&str] = &[
 /// reading. An absent series must not be read as a silent 0.0: that would
 /// leave a `kvCachePressure` run's pressure phase unannounced even while real
 /// KV pressure is driving the rank flip.
-fn parse_epp_metrics(text: &str) -> EppMetrics {
+fn parse_epp_metrics(text: &str, pool_name: &str) -> EppMetrics {
     EppMetrics {
-        queue_size: first_prom_value(text, EPP_QUEUE_SIZE_METRICS).unwrap_or(0.0),
-        kv_cache: first_prom_value(text, EPP_KV_CACHE_METRICS).unwrap_or(0.0),
+        queue_size: first_prom_value(text, EPP_QUEUE_SIZE_METRICS, pool_name).unwrap_or(0.0),
+        kv_cache: first_prom_value(text, EPP_KV_CACHE_METRICS, pool_name).unwrap_or(0.0),
     }
 }
 
 /// Parse required pool metrics without treating a failed scrape as zero.
-fn parse_required_epp_metrics(text: &str) -> Result<EppMetrics, Box<dyn std::error::Error>> {
-    let queue_size = first_prom_value(text, EPP_QUEUE_SIZE_METRICS)
+fn parse_required_epp_metrics(text: &str, pool_name: &str) -> Result<EppMetrics, Box<dyn std::error::Error>> {
+    let queue_size = first_prom_value(text, EPP_QUEUE_SIZE_METRICS, pool_name)
         .ok_or("required queue metric is absent from the simulator/EPP scrape")?;
-    let kv_cache = first_prom_value(text, EPP_KV_CACHE_METRICS)
+    let kv_cache = first_prom_value(text, EPP_KV_CACHE_METRICS, pool_name)
         .ok_or("required KV-cache metric is absent from the simulator/EPP scrape")?;
     Ok(EppMetrics { queue_size, kv_cache })
 }
@@ -2064,28 +2063,20 @@ fn recovery_condition_met(flavor: ScoringFlavor, epp: &EppMetrics) -> bool {
     }
 }
 
-/// Extract a numeric value from Prometheus text format.
-fn extract_prom_value(text: &str, metric_name: &str) -> Option<f64> {
-    for line in text.lines() {
-        if line.starts_with(metric_name) && !line.starts_with('#') {
-            let value_part = line.rsplit_once(' ').map_or("0", |(_, v)| v);
-            return value_part.parse().ok();
-        }
-    }
-    None
+/// Extract one pool's finite, nonnegative metric without reading its timestamp as a value.
+fn extract_prom_value(text: &str, metric_name: &str, pool_name: &str) -> Option<f64> {
+    cross_site::sample_value(text, metric_name, &[("name", pool_name)])
+        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
-/// Value of the first metric in `names` that is present in `text`, in order.
-fn first_prom_value(text: &str, names: &[&str]) -> Option<f64> {
-    names.iter().find_map(|name| extract_prom_value(text, name))
+/// Value of the first metric in `names` emitted for the requested pool.
+fn first_prom_value(text: &str, names: &[&str], pool_name: &str) -> Option<f64> {
+    names.iter().find_map(|name| extract_prom_value(text, name, pool_name))
 }
 
-/// Whether any metric in `names` is emitted as a (non-comment) line in `text`.
-fn any_metric_present(text: &str, names: &[&str]) -> bool {
-    names.iter().any(|name| {
-        text.lines()
-            .any(|line| line.starts_with(name) && !line.starts_with('#'))
-    })
+/// Whether a finite, nonnegative metric in `names` is present for the requested pool.
+fn any_metric_present(text: &str, names: &[&str], pool_name: &str) -> bool {
+    first_prom_value(text, names, pool_name).is_some()
 }
 
 /// Read overlay candidates from the overlay ConfigMap on a cluster.
@@ -4905,6 +4896,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pinned_epp_releases_select_each_pool_without_summing_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        for (version, text) in [
+            ("v0.9.0", include_str!("../../../../tests/fixtures/epp/v0.9.0.prom")),
+            ("v0.10.0", include_str!("../../../../tests/fixtures/epp/v0.10.0.prom")),
+            ("v0.11.0", include_str!("../../../../tests/fixtures/epp/v0.11.0.prom")),
+        ] {
+            for (pool, queue, kv, ready) in [("pool-a", 2.0, 0.25, 2.0), ("pool-b", 6.0, 0.75, 4.0)] {
+                let parsed = parse_required_epp_metrics(text, pool)?;
+                assert!(
+                    (parsed.queue_size - queue).abs() < f64::EPSILON,
+                    "{version}/{pool}: raw queue count"
+                );
+                assert!(
+                    (parsed.kv_cache - kv).abs() < f64::EPSILON,
+                    "{version}/{pool}: KV fraction"
+                );
+                assert_eq!(
+                    first_prom_value(text, EPP_READY_METRICS, pool),
+                    Some(ready),
+                    "{version}/{pool}: ready endpoints"
+                );
+            }
+            let missing = parse_required_epp_metrics(text, "missing-pool")
+                .err()
+                .ok_or("unrelated pool accepted")?;
+            assert!(
+                missing.to_string().contains("queue metric is absent"),
+                "{version}: fail explicitly"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_metric_values_are_exact_finite_and_independent_of_timestamps() {
+        let text = "llm_d_epp_average_queue_size_extra{name=\"pool-b\"} 99\n\
+                    llm_d_epp_average_queue_size{name=\"pool-a\"} 2 1700000000000\n\
+                    llm_d_epp_average_queue_size{name=\"pool-b\"} 6 1700000000000\n";
+        assert_eq!(
+            extract_prom_value(text, "llm_d_epp_average_queue_size", "pool-b"),
+            Some(6.0)
+        );
+        for invalid in ["NaN", "+Inf", "-1"] {
+            let sample = format!("llm_d_epp_average_queue_size{{name=\"pool-b\"}} {invalid}\n");
+            assert_eq!(
+                extract_prom_value(&sample, "llm_d_epp_average_queue_size", "pool-b"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn both_rendered_pools_use_the_verified_epp_metric_contract() -> Result<(), Box<dyn std::error::Error>> {
+        let source = include_str!("../../../../tests/e2e/topologies/grid-llmd-pool-metrics/forge.yaml");
+        let directory = tempfile::tempdir()?;
+        let input = directory.path().join("forge.yaml");
+        fs::write(&input, source)?;
+        let rendered = materialize_config(&input, MetricsTransport::DirectHttp, ScoringFlavor::QueueDepth, None)?;
+        let config: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(rendered)?)?;
+        let serialized = serde_yaml::to_string(&config)?;
+        for name in [
+            "llm_d_epp_average_queue_size",
+            "llm_d_epp_average_kv_cache_utilization",
+            "llm_d_epp_ready_endpoints",
+        ] {
+            assert_eq!(
+                serialized.matches(name).count(),
+                2,
+                "each pool must use verified signal {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn curl_probe_waits_for_a_terminal_pod_before_reading_logs() -> Result<(), Box<dyn std::error::Error>> {
         let running: serde_json::Value = serde_json::from_str(r#"{"status":{"phase":"Running"}}"#)?;
         assert_eq!(
@@ -5290,14 +5356,14 @@ mod tests {
 # TYPE inference_pool_average_kv_cache_utilization gauge
 inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
 "#;
-        let val = extract_prom_value(text, "inference_pool_average_kv_cache_utilization");
+        let val = extract_prom_value(text, "inference_pool_average_kv_cache_utilization", "pool-a");
         assert_eq!(val, Some(0.35), "expected Some(0.35)");
     }
 
     #[test]
     fn extract_prom_value_returns_none_for_missing_metric() {
         let text = "some_other_metric 1.0\n";
-        let val = extract_prom_value(text, "inference_pool_average_queue_size");
+        let val = extract_prom_value(text, "inference_pool_average_queue_size", "pool-a");
         assert_eq!(val, None, "expected None for missing metric");
     }
 
@@ -5424,14 +5490,14 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
 
     #[test]
     fn required_metric_parser_rejects_missing_scrape() {
-        assert!(parse_required_epp_metrics("").is_err());
+        assert!(parse_required_epp_metrics("", "pool-a").is_err());
     }
 
     #[test]
     fn required_metric_parser_reads_exact_queue_and_kv_values() {
         let text = "llm_d_epp_average_queue_size{name=\"pool-a\"} 9\n\
                     llm_d_epp_average_kv_cache_utilization{name=\"pool-a\"} 0\n";
-        let metrics = parse_required_epp_metrics(text).unwrap();
+        let metrics = parse_required_epp_metrics(text, "pool-a").unwrap();
         assert!((metrics.queue_size - 9.0).abs() < f64::EPSILON);
         assert!(metrics.kv_cache.abs() < f64::EPSILON);
     }
@@ -5544,7 +5610,7 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
                      llm_d_epp_average_kv_cache_utilization{name=\"pool-a\"} 0.35\n\
                      inference_pool_average_queue_size{name=\"pool-a\"} 9.9\n\
                      inference_pool_average_kv_cache_utilization{name=\"pool-a\"} 0.99\n";
-        let epp = parse_epp_metrics(text);
+        let epp = parse_epp_metrics(text, "pool-a");
         assert_eq!(epp.queue_size, 4.5);
         assert_eq!(epp.kv_cache, 0.35);
     }
@@ -5552,10 +5618,9 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     #[test]
     #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_falls_back_to_inference_pool_metric_names() {
-        // Older llm-d-inference-scheduler builds expose only inference_pool_*.
         let text = "inference_pool_average_queue_size{name=\"pool-a\"} 4.5\n\
                      inference_pool_average_kv_cache_utilization{name=\"pool-a\"} 0.35\n";
-        let epp = parse_epp_metrics(text);
+        let epp = parse_epp_metrics(text, "pool-a");
         assert_eq!(epp.queue_size, 4.5);
         assert_eq!(epp.kv_cache, 0.35);
     }
@@ -5563,13 +5628,9 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     #[test]
     #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_falls_back_to_llm_d_router_metric_names() {
-        // Some EPP builds only expose the llm_d_router_* series (no
-        // inference_pool_* series at all) -- both queue_size and kv_cache
-        // must fall back symmetrically, or a kvCachePressure run against
-        // such an EPP always reads kv_cache=0.0 and never detects pressure.
         let text = "llm_d_router_epp_average_queue_size{name=\"pool-a\"} 6.0\n\
                      llm_d_router_epp_average_kv_cache_utilization{name=\"pool-a\"} 0.42\n";
-        let epp = parse_epp_metrics(text);
+        let epp = parse_epp_metrics(text, "pool-a");
         assert_eq!(epp.queue_size, 6.0);
         assert_eq!(epp.kv_cache, 0.42);
     }
@@ -5577,7 +5638,7 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     #[test]
     #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_defaults_to_zero_when_absent() {
-        let epp = parse_epp_metrics("");
+        let epp = parse_epp_metrics("", "pool-a");
         assert_eq!(epp.queue_size, 0.0);
         assert_eq!(epp.kv_cache, 0.0);
     }
@@ -5586,8 +5647,8 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     fn any_metric_present_ignores_comment_lines_and_absence() {
         let text = "# HELP llm_d_epp_ready_endpoints ready endpoints\n\
                      llm_d_epp_ready_endpoints{name=\"pool-a\"} 2\n";
-        assert!(any_metric_present(text, EPP_READY_METRICS));
-        assert!(!any_metric_present("no epp metrics here", EPP_READY_METRICS));
+        assert!(any_metric_present(text, EPP_READY_METRICS, "pool-a"));
+        assert!(!any_metric_present("no epp metrics here", EPP_READY_METRICS, "pool-a"));
     }
 
     #[test]

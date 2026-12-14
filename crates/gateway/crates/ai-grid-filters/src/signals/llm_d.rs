@@ -461,6 +461,59 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn pinned_epp_releases_relay_pool_metrics_without_double_counting_aliases() {
+        for (version, text) in [
+            (
+                "v0.9.0",
+                include_str!("../../../../../../tests/fixtures/epp/v0.9.0.prom"),
+            ),
+            (
+                "v0.10.0",
+                include_str!("../../../../../../tests/fixtures/epp/v0.10.0.prom"),
+            ),
+            (
+                "v0.11.0",
+                include_str!("../../../../../../tests/fixtures/epp/v0.11.0.prom"),
+            ),
+        ] {
+            for (pool, queued, running, units, kv) in [("pool-a", 2.0, 4.0, 2.0, 0.25), ("pool-b", 6.0, 8.0, 4.0, 0.75)]
+            {
+                let store = LoadStore::new(Duration::from_secs(60));
+                for metric in text.lines().filter_map(grid_signals::exposition::parse) {
+                    if metric.labels().any(|(name, value)| name == "name" && value == pool) {
+                        let relayed = format!(
+                            "{}{{grid_site=\"a\",grid_provider=\"{pool}\"}} {} 1000",
+                            metric.name(),
+                            metric.value()
+                        );
+                        store.ingest_at(&relayed, 1_000, 1_000, "a");
+                    }
+                }
+                let reading = store.read("a", pool, over(1_000, 30_000, 5.0));
+                assert_eq!(reading.queued, Some(queued), "{version}/{pool}: raw queue");
+                assert_eq!(reading.units, Some(units), "{version}/{pool}: endpoint count");
+                assert_eq!(
+                    reading.in_flight,
+                    Some((queued + running) * units),
+                    "{version}/{pool}: aliases must not double the count"
+                );
+                assert!(!reading.unready, "{version}/{pool}: positive ready count");
+                assert_eq!(
+                    reading.derived_saturation,
+                    Some((queued / 5.0_f64).max(kv / 0.8)),
+                    "{version}/{pool}: pool pressure"
+                );
+                let unready = format!("llm_d_epp_ready_endpoints{{grid_site=\"a\",grid_provider=\"{pool}\"}} 0 2000");
+                store.ingest_at(&unready, 2_000, 2_000, "a");
+                assert!(
+                    store.read("a", pool, over(2_000, 30_000, 5.0)).unready,
+                    "{version}/{pool}: readiness loss"
+                );
+            }
+        }
+    }
+
     /// A reading at `now_ms` fresh and looking back over `window_ms`, `queue_full` the backlog threshold.
     const fn over(now_ms: i64, window_ms: i64, queue_full: f64) -> Over {
         Over {
