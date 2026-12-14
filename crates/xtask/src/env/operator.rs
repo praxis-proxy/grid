@@ -7208,6 +7208,48 @@ pub(crate) fn patch_gridsite_identity_trust(
     Ok(())
 }
 
+/// Patch the trusted deployment geography of an auto-discovered `GridSite`.
+///
+/// SWIM discovery proves a peer identity and endpoint, but does not advertise
+/// geography. A topology that enables regional policy must therefore provide
+/// its independently configured region and zone before the policy renderer
+/// can admit remote providers.
+pub(crate) fn patch_gridsite_geography(
+    context: &str,
+    site_name: &str,
+    region: &str,
+    zone: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let patch = serde_json::json!({
+        "spec": {
+            "region": region,
+            "zone": zone,
+        }
+    })
+    .to_string();
+    let out = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "patch",
+            "gridsites",
+            site_name,
+            "--type=merge",
+            "-p",
+            &patch,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "kubectl patch gridsite {site_name} geography failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    eprintln!("  [OK] GridSite {site_name:?}: region={region:?}, zone={zone:?} patched");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Failover / lost-peer helpers
 // ---------------------------------------------------------------------------

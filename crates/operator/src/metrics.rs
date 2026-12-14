@@ -1233,7 +1233,7 @@ pub fn record_site_identity_renewal(result: &str) {
 }
 
 /// Provider series exported on `/metrics`, as each site's operator resolves them.
-const PROVIDER_SIGNALS: [(&str, &str); 7] = [
+const PROVIDER_SIGNALS: [(&str, &str); 8] = [
     ("grid_provider_ready", "1 when the provider can serve, 0 when not."),
     (
         "grid_provider_ready_endpoints",
@@ -1242,6 +1242,10 @@ const PROVIDER_SIGNALS: [(&str, &str); 7] = [
     (
         "grid_provider_in_flight_requests",
         "Requests the provider holds, running, engine-queued, and held by flow control.",
+    ),
+    (
+        "grid_provider_kv_cache_utilization",
+        "Normalized KV-cache utilization reported by the provider.",
     ),
     (
         "grid_provider_ttft_p50_seconds",

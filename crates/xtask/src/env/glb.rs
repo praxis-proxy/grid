@@ -3907,7 +3907,7 @@ pub(crate) fn overlay_revision(edge: &str) -> Result<String, Box<dyn std::error:
 }
 
 /// Parse the content-addressed revision from an operator overlay envelope.
-fn parse_overlay_envelope_revision(edge: &str, raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn parse_overlay_envelope_revision(edge: &str, raw: &str) -> Result<String, Box<dyn std::error::Error>> {
     let envelope: serde_json::Value =
         serde_json::from_str(raw).map_err(|error| format!("{edge} envelope JSON parse failed: {error}"))?;
     envelope
@@ -4354,7 +4354,7 @@ fn extract_last_accepted_revision(logs: &str) -> Option<String> {
 
 /// Kubernetes pod identity used to prove hot reload did not restart the edge.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct EdgePodIdentity {
+pub(crate) struct EdgePodIdentity {
     /// Kubernetes Pod UID.
     uid: String,
     /// Restart count for the Praxis container.
@@ -4400,7 +4400,7 @@ fn check_edge_gateway_pods() -> Result<(String, EdgePodIdentity), Box<dyn std::e
 }
 
 /// Read the ready Praxis pod UID and restart count from one edge cluster.
-fn edge_pod_identity(edge: &str) -> Result<EdgePodIdentity, Box<dyn std::error::Error>> {
+pub(crate) fn edge_pod_identity(edge: &str) -> Result<EdgePodIdentity, Box<dyn std::error::Error>> {
     let pod = get_edge_pod_json(edge)?;
     edge_pod_identity_from_json(edge, &pod)
 }
