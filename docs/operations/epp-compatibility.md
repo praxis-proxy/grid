@@ -31,7 +31,7 @@ release for deployments with untrusted request-derived fairness IDs.
 | Grid input | Modern metric | Unit |
 |---|---|---|
 | Queue depth | `llm_d_epp_average_queue_size` | Waiting requests per ready endpoint, averaged over the pool |
-| KV-cache pressure | `llm_d_epp_average_kv_cache_utilization` | Fraction, 0–1 |
+| KV-cache pressure | `llm_d_epp_average_kv_cache_utilization` | Fraction, 0-1 |
 | Readiness / endpoint count | `llm_d_epp_ready_endpoints` | Number of ready endpoints |
 | Running requests | `llm_d_epp_average_running_requests` | Running requests per endpoint, averaged over the pool |
 
