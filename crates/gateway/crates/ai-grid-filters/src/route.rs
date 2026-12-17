@@ -37,7 +37,7 @@ use crate::{
     decisions::{FenceCause, Refused, SiteDecisions},
     descriptor::{AdmissionState, CapabilityKind, RouteCandidate, validate_model_header},
     geo::{Fence, FenceConfig, FenceMode, Fencing, SovereigntyConfig, Zones},
-    health::{Admission, ClusterHealth},
+    health::{Admission, ClusterHealth, Probe},
     pin::{self, Collection, Pushed, StatePath, TagKey, Tagger},
     prefix::{self, Affinity, AffinitySettings, Api, PrefixAffinity, PrefixKeys, QueueGate, Queued},
     serving::AvailabilitySettings,
@@ -523,7 +523,7 @@ impl GridSiteRouteFilter {
         &self,
         ctx: &mut HttpFilterContext<'_>,
         snapshot: &RouteSnapshot,
-        pick: &Pick<'_>,
+        (pick, probe): (&Pick<'_>, Option<Probe>),
         keys: Option<PrefixKeys>,
     ) -> Result<(), FilterError> {
         pick.decisions.record(pick.fallback);
@@ -536,7 +536,7 @@ impl GridSiteRouteFilter {
             tags_state |= state.responses;
             state.responses = tags_state;
             state.served = Some((Arc::clone(&candidate.site), Arc::clone(&candidate.cluster)));
-            state.dialed = InFlight::of(candidate, false);
+            state.dialed = InFlight::of(candidate, probe);
             state.hop = provider_hop(candidate, snapshot);
             if let Some(keys) = keys {
                 self.affinity.index.record(&keys, &candidate.cluster);
@@ -607,12 +607,12 @@ impl GridSiteRouteFilter {
                         Ok(_) | Err(_) => (candidate, Admission::Busy),
                     }
                 },
-                admitted @ (Admission::Open | Admission::Probe) => (candidate, admitted),
+                admitted @ (Admission::Open | Admission::Probe(_)) => (candidate, admitted),
             };
             if let Some(fence) = fence {
                 fence.audit(candidate);
             }
-            Self::route_pinned(ctx, &snapshot, candidate, None, admitted == Admission::Probe)?;
+            Self::route_pinned(ctx, &snapshot, candidate, None, admitted.probe())?;
             return Ok(Some(FilterAction::Continue));
         }
         let Some(pinned) = pinned_site(ctx, key.as_deref()) else {
@@ -646,7 +646,7 @@ impl GridSiteRouteFilter {
             let turn = self.turn.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(refuse(Refused::Fenced, model.unwrap_or_default(), turn)));
         }
-        Self::route_pinned(ctx, &snapshot, candidate, rewrite, false)?;
+        Self::route_pinned(ctx, &snapshot, candidate, rewrite, None)?;
         Ok(Some(FilterAction::Continue))
     }
 
@@ -710,7 +710,7 @@ impl GridSiteRouteFilter {
         snapshot: &RouteSnapshot,
         candidate: &RouteCandidate,
         rewrite: Option<String>,
-        probe: bool,
+        probe: Option<Probe>,
     ) -> Result<(), FilterError> {
         with_state(ctx, |state| {
             state.responses = true;
@@ -849,8 +849,8 @@ fn site_failure(status: http::StatusCode) -> bool {
 pub(crate) struct InFlight {
     /// The longest the dial's connect attempts can take.
     budget: Duration,
-    /// Whether this request holds the down dial's one probe.
-    probe: bool,
+    /// The down dial lease acquired by this request, if any.
+    probe: Option<Probe>,
     /// When the request was routed.
     sent: Instant,
     /// The dial's health.
@@ -859,12 +859,12 @@ pub(crate) struct InFlight {
 
 impl InFlight {
     /// The request routed to `candidate`, `None` when it is not dialed.
-    fn of(candidate: &RouteCandidate, probe: bool) -> Option<Self> {
+    fn of(candidate: &RouteCandidate, probe: Option<Probe>) -> Option<Self> {
         candidate.dial.as_deref().map(|dial| Self::over(dial, probe))
     }
 
     /// A request sent over `dial` now, holding its probe when `probe`.
-    pub(crate) fn over(dial: &crate::dial::Dialed, probe: bool) -> Self {
+    pub(crate) fn over(dial: &crate::dial::Dialed, probe: Option<Probe>) -> Self {
         Self {
             budget: dial.connect_budget(),
             probe,
@@ -875,7 +875,16 @@ impl InFlight {
 
     /// Record the request's outcome, answered with a head of `status` after `reached` the
     /// upstream, and hand back the probe it holds.
-    pub(crate) fn settle(self, status: Option<http::StatusCode>, reached: bool) {
+    pub(crate) fn settle(mut self, status: Option<http::StatusCode>, reached: bool) {
+        if let Some(probe) = self.probe.take() {
+            self.state.settle_probe(probe, || self.record(status, reached, true));
+        } else {
+            self.record(status, reached, false);
+        }
+    }
+
+    /// Apply the response after checking any probe lease.
+    fn record(&self, status: Option<http::StatusCode>, reached: bool, probe: bool) {
         // Only the probe may bring a down dial back. The dial decides that from who is asking,
         // not from a reading of its state taken here, which a concurrent demotion would outdate.
         let now_ms = crate::health::monotonic_ms();
@@ -883,17 +892,22 @@ impl InFlight {
             dial_outcome(status.is_some(), reached, self.sent.elapsed(), self.budget),
             status,
         ) {
-            (Some(true), Some(status)) if !self.probe => self.state.observed(site_failure(status), now_ms),
+            (Some(true), Some(status)) if !probe => self.state.observed(site_failure(status), now_ms),
             // A down site that now says wait has not shown it can serve.
             (Some(true), Some(status)) if site_failure(status) || !status.is_server_error() => {
                 self.state.answered(site_failure(status), now_ms);
             },
-            (Some(false), _) if self.probe || !self.state.down() => self.state.record(false, now_ms),
+            (Some(false), _) if probe || !self.state.down() => self.state.record(false, now_ms),
             (Some(false), _) => self.state.count_failure(),
             _ => {},
         }
-        if self.probe {
-            self.state.release_probe();
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            self.state.settle_probe(probe, || {});
         }
     }
 }
@@ -1071,19 +1085,12 @@ impl HttpFilter for GridSiteRouteFilter {
                 },
                 Ok(_) | Err(_) => (pick, Admission::Busy),
             },
-            admitted @ (Admission::Open | Admission::Probe) => (pick, admitted),
+            admitted @ (Admission::Open | Admission::Probe(_)) => (pick, admitted),
         };
         if let Some(fence) = fence.as_ref() {
             fence.audit(pick.candidate);
         }
-        self.route(ctx, &snapshot, &pick, keys)?;
-        if admitted == Admission::Probe {
-            with_state(ctx, |state| {
-                if let Some(dialed) = state.dialed.as_mut() {
-                    dialed.probe = true;
-                }
-            });
-        }
+        self.route(ctx, &snapshot, (&pick, admitted.probe()), keys)?;
         Ok(FilterAction::Continue)
     }
 
@@ -4489,9 +4496,8 @@ pub(crate) mod tests {
         let health = Arc::clone(busy[0].dial.as_ref().expect("dialed").health());
         health.record(false, 0);
         health.record(false, 0);
-        assert_eq!(
-            health.admit_at(crate::health::monotonic_ms()),
-            Admission::Probe,
+        assert!(
+            health.admit_at(crate::health::monotonic_ms()).probe().is_some(),
             "one earlier request holds the down dial's probe"
         );
         busy.extend(dialed("west", "west", Some("10.0.0.10:8443")));
@@ -4524,7 +4530,7 @@ pub(crate) mod tests {
         assert!(
             ctx.get_filter_state::<RouteState>()
                 .and_then(|state| state.dialed.as_ref())
-                .is_some_and(|dialed| dialed.probe),
+                .is_some_and(|dialed| dialed.probe.is_some()),
             "the response path must release the dial probe"
         );
     }
@@ -4569,9 +4575,8 @@ pub(crate) mod tests {
         let east = Arc::clone(candidates[0].dial.as_ref().expect("dialed").health());
         east.record(false, 0);
         east.record(false, 0);
-        assert_eq!(
-            east.admit_at(crate::health::monotonic_ms()),
-            Admission::Probe,
+        assert!(
+            east.admit_at(crate::health::monotonic_ms()).probe().is_some(),
             "another request holds the probe"
         );
         let filter = dial_filter(candidates, "local", Some(&[]));
@@ -4608,9 +4613,8 @@ pub(crate) mod tests {
         );
         first.upstream_reached = true;
         drop(only.on_response(&mut first).await.expect("settles"));
-        assert_eq!(
-            probed.admit_at(crate::health::monotonic_ms()),
-            Admission::Probe,
+        assert!(
+            probed.admit_at(crate::health::monotonic_ms()).probe().is_some(),
             "the settled probe is handed back"
         );
     }
@@ -4729,23 +4733,25 @@ pub(crate) mod tests {
         health.record(false, 0);
         health.record(false, 0);
         for _ in 0..2 {
-            InFlight::over(&dial, false).settle(Some(http::StatusCode::OK), true);
+            InFlight::over(&dial, None).settle(Some(http::StatusCode::OK), true);
         }
         assert!(
             health.down(),
             "answers to requests sent before it went down do not bring it back"
         );
-        InFlight::over(&dial, true).settle(Some(http::StatusCode::SERVICE_UNAVAILABLE), true);
-        InFlight::over(&dial, true).settle(Some(http::StatusCode::GATEWAY_TIMEOUT), true);
+        InFlight::over(&dial, health.admit().probe()).settle(Some(http::StatusCode::SERVICE_UNAVAILABLE), true);
+        InFlight::over(&dial, health.admit().probe()).settle(Some(http::StatusCode::GATEWAY_TIMEOUT), true);
         assert!(health.down(), "a probe told to wait has not shown the site can serve");
-        assert_eq!(
-            health.admit_at(crate::health::COOLDOWN_MS),
-            Admission::Probe,
-            "and it hands the probe back without another cooldown"
-        );
-        health.release_probe();
+        let old = InFlight::over(&dial, health.admit_at(0).probe());
+        assert!(old.probe.is_some());
+        let replacement = InFlight::over(&dial, health.admit_at(crate::health::COOLDOWN_MS).probe());
+        assert!(replacement.probe.is_some());
+        old.settle(Some(http::StatusCode::OK), true);
+        assert_eq!(health.admit_at(crate::health::COOLDOWN_MS + 1), Admission::Busy);
+        drop(replacement);
+        assert!(health.down());
         for _ in 0..2 {
-            InFlight::over(&dial, true).settle(Some(http::StatusCode::OK), true);
+            InFlight::over(&dial, health.admit().probe()).settle(Some(http::StatusCode::OK), true);
         }
         assert!(!health.down(), "two good probes do");
     }

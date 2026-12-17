@@ -153,15 +153,32 @@ impl ClusterHealth {
 /// of names its own site chooses, and one site must not be able to hold another's candidate.
 pub(crate) type Held = (Arc<str>, Arc<str>);
 
+/// The generation of a down dial's active probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Probe(u64);
+
+/// Reserved while publishing a probe timestamp or recording its response.
+const UPDATING: u64 = u64::MAX;
+
 /// Whether a routed request may take a dial.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Admission {
     /// The dial is up.
     Open,
     /// The dial is down and this request holds its one probe.
-    Probe,
+    Probe(Probe),
     /// The dial is down and another request holds its probe.
     Busy,
+}
+
+impl Admission {
+    /// The lease owned by this request, if any.
+    pub(crate) fn probe(self) -> Option<Probe> {
+        match self {
+            Self::Probe(probe) => Some(probe),
+            Self::Open | Self::Busy => None,
+        }
+    }
 }
 
 /// One dial's passive health, recorded on the response path with atomics only.
@@ -188,7 +205,10 @@ pub(crate) struct DialState {
     /// Consecutive failures.
     failures: AtomicU32,
 
-    /// When the probe of a down dial was taken, plus one; 0 while none is held.
+    /// Odd generations hold a probe. The next even value releases it.
+    probe_generation: AtomicU64,
+
+    /// When the active generation acquired its lease.
     probe_since: AtomicU64,
 
     /// The cluster's failure counter, resolved once.
@@ -212,6 +232,7 @@ impl DialState {
             down_since: AtomicU64::new(0),
             errors: AtomicU32::new(0),
             failures: AtomicU32::new(0),
+            probe_generation: AtomicU64::new(0),
             probe_since: AtomicU64::new(0),
             successes: AtomicU32::new(0),
         }
@@ -227,22 +248,37 @@ impl DialState {
 
     /// [`Self::admit`] for a down dial at `now_ms`. A probe that never settles lapses after a cooldown.
     pub(crate) fn admit_at(&self, now_ms: u64) -> Admission {
-        let held = self.probe_since.load(Ordering::Acquire);
-        if held != 0 && now_ms.saturating_add(1).saturating_sub(held) < COOLDOWN_MS {
+        let held = self.probe_generation.load(Ordering::Acquire);
+        if held == UPDATING
+            || (held & 1 == 1 && now_ms.saturating_sub(self.probe_since.load(Ordering::Relaxed)) < COOLDOWN_MS)
+        {
             return Admission::Busy;
         }
-        match self
-            .probe_since
-            .compare_exchange(held, now_ms.saturating_add(1), Ordering::AcqRel, Ordering::Acquire)
+        if self
+            .probe_generation
+            .compare_exchange(held, UPDATING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            Ok(_) => Admission::Probe,
-            Err(_) => Admission::Busy,
+            return Admission::Busy;
         }
+        let next = held.saturating_add(1) | 1;
+        let generation = if next == UPDATING { 1 } else { next };
+        self.probe_since.store(now_ms, Ordering::Relaxed);
+        self.probe_generation.store(generation, Ordering::Release);
+        Admission::Probe(Probe(generation))
     }
 
-    /// Hand back the probe once its request settled.
-    pub(crate) fn release_probe(&self) {
-        self.probe_since.store(0, Ordering::Release);
+    /// Apply an outcome and hand back its slot only if this probe still owns it.
+    pub(crate) fn settle_probe(&self, probe: Probe, record: impl FnOnce()) {
+        if self
+            .probe_generation
+            .compare_exchange(probe.0, UPDATING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            record();
+            self.probe_generation
+                .store(probe.0.saturating_add(1), Ordering::Release);
+        }
     }
 
     /// Record one request's outcome at `now_ms`.
@@ -723,6 +759,21 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_clock_sample_cannot_reuse_a_lapsed_probe() {
+        let dial = DialState::new("east", Arc::from("east:8443"));
+        dial.record(false, 0);
+        dial.record(false, 0);
+        let first = dial.admit_at(1).probe().expect("first");
+        let second = dial.admit_at(1 + COOLDOWN_MS).probe().expect("replacement");
+        dial.settle_probe(second, || {});
+        let delayed = dial.admit_at(1).probe().expect("delayed");
+        dial.settle_probe(first, || dial.record(true, 1));
+        assert_eq!(dial.admit_at(2), Admission::Busy);
+        dial.settle_probe(delayed, || dial.record(true, 2));
+        assert!(dial.down());
+    }
+
+    #[test]
     fn a_down_dial_admits_one_probe_at_a_time() {
         let dial = Arc::new(DialState::new("east", Arc::from("east:8443")));
         assert_eq!(dial.admit(), Admission::Open, "an up dial admits every request");
@@ -736,25 +787,21 @@ mod tests {
             racers.into_iter().map(|racer| racer.join().expect("racer")).collect()
         });
         assert_eq!(
-            admitted
-                .iter()
-                .filter(|admission| **admission == Admission::Probe)
-                .count(),
+            admitted.iter().filter(|admission| admission.probe().is_some()).count(),
             1,
             "exactly one concurrent request probes: {admitted:?}"
         );
         assert_eq!(dial.admit_at(now + 1), Admission::Busy, "the rest wait for its outcome");
-        dial.release_probe();
-        assert_eq!(
-            dial.admit_at(now + 2),
-            Admission::Probe,
-            "a settled probe frees the next one"
-        );
-        assert_eq!(
-            dial.admit_at(now + 2 + COOLDOWN_MS),
-            Admission::Probe,
-            "a probe that never settles lapses"
-        );
+        let owner = admitted.into_iter().find_map(Admission::probe).expect("winner");
+        dial.settle_probe(owner, || assert_eq!(dial.admit_at(now + COOLDOWN_MS), Admission::Busy));
+        let first = dial.admit_at(now + 2).probe().expect("new lease");
+        let later = now + 2 + COOLDOWN_MS;
+        let replacement = dial.admit_at(later).probe().expect("lapsed lease");
+        dial.settle_probe(first, || dial.record(true, later));
+        assert_eq!(dial.admit_at(later + 1), Admission::Busy);
+        dial.settle_probe(replacement, || dial.record(true, later + 1));
+        assert!(dial.down(), "only the current probe counts toward recovery");
+        assert!(dial.admit_at(later + 2).probe().is_some());
     }
 
     #[test]
