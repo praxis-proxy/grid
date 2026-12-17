@@ -133,8 +133,12 @@ Prerequisites: Python 3.12+, authenticated `gh`, network access and a Go
 toolchain compatible with each pinned upstream module. The script downloads
 immutable source commits into disposable directories and runs the selected
 capture, option and logger tests. It uses the normal Go module and build caches.
+Only `gh` inherits GitHub credentials; upstream tests receive an explicit
+environment containing executable, home, temporary and Go cache paths plus
+the fixture settings.
 
 ```console
+python3 scripts/test-capture-epp-metrics.py
 python3 scripts/capture-epp-metrics.py --output-dir /tmp/epp-metrics
 diff -u tests/fixtures/epp/v0.9.0.prom /tmp/epp-metrics/v0.9.0.prom
 diff -u tests/fixtures/epp/v0.10.0.prom /tmp/epp-metrics/v0.10.0.prom

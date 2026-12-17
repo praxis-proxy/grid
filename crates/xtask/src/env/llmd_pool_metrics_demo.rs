@@ -1347,7 +1347,16 @@ fn proof_recovery(context: &DemoContext, table_start: Instant) -> ProofResult {
             last_reconcile_trigger = Instant::now();
         }
 
-        let epp_a = scrape_epp_metrics("pool-a", mtls);
+        let epp_a = match kubectl_exec_epp_metrics("pool-a", mtls)
+            .and_then(|text| parse_required_epp_metrics(&text, "pool-a"))
+        {
+            Ok(metrics) => metrics,
+            Err(error) => {
+                last_probe_result = Some(format!("waiting for valid pool-a EPP metrics: {error}"));
+                std::thread::sleep(DATA_PLANE_INTERVAL);
+                continue;
+            },
+        };
         let epp_b = scrape_epp_metrics("pool-b", mtls);
         let candidates = read_overlay_candidates("pool-a");
         let row_a = build_scorecard_row("Cluster A", &candidates, "pool-a", &epp_a);
@@ -5491,6 +5500,30 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     #[test]
     fn required_metric_parser_rejects_missing_scrape() {
         assert!(parse_required_epp_metrics("", "pool-a").is_err());
+    }
+
+    #[test]
+    fn recovery_requires_a_valid_queue_sample_from_pool_a() {
+        for queue in ["", "NaN", "+Inf", "-1", "invalid"] {
+            let text = format!(
+                "llm_d_epp_average_queue_size{{name=\"pool-a\"}} {queue}\n\
+                 llm_d_epp_average_queue_size{{name=\"pool-b\"}} 0\n\
+                 llm_d_epp_average_kv_cache_utilization{{name=\"pool-a\"}} 0\n"
+            );
+            assert!(
+                parse_required_epp_metrics(&text, "pool-a").is_err(),
+                "invalid queue {queue:?} cannot establish recovery"
+            );
+        }
+        let text = "llm_d_epp_average_queue_size{name=\"pool-a\"} 0\n\
+                    llm_d_epp_average_kv_cache_utilization{name=\"pool-a\"} 0\n";
+        let metrics = parse_required_epp_metrics(text, "pool-a").unwrap_or_else(|_| std::process::abort());
+        for flavor in [ScoringFlavor::QueueDepth, ScoringFlavor::KvCachePressure] {
+            assert!(
+                recovery_condition_met(flavor, &metrics),
+                "measured zero permits recovery"
+            );
+        }
     }
 
     #[test]

@@ -22,6 +22,12 @@ RELEASES = {
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def go_environment() -> dict[str, str]:
+    """Pass Go's executable, home, temporary and cache paths without credentials."""
+    allowed = ("PATH", "HOME", "TMPDIR", "TMP", "TEMP", "GOCACHE", "GOPATH", "GOMODCACHE", "GOTOOLCHAIN")
+    return {name: os.environ[name] for name in allowed if name in os.environ}
+
+
 def capture(version: str, output: Path) -> None:
     """Record two pools and verify default request-metric fairness cardinality."""
     commit, series = RELEASES[version]
@@ -54,7 +60,7 @@ def capture(version: str, output: Path) -> None:
                 (ROOT / "tests/fixtures/epp/fairness_limit_test.go").read_bytes()
             )
         environment = dict(
-            os.environ,
+            go_environment(),
             GRID_EPP_METRICS_OUTPUT=str(destination),
             GRID_EPP_FAIRNESS_SERIES=str(series),
             GRID_EPP_CONFIGURABLE_FAIRNESS=str(version == "v0.11.0").lower(),
