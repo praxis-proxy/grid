@@ -23,7 +23,7 @@ export interface SummaryTilesProps {
   loading?: boolean
 }
 
-export const TILE_LABELS = ['GPUs', 'Utilization', 'Tokens/s', 'Requests/s', 'Queue depth', 'Models', 'Tenants', 'Sites'] as const
+const TILE_LABELS = ['GPUs', 'Utilization', 'Tokens/s', 'Requests/s', 'Queue depth', 'Models', 'Tenants', 'Sites'] as const
 
 function SiteCounts({ summary }: { summary: FleetSummary }) {
   return (
