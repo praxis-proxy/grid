@@ -1858,7 +1858,14 @@ pub(crate) fn render_routing_overlay_with_admission_evidence(
             });
         },
     }
-    candidates.dedup_by(|a, b| a.kind == b.kind && a.name == b.name && a.site == b.site && a.cluster == b.cluster);
+    let mut seen = BTreeSet::new();
+    let first = candidates
+        .iter()
+        .map(|row| seen.insert((&row.kind, &row.name, &row.site, &row.cluster)))
+        .collect::<Vec<_>>();
+    drop(seen);
+    let mut keep = first.into_iter();
+    candidates.retain(|_| keep.next().unwrap_or(false));
     truncate_candidate_count(&mut candidates, network_name);
 
     for (i, candidate) in candidates.iter_mut().enumerate() {
@@ -2330,9 +2337,23 @@ pub(crate) fn is_candidate_fresh(provider: &InferenceProvider) -> bool {
 /// # Errors
 ///
 /// Returns [`serde_json::Error`] if the [`RoutingOverlay`] cannot be
-/// serialised.  In practice this cannot fail for the current type
-/// definition, but the caller must handle it to prevent silently
-/// applying an empty config.
+/// serialised or if the combined values exceed the Kubernetes 1 MiB limit.
+///
+/// # Examples
+///
+/// ```
+/// use operator::resources::routing_overlay::{build_overlay_configmap, RoutingOverlay};
+/// # fn main() -> Result<(), serde_json::Error> {
+/// let mut overlay: RoutingOverlay = serde_json::from_value(serde_json::json!({
+///     "network":"net", "local_site":"site", "candidates":[]
+/// }))?;
+/// let map = build_overlay_configmap(&overlay, None, "net", "gateway", "ns")?;
+/// assert!(map.data.is_some_and(|data| data.contains_key("routing-config.json")));
+/// overlay.network = "x".repeat(1_048_576);
+/// assert!(build_overlay_configmap(&overlay, None, "net", "gateway", "ns").is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn build_overlay_configmap(
     overlay: &RoutingOverlay,
     envelope: Option<&super::overlay_envelope::OverlayEnvelope>,
@@ -2340,13 +2361,15 @@ pub fn build_overlay_configmap(
     gateway_name: &str,
     namespace: &str,
 ) -> Result<ConfigMap, serde_json::Error> {
-    let legacy_json = serde_json::to_string_pretty(overlay)?;
+    /// Kubernetes limits the sum of all data values, measured in bytes.
+    const LIMIT: usize = 1_048_576;
+    let legacy_json = serde_json::to_string(overlay)?;
     let name = overlay_configmap_name(network_name, gateway_name);
 
     let mut data = BTreeMap::from([("routing-config.json".to_owned(), legacy_json)]);
 
     let annotations = if let Some(env) = envelope {
-        let envelope_json = serde_json::to_string_pretty(env)?;
+        let envelope_json = serde_json::to_string(env)?;
         data.insert(super::overlay_envelope::ENVELOPE_KEY.to_owned(), envelope_json);
         Some(BTreeMap::from([
             (
@@ -2366,6 +2389,12 @@ pub fn build_overlay_configmap(
         None
     };
 
+    let bytes = data.values().map(String::len).sum::<usize>();
+    if bytes > LIMIT {
+        return Err(serde::ser::Error::custom(format!(
+            "routing ConfigMap data requires {bytes} bytes, exceeding the {LIMIT} byte limit"
+        )));
+    }
     Ok(ConfigMap {
         metadata: kube::api::ObjectMeta {
             annotations,
@@ -2696,6 +2725,88 @@ mod tests {
             }
         }))
         .unwrap_or_else(|_| std::process::abort())
+    }
+
+    #[test]
+    fn ranked_duplicates_never_displace_a_distinct_model() {
+        for extra in [0, 1022] {
+            let network = test_network("net");
+            let mut available = test_provider_with_phase("prov-a", "net", &["alpha", "beta"], "Available");
+            let suffix: Vec<_> = (0..extra).map(|i| format!("z{i:04}")).collect();
+            let models: Vec<_> = std::iter::once("alpha")
+                .chain(suffix.iter().map(String::as_str))
+                .collect();
+            let mut degraded = test_provider_with_phase("prov-b", "net", &models, "Degraded");
+            for p in [&mut available, &mut degraded] {
+                p.spec.cluster_name = Some("shared".to_owned());
+            }
+            let overlay = render_routing_overlay(
+                &network,
+                &[test_site("east", "net")],
+                &[available, degraded],
+                &[],
+                &[],
+                "east",
+                None,
+                None,
+                &scoring::ScoringWeights::default(),
+            )
+            .unwrap_or_else(|_| std::process::abort());
+            let rows = &overlay.candidates;
+            let unique: BTreeSet<_> = rows
+                .iter()
+                .map(|row| (&row.kind, &row.name, &row.site, &row.cluster))
+                .collect();
+            assert_eq!(rows.len(), extra + 2);
+            assert_eq!(rows.len(), unique.len());
+            assert!(rows.iter().any(|row| row.name == "alpha" && row.fresh));
+            if extra > 0 {
+                assert!(rows.iter().any(|row| row.name == "z1021"));
+            }
+        }
+    }
+
+    #[test]
+    fn dual_key_configmap_budget_covers_the_full_ranked_inventory() {
+        let network = test_network_score_first("net");
+        for width in [32, 256] {
+            let names: Vec<_> = (0..1024).map(|i| format!("{i:0width$}")).collect();
+            let refs: Vec<_> = names.iter().map(String::as_str).collect();
+            let provider = test_provider("provider", "net", &refs);
+            let overlay = render_routing_overlay(
+                &network,
+                &[test_site("site-a", "net")],
+                &[provider],
+                &[],
+                &[],
+                "site-a",
+                None,
+                Some("2026-12-17T00:00:00Z"),
+                &scoring::ScoringWeights::default(),
+            )
+            .unwrap_or_else(|_| std::process::abort());
+            let envelope = crate::resources::overlay_envelope::build_overlay_envelope(
+                &overlay,
+                "gw",
+                "ns",
+                "uid",
+                1,
+                "2026-12-17T00:00:00Z",
+            )
+            .unwrap_or_else(|_| std::process::abort());
+            assert_eq!(overlay.candidates.len(), MAX_OVERLAY_CANDIDATES);
+            let result = build_overlay_configmap(&overlay, Some(&envelope.envelope), "net", "gw", "ns");
+            if width == 256 {
+                assert!(result.is_err_and(|error| error.to_string().contains("1048576 byte limit")));
+            } else {
+                let data = result
+                    .ok()
+                    .and_then(|map| map.data)
+                    .unwrap_or_else(|| std::process::abort());
+                assert_eq!(data.len(), 2);
+                assert!(data.values().map(String::len).sum::<usize>() <= 1_048_576);
+            }
+        }
     }
 
     #[test]
