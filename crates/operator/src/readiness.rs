@@ -441,6 +441,8 @@ impl ReadinessStore {
         let mut probes = self.probes();
         let probe = probes.entry(key.to_owned()).or_default();
         probe.first_attempt.get_or_insert(now);
+        probe.zero_streak = 0;
+        probe.ready_streak = 0;
         probe.failure = Some(class);
     }
 
@@ -992,6 +994,26 @@ mod tests {
             "{}",
             stale.message
         );
+    }
+
+    #[test]
+    fn failed_scrapes_break_both_streaks_without_changing_the_verdict() {
+        let store = ReadinessStore::default();
+        let now = Instant::now();
+        let scrape = |count| {
+            store.record_success("p", Some(count), None, Vec::new(), now);
+            reason(&store, now)
+        };
+        for (count, before, after) in [
+            (0.0, Reason::Ready, Reason::NoEndpointsReady),
+            (1.0, Reason::NoEndpointsReady, Reason::Ready),
+        ] {
+            assert_eq!(scrape(count), Some(before));
+            store.record_failure("p", ScrapeClass::Http, now);
+            assert_eq!(reason(&store, now), Some(before));
+            assert_eq!(scrape(count), Some(before));
+            assert_eq!(scrape(count), Some(after));
+        }
     }
 
     #[test]
