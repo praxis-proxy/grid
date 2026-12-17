@@ -18,8 +18,8 @@
 //! - **Gauge values only.**  Prometheus histogram-derived percentiles (e.g. latency P99 from bucket counts) are not
 //!   supported.  The server must expose a pre-computed gauge, or a Prometheus recording rule must be configured to
 //!   derive one.
-//! - **First sample wins.**  Labels are stripped before metric-name matching. If multiple samples share the same metric
-//!   name (different label sets), the first one encountered is used.
+//! - **First sample wins.** Each signal uses the first finite sample with the configured metric name and, when
+//!   requested, the selected pool.
 //! - **`queue_depth` normalisation.**  The `queue_depth` signal is expected to be in the range 0.0 to 1.0.  If the
 //!   server exposes a raw queue length (an integer count), the caller must either normalise it externally (e.g. via a
 //!   recording rule) or document the expected maximum.
@@ -196,16 +196,14 @@ impl PartialMetrics {
 ///
 /// ## Queue normalisation
 ///
-/// When [`MetricNames::queue_capacity`] is set and positive, the raw
+/// When [`MetricNames::queue_capacity`] is finite and positive, the raw
 /// `queue_depth` value is divided by the capacity and clamped to `[0.0, 1.0]`.
 ///
 /// ## First-sample semantics
 ///
-/// The first sample matching a configured name (and pool name, when set) is
-/// used; subsequent samples with the same name are ignored.
-///
-/// Malformed lines (those that lack a parseable float value) are silently
-/// skipped.
+/// Each signal uses the first finite sample matching its metric name and
+/// optional pool. Signals sharing a metric name use the same sample.
+/// Malformed lines and non-finite values are skipped.
 ///
 /// # Returns
 ///
@@ -218,97 +216,100 @@ impl PartialMetrics {
 /// matched a series carrying that pool name.  An unrelated metric with the
 /// right pool label does **not** count; at least one routing-relevant signal
 /// must match.
+///
+/// # Examples
+///
+/// Select one pool from a scrape and normalise its first valid queue sample.
+///
+/// ```rust
+/// use operator::metrics_parser::{MetricNames, parse_prometheus_text};
+///
+/// let names = MetricNames {
+///     healthy: Some("ready".to_owned()),
+///     pool_name: Some("chat".to_owned()),
+///     queue_capacity: Some(8.0),
+///     queue_depth: Some("queued".to_owned()),
+///     ..MetricNames::default()
+/// };
+/// let scrape = r#"queued{name="other"} 8
+/// queued{name="chat"} NaN
+/// queued{name="chat"} 2
+/// queued{name="chat"} 7
+/// requests_total{name="chat"} 100
+/// ready{name="chat"} 1"#;
+/// let signals = parse_prometheus_text(scrape, &names)?;
+/// assert_eq!(signals.queue_depth, Some(0.25));
+/// assert_eq!(signals.healthy, Some(1.0));
+///
+/// let unrelated = r#"requests_total{name="chat"} 100"#;
+/// assert!(matches!(parse_prometheus_text(unrelated, &names), Err(_)));
+/// # Ok::<(), String>(())
+/// ```
 pub fn parse_prometheus_text(text: &str, names: &MetricNames) -> Result<PartialMetrics, String> {
     let mut result = PartialMetrics::default();
-    let mut pool_signal_matched = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(name_part) = parts.next() else {
-            continue;
-        };
-        let metric_name = strip_labels(name_part);
-        let Some(value) = parts
-            .next()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-        else {
-            continue;
-        };
-        if let Some(expected_pool) = &names.pool_name
-            && !has_label_value(name_part, "name", expected_pool)
-        {
-            continue;
-        }
-        let before = &result;
-        let prev = (
-            before.queue_depth,
-            before.kv_cache_utilization,
-            before.prefix_cache_hit_ratio,
-            before.latency_p99_ms,
-            before.error_rate,
-            before.healthy,
-        );
-        apply_if_match(&mut result.queue_depth, names.queue_depth.as_ref(), metric_name, value);
-        apply_if_match(
-            &mut result.kv_cache_utilization,
-            names.kv_cache_utilization.as_ref(),
-            metric_name,
-            value,
-        );
-        apply_if_match(
+    let mut pending = [
+        (names.error_rate.as_deref(), &mut result.error_rate),
+        (names.healthy.as_deref(), &mut result.healthy),
+        (names.kv_cache_utilization.as_deref(), &mut result.kv_cache_utilization),
+        (names.latency_p99_ms.as_deref(), &mut result.latency_p99_ms),
+        (
+            names.prefix_cache_hit_ratio.as_deref(),
             &mut result.prefix_cache_hit_ratio,
-            names.prefix_cache_hit_ratio.as_ref(),
-            metric_name,
-            value,
-        );
-        apply_if_match(
-            &mut result.latency_p99_ms,
-            names.latency_p99_ms.as_ref(),
-            metric_name,
-            value,
-        );
-        apply_if_match(&mut result.error_rate, names.error_rate.as_ref(), metric_name, value);
-        apply_if_match(&mut result.healthy, names.healthy.as_ref(), metric_name, value);
-        if names.pool_name.is_some() {
-            let after = (
-                result.queue_depth,
-                result.kv_cache_utilization,
-                result.prefix_cache_hit_ratio,
-                result.latency_p99_ms,
-                result.error_rate,
-                result.healthy,
-            );
-            if prev != after {
-                pool_signal_matched = true;
+        ),
+        (names.queue_depth.as_deref(), &mut result.queue_depth),
+    ];
+    let mut matched = false;
+
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((metric_name, _)) = line.split_once(|ch: char| ch == '{' || ch.is_whitespace()) else {
+            continue;
+        };
+        if !pending.iter().any(|(name, _)| *name == Some(metric_name)) {
+            continue;
+        }
+        let Some(value) = sample_value(line, names.pool_name.as_deref()) else {
+            continue;
+        };
+
+        matched = true;
+        for (name, target) in &mut pending {
+            if *name == Some(metric_name) {
+                **target = Some(value);
+                *name = None;
             }
         }
+        if pending.iter().all(|(name, _)| name.is_none()) {
+            break;
+        }
     }
+
     if let Some(cap) = names.queue_capacity.filter(|c| c.is_finite() && *c > 0.0)
         && let Some(raw) = result.queue_depth
     {
         result.queue_depth = Some((raw / cap).clamp(0.0, 1.0));
     }
-    if names.pool_name.is_some() && !pool_signal_matched {
-        return Err(format!(
-            "pool {:?} matched no configured signal in scrape response",
-            names.pool_name.as_deref().unwrap_or("?"),
-        ));
+    if let Some(pool) = &names.pool_name
+        && !matched
+    {
+        return Err(format!("pool {pool:?} matched no configured signal in scrape response"));
     }
     Ok(result)
 }
 
-/// Strip a Prometheus label selector from a metric name token.
-///
-/// `"my_metric{foo=\"bar\"}"` -> `"my_metric"`.
-/// Tokens without labels are returned unchanged.
-fn strip_labels(name_with_labels: &str) -> &str {
-    name_with_labels
-        .split_once('{')
-        .map_or(name_with_labels, |(name, _)| name)
+/// Return the finite value of a sample belonging to the requested pool.
+fn sample_value(line: &str, pool: Option<&str>) -> Option<f64> {
+    let mut parts = line.split_whitespace();
+    let name_part = parts.next()?;
+    if let Some(expected) = pool
+        && !has_label_value(name_part, "name", expected)
+    {
+        return None;
+    }
+    parts.next()?.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 /// Check whether a metric name token contains a specific label key-value pair.
@@ -332,14 +333,6 @@ fn has_label_value(name_with_labels: &str, label_key: &str, expected_value: &str
         }
     }
     false
-}
-
-/// Assign `value` to `target` if `configured` matches `metric_name` and
-/// `target` is not already set (first-wins).
-fn apply_if_match(target: &mut Option<f64>, configured: Option<&String>, metric_name: &str, value: f64) {
-    if target.is_none() && configured.map(String::as_str) == Some(metric_name) {
-        *target = Some(value);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +475,73 @@ mod tests {
             result.queue_depth,
             Some(0.1_f64),
             "first sample must win when names collide"
+        );
+    }
+
+    #[test]
+    fn shared_names_use_the_first_valid_sample_and_keep_other_signals_pending() -> Result<(), String> {
+        let names = MetricNames {
+            healthy: Some("ready".to_owned()),
+            latency_p99_ms: Some("load".to_owned()),
+            pool_name: Some("a".to_owned()),
+            queue_capacity: Some(8.0),
+            queue_depth: Some("load".to_owned()),
+            ..MetricNames::default()
+        };
+        let text = r#"load_total{name="a"} 5
+load{name="b"} 8
+load{name="a"} +Inf
+load{name="a"} malformed
+load{name="a"} 2
+load{name="a"} 3
+unrelated{name="a"} 100
+ready{name="a"} 0"#;
+
+        assert_eq!(
+            parse_prometheus_text(text, &names)?,
+            PartialMetrics {
+                healthy: Some(0.0),
+                latency_p99_ms: Some(2.0),
+                queue_depth: Some(0.25),
+                ..PartialMetrics::default()
+            },
+            "only the queue is normalised and later signals remain eligible"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn name_boundaries_follow_unicode_whitespace_and_braces() -> Result<(), String> {
+        let names = MetricNames {
+            healthy: Some("ready".to_owned()),
+            queue_depth: Some("queued".to_owned()),
+            ..MetricNames::default()
+        };
+        let text = "queued_total 17\n\u{2003}queued\u{a0}4 1234\nready{job=\"worker\"}\t1";
+
+        let signals = parse_prometheus_text(text, &names)?;
+
+        assert_eq!(signals.queue_depth, Some(4.0), "only an exact name matches");
+        assert_eq!(signals.healthy, Some(1.0), "labels delimit the name");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pool_needs_a_finite_value_for_a_configured_signal() {
+        let names = MetricNames {
+            pool_name: Some("a".to_owned()),
+            queue_depth: Some("load".to_owned()),
+            ..MetricNames::default()
+        };
+        let text = r#"load_total{name="a"} 3
+load{name="b"} 2
+load{name="a"} NaN
+load{name="a"}"#;
+
+        assert_eq!(
+            parse_prometheus_text(text, &names),
+            Err("pool \"a\" matched no configured signal in scrape response".to_owned()),
+            "malformed and non-finite samples cannot satisfy a pool selection"
         );
     }
 
