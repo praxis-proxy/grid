@@ -108,3 +108,42 @@ tests:
           path: spec.routingClusterRef
       - notExists:
           path: spec.gatewayRef
+
+  - it: a keyed discovery provider keeps its CA and has no implicit static model
+    set:
+      inferenceProviders.demo.endpoint: https://backend
+      inferenceProviders.demo.tls.caSecretRef: {name: provider-ca, namespace: grid}
+      inferenceProviders.demo.modelDiscovery.openAiModels.path: /v1/models
+    asserts:
+      - equal:
+          path: spec.tls.caSecretRef
+          value: {name: provider-ca, namespace: grid}
+      - equal:
+          path: spec.modelDiscovery.openAiModels.path
+          value: /v1/models
+      - notExists:
+          path: spec.models
+
+  - it: list providers keep discovery settings and explicit models
+    set:
+      inferenceProviders:
+        - name: demo
+          gridNetworkRef: grid
+          providerKind: vllm
+          backendKind: local_model
+          endpoint: https://backend
+          models: [{name: explicit}]
+          tls:
+            caSecretRef: {name: provider-ca, namespace: grid}
+          modelDiscovery:
+            openAiModels: {}
+    asserts:
+      - equal:
+          path: spec.tls.caSecretRef
+          value: {name: provider-ca, namespace: grid}
+      - equal:
+          path: spec.modelDiscovery
+          value: {openAiModels: {}}
+      - equal:
+          path: spec.models[0].name
+          value: explicit

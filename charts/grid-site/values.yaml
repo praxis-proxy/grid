@@ -71,9 +71,10 @@ peers: {}
 #     address: 203.0.113.20:8080
 #     digest: <64 lowercase hex>
 
-# -- InferenceProviders keyed by name. model defaults to the name, providerKind to vllm,
-# and backendKind to local_model. The older list of full InferenceProvider specs still
-# renders.
+# -- InferenceProviders keyed by name. providerKind defaults to vllm
+# and backendKind to local_model. Static providers default to one model named
+# after the provider. Set modelDiscovery.openAiModels to discover models instead.
+# Both keyed and list declarations support shared tls settings.
 # inferenceProviders:
 #   my-model:
 #     endpoint: http://10.96.0.20:8000
