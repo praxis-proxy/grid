@@ -78,7 +78,7 @@ jobs:
         run: rustup toolchain install "$NIGHTLY_RUSTFMT" --profile minimal --component rustfmt
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: clippy
 
@@ -90,7 +90,7 @@ jobs:
 
       - name: Install cargo-machete
         # Pin the tool: newer releases may require APIs unavailable on Rust 1.96.
-        run: cargo install cargo-machete --version '=0.9.2' --locked
+        run: cargo install cargo-machete --version '=0.10.1' --locked
 
       - name: Lint
         run: make lint
@@ -119,8 +119,8 @@ jobs:
 
       - name: Install yq
         env:
-          YQ_VERSION: v4.54.1
-          YQ_SHA256: 8e34fc298390875de416e6a4afcb8cabeceb25d9aa8506c1a2f9353cf702ea5f
+          YQ_VERSION: v4.55.1
+          YQ_SHA256: 6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
         run: |
           curl -fsSL -o /tmp/yq "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
           echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c
@@ -128,8 +128,8 @@ jobs:
 
       - name: Install Kustomize
         env:
-          KUSTOMIZE_VERSION: v5.8.1
-          KUSTOMIZE_SHA256: 029a7f0f4e1932c52a0476cf02a0fd855c0bb85694b82c338fc648dcb53a819d
+          KUSTOMIZE_VERSION: v5.8.3
+          KUSTOMIZE_SHA256: cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
         run: |
           bash scripts/ci-download.sh \
             "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
@@ -182,7 +182,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
       # Per-job key, dependencies only; PRs restore main's cache and never save.
       - name: Cache Rust build
@@ -216,7 +216,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
       # Per-job release-profile cache; PRs restore main's cache and never save.
       - name: Cache Rust release build
@@ -256,7 +256,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: clippy
 

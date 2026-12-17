@@ -73,8 +73,8 @@ spec:
       description: MetalLB load balancer with auto-configured address pool
       steps:
         - type: url
-          url: https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml
-          sha256: 951065e85692aa106f1bb5d5a487d9306154923a794ab1d82122881cbaf588e4
+          url: https://raw.githubusercontent.com/metallb/metallb/v0.16.2/config/manifests/metallb-native.yaml
+          sha256: e5f7c268f114c446dc60aaad71b7cabf861f637743e033e354d7d48592807c6d
         - type: wait
           resource: deployment/controller
           namespace: metallb-system

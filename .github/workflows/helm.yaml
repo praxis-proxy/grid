@@ -21,8 +21,8 @@ permissions: {}
 
 env:
   HELM_VERSION: v3.17.3
-  KIND_VERSION: v0.32.0
-  KUBECONFORM_VERSION: 0.6.7
+  KIND_VERSION: v0.33.0
+  KUBECONFORM_VERSION: 0.8.0
   # v1.x's plugin.yaml uses the platformCommand/platformHooks manifest
   # schema, which the pinned Helm v3.17.3 cannot load. v0.8.2 is the last
   # release using the command/hooks schema Helm 3.17 supports.
@@ -34,8 +34,8 @@ env:
   HELM_FLOOR_SHA256: 1b2313cd198d45eab00cc37c38f6b1ca0a948ba279c29e322bdf426d406129b5
   # Informational Helm 4 leg only. Helm 4 refuses unsigned plugins, so it
   # installs the helm-unittest release tarball pinned by digest.
-  HELM4_UNITTEST_VERSION: 1.1.2
-  HELM4_UNITTEST_SHA256: f3f6e4bcfbb73bf573434444af4ea506caaeb6f71dbb9891b499758574dd3161
+  HELM4_UNITTEST_VERSION: 1.3.0
+  HELM4_UNITTEST_SHA256: cc13dc1d4a50327f99472d9b058dda56024aa846e418358ccdf7d740fe544ed6
 
 jobs:
   # ------------------------------------------------------------------------------
@@ -109,7 +109,7 @@ jobs:
           bash scripts/ci-download.sh \
             "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
             /tmp/kubeconform.tar.gz
-          echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  /tmp/kubeconform.tar.gz" | sha256sum -c
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  /tmp/kubeconform.tar.gz" | sha256sum -c
           tar xz -C /usr/local/bin kubeconform < /tmp/kubeconform.tar.gz
           rm /tmp/kubeconform.tar.gz
           kubeconform -v
@@ -385,7 +385,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/kind \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm /tmp/kind
           kind version
@@ -468,7 +468,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/kind \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm /tmp/kind
 
@@ -517,7 +517,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Cache pinned Forge installation
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -542,7 +542,7 @@ jobs:
       - name: Install Kind for migration lifecycle checks
         run: |
           curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
       - name: Verify state migration and lifecycle compatibility
         env:
@@ -576,7 +576,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
       # Per-job key, dependencies only; PRs restore main's cache and never save.
       - name: Cache Rust build
@@ -602,7 +602,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/kind \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm /tmp/kind
           kind version
@@ -651,7 +651,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/kind \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm /tmp/kind
           kind version
@@ -711,7 +711,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/kind \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm /tmp/kind
           kind version
@@ -793,13 +793,13 @@ jobs:
         run: |
           curl -fsSL -o /tmp/kind \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
-          echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  /tmp/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
           rm /tmp/kind
           kind version
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
       # Per-job key, dependencies only; PRs restore main's cache and never save.
       - name: Cache Rust build

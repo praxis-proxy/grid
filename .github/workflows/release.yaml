@@ -133,13 +133,13 @@ jobs:
         run: rustup toolchain install "$NIGHTLY_RUSTFMT" --profile minimal --component rustfmt
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6190aa5fb88a88ee71c12769924bbe63a9ab152e # 1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: clippy
 
       - name: Install cargo-machete
         # Pin the tool: newer releases may require APIs unavailable on Rust 1.96.
-        run: cargo install cargo-machete --version '=0.9.2' --locked
+        run: cargo install cargo-machete --version '=0.10.1' --locked
 
       - name: Lint
         run: make lint
