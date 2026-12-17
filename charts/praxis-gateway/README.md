@@ -450,11 +450,13 @@ sum by (site, model) (
 
 Do not join this counter to `grid_route_candidate_info`: on a multi-model
 cluster that join duplicates traffic. Aggregate over `model` for site totals.
-Each snapshot pre-registers two counters per inference candidate, at most 2048
-series under the 1024-candidate limit, plus five fixed refusal buckets. Unknown
-request models add no series. Previous configurations' counters retain the
-exporter's existing retention behavior. Model names are already exposed by
-candidate info; the decision counter exposes the same configured catalog.
+Publishing a snapshot registers two counters per inference candidate admitted
+by the shared lifetime pair and model budgets. The 2048-model-triple budget caps
+routed/fallback counters at 4096 series across configuration changes, plus five
+fixed refusal buckets. Over-budget models still route without decision counters;
+returning admitted models reuse their series. Unknown request models add no
+series. Model names are already exposed by candidate info; the decision counter
+exposes the same configured catalog.
 
 `reason` is one of seven values, and adding one is a deliberate change:
 

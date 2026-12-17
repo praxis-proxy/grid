@@ -256,14 +256,14 @@ Joining these counters to candidate info by site/cluster can duplicate traffic
 for multi-model clusters. Existing site-only queries should aggregate over
 `model`. The chart's ServiceMonitor still renames `cluster` to `backend`.
 
-Routed and fallback counter handles are registered from inference candidates
-when a snapshot is built, with two series per distinct `(site, cluster, model)`
-triple. The 1024-candidate limit therefore allows at most 2048 routed/fallback
-series per snapshot, plus five fixed refusal buckets. Tool names are not model
-labels. Refusals, including unknown request models, use an empty model label;
-request values never register new series. Old configurations' counter series
-follow the exporter's existing retention behavior, so this per-snapshot bound
-is not a lifetime cap across configuration changes.
+Routed and fallback counter handles are registered when a snapshot is published,
+after checking the shared lifetime budgets for pairs and model triples. Each
+admitted `(site, cluster, model)` triple gets two series. The 2048-triple budget
+therefore allows at most 4096 routed/fallback series across configuration changes,
+plus five fixed refusal buckets. Models beyond either budget still route without
+registering decision counters; returning admitted models reuse their series.
+Tool names are not model labels. Refusals, including unknown request models, use
+an empty model label; request values never register new series.
 
 `grid_route_site_score_unavailable` separates a provider that has published no
 sample (`absent`) from one whose newest sample is outside the freshness window

@@ -186,7 +186,7 @@ impl SiteDecisions {
         ))
     }
 
-    /// A noop decision counter for a pair past the series cap; [`Self::record`] is a no-op.
+    /// An inactive counter for unpublished candidates or keys past either series cap.
     pub(crate) fn noop() -> Self {
         Self(None)
     }
@@ -215,6 +215,7 @@ mod tests {
     use crate::{
         RouteSnapshot,
         descriptor::{CandidateConfig, validate_candidates},
+        snapshot::Gauged,
     };
 
     #[test]
@@ -228,7 +229,7 @@ mod tests {
             ]))
             .unwrap_or_else(|_| std::process::abort());
             let candidates = validate_candidates(configs).unwrap_or_else(|_| std::process::abort());
-            let snapshot = RouteSnapshot::from_static(candidates, Arc::from("east"));
+            let snapshot = RouteSnapshot::from_static(candidates, Arc::from("east")).published(&mut Gauged::new());
             let llama = snapshot.decisions.first().unwrap_or_else(|| std::process::abort());
             let qwen = snapshot.decisions.get(1).unwrap_or_else(|| std::process::abort());
             let tool = snapshot.decisions.get(2).unwrap_or_else(|| std::process::abort());
