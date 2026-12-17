@@ -566,7 +566,7 @@ fn curl_pod_overrides(pod_name: &str, curl_args: &[&str]) -> String {
             },
             "containers": [{
                 "name": pod_name,
-                "image": "curlimages/curl:8.12.1",
+                "image": "curlimages/curl:8.24.0",
                 "command": ["curl"],
                 "args": args,
                 "securityContext": {
@@ -592,7 +592,7 @@ fn curl_client_pod_overrides(pod_name: &str) -> String {
             },
             "containers": [{
                 "name": pod_name,
-                "image": "curlimages/curl:8.12.1",
+                "image": "curlimages/curl:8.24.0",
                 "command": ["sleep", STABLE_CLIENT_LIFETIME_SECS],
                 "securityContext": {
                     "runAsUser": 100,
@@ -625,7 +625,7 @@ impl StableCurlClient {
                 "kubectl",
                 "run",
                 &name,
-                "--image=curlimages/curl:8.12.1",
+                "--image=curlimages/curl:8.24.0",
                 "--context",
                 context,
                 "-n",
@@ -720,7 +720,7 @@ fn run_curl_probe(context: &str, pod_name: &str, curl_args: &[&str]) -> Result<s
             "kubectl",
             "run",
             &unique_pod_name,
-            "--image=curlimages/curl:8.12.1",
+            "--image=curlimages/curl:8.24.0",
             "--context",
             context,
             "-n",
@@ -855,7 +855,7 @@ fn run_curl_probe_with_flags(
             "kubectl",
             "run",
             &unique_pod_name,
-            "--image=curlimages/curl:8.12.1",
+            "--image=curlimages/curl:8.24.0",
             "--context",
             context,
             "-n",
@@ -1956,7 +1956,7 @@ spec:
       secretName: consumer-gateway-tls
   containers:
   - name: curl
-    image: curlimages/curl:8.12.1
+    image: curlimages/curl:8.24.0
     securityContext:
       runAsUser: 100
       allowPrivilegeEscalation: false
@@ -1998,7 +1998,7 @@ spec:
       secretName: wrong-org-client-tls
   containers:
   - name: curl
-    image: curlimages/curl:8.12.1
+    image: curlimages/curl:8.24.0
     securityContext:
       runAsUser: 100
       allowPrivilegeEscalation: false
@@ -11227,7 +11227,7 @@ mod tests {
                     },
                     "containers": [{
                         "name": "test-probe",
-                        "image": "curlimages/curl:8.12.1",
+                        "image": "curlimages/curl:8.24.0",
                         "command": ["curl"],
                         "args": ["--fail", "http://example.test"],
                         "securityContext": {
