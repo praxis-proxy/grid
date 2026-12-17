@@ -975,8 +975,19 @@ impl HttpFilter for GridSiteRouteFilter {
     ) -> Result<FilterAction, FilterError> {
         if end_of_stream {
             let enabled = self.affinity.settings.load().enabled;
-            let key = self.affinity.tag_key.load_full();
             let path = ctx.request.uri.path();
+            if enabled
+                && Api::from_path(path) == Some(Api::ChatCompletions)
+                && self.snapshot.load().is_single_cluster()
+                && !self.affinity.index.has_history()
+            {
+                ctx.insert_filter_state(RouteState {
+                    deferred_chat: true,
+                    ..RouteState::default()
+                });
+                return Ok(FilterAction::Continue);
+            }
+            let key = self.affinity.tag_key.load_full();
             let state = if body.as_ref().is_some_and(|bytes| bytes.len() > INLINE_BODY) {
                 // A large body can take tens of milliseconds to key, too long for a request worker.
                 let (path, mut taken) = (path.to_owned(), body.take());
@@ -1007,7 +1018,24 @@ impl HttpFilter for GridSiteRouteFilter {
             ctx.request_headers_to_remove
                 .push(http::header::HeaderName::from_static(name));
         }
-        let snapshot = self.snapshot.load();
+        let mut snapshot = self.snapshot.load();
+        if !snapshot.is_single_cluster()
+            && ctx
+                .get_filter_state::<RouteState>()
+                .is_some_and(|state| state.deferred_chat)
+            && self.affinity.settings.load().enabled
+            && let Some(body) = &ctx.buffered_request_body
+        {
+            // A reload added a choice since the pre-read. Use the pipeline's buffer, then
+            // refresh the snapshot so a large request cannot hold up a change in admission.
+            drop(snapshot);
+            let keys = deferred_chat_keys(body).await?;
+            with_state(ctx, |state| {
+                state.keys = keys;
+                state.deferred_chat = false;
+            });
+            snapshot = self.snapshot.load();
+        }
         let earlier_selected = ctx.cluster.is_some() || ctx.upstream.is_some();
         let model = ctx
             .request
@@ -1116,6 +1144,17 @@ const INLINE_BODY: usize = 256 << 10;
 /// Seconds a client should wait before retrying a request pinned to a site that admits none now.
 const RETRY_AFTER_SECS: &str = "5";
 
+/// Chat keys for a request that gained a destination between the body and routing callbacks.
+async fn deferred_chat_keys(body: &Bytes) -> Result<Option<PrefixKeys>, FilterError> {
+    if body.len() <= INLINE_BODY {
+        return Ok(prefix::prefix_keys(Api::ChatCompletions, body));
+    }
+    let shared = body.clone();
+    tokio::task::spawn_blocking(move || prefix::prefix_keys(Api::ChatCompletions, &shared))
+        .await
+        .map_err(|error| error.to_string().into())
+}
+
 /// What the request body says: its prefix keys when `affinity` is on, or the
 /// site a stored response pins it to.
 fn read_body(path: &str, body: &mut Option<Bytes>, affinity: bool, key: Option<&TagKey>) -> RouteState {
@@ -1151,6 +1190,8 @@ fn read_body(path: &str, body: &mut Option<Bytes>, affinity: bool, key: Option<&
 struct RouteState {
     /// The site and cluster the request went to, for tagging stored-state ids.
     served: Option<(Arc<str>, Arc<str>)>,
+    /// A chat prompt left in the pipeline buffer while the inventory offered no choice.
+    deferred_chat: bool,
     /// The prompt's keys, before the model is folded in.
     keys: Option<PrefixKeys>,
     /// The keys recorded at the chosen cluster, for the response to confirm or withdraw.
@@ -1581,7 +1622,11 @@ pub(crate) fn select_spread<'snap>(
     );
     let eligible = if room.len > 0 { room } else { overflow(sites) };
     let spread = eligible.iter().all(|(candidate, ..)| has_room(candidate));
-    let kept = narrowed(&eligible, narrow);
+    let kept = if eligible.len == 1 {
+        eligible
+    } else {
+        narrowed(&eligible, narrow)
+    };
     let pressure_known = kept.iter().all(|(candidate, ..)| candidate.rho.is_some());
     let pool = if !spread || kept.iter().all(|(candidate, ..)| candidate.rho.is_none()) {
         let best = kept.iter().map(|(.., score)| score).fold(f64::INFINITY, f64::min);
@@ -2137,6 +2182,138 @@ pub(crate) mod tests {
             steady(),
         );
         assert_eq!(pick_for_a_prompt(&filter).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_snapshot_edited_before_publication_does_not_skip_chat_affinity() -> Result<(), FilterError> {
+        for reclaim in [false, true] {
+            let mut snapshot = queued(&[("a", 0.0, OPEN), ("a", 0.0, OPEN)]);
+            if reclaim {
+                let shared = Arc::new(snapshot);
+                assert!(shared.is_single_cluster(), "the first publication has one destination");
+                snapshot = Arc::into_inner(shared).ok_or("the filter must not own the snapshot")?;
+            }
+            snapshot.candidates.last_mut().ok_or("second candidate")?.cluster = Arc::from("pool-b");
+            assert!(
+                !Arc::new(snapshot).is_single_cluster(),
+                "the published inventory now has two destinations"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_single_cluster_skips_chat_keys_for_every_model_and_body_size() -> Result<(), FilterError> {
+        let candidates = one("llama", "a", "pool-a", OPEN)
+            .into_iter()
+            .chain(one("other", "a", "pool-a", OPEN))
+            .collect();
+        let filter = filter(RouteSnapshot::from_static(candidates, Arc::from("a")), steady());
+        let request = state_request(http::Method::POST, "/v1/chat/completions/", true);
+        for size in [4096, INLINE_BODY + 1] {
+            let original = chat_prompt(size);
+            let mut body = Some(original.clone());
+            let mut ctx = context(&request);
+            assert!(matches!(
+                filter.on_request_body(&mut ctx, &mut body, false).await?,
+                FilterAction::Continue
+            ));
+            assert!(
+                ctx.get_filter_state::<RouteState>().is_none(),
+                "wait for the final chunk"
+            );
+            assert!(matches!(
+                filter.on_request_body(&mut ctx, &mut body, true).await?,
+                FilterAction::Continue
+            ));
+            assert_eq!(body.as_ref(), Some(&original), "forward the original body");
+            assert!(
+                ctx.get_filter_state::<RouteState>()
+                    .is_some_and(|state| state.keys.is_none()),
+                "no prompt work is needed for a single backend"
+            );
+            ctx.buffered_request_body = body;
+            assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
+            assert_eq!(ctx.cluster.as_deref(), Some("pool-a"), "route to the only backend");
+            assert!(!filter.affinity.index.has_history(), "no index gets allocated");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expanding_the_inventory_after_pre_read_recovers_the_prompt() -> Result<(), FilterError> {
+        let request = state_request(http::Method::POST, "/v1/chat/completions", true);
+        for size in [4096, INLINE_BODY + 1] {
+            let filter = filter(queued(&[("a", 0.0, OPEN)]), steady());
+            let mut ctx = context(&request);
+            let mut body = Some(chat_prompt(size));
+            assert!(matches!(
+                filter.on_request_body(&mut ctx, &mut body, true).await?,
+                FilterAction::Continue
+            ));
+            let keys = prefix::prefix_keys(Api::ChatCompletions, body.as_deref().ok_or("body")?)
+                .ok_or("a cacheable prompt")?
+                .for_model("llama");
+            ctx.buffered_request_body = body;
+            filter
+                .snapshot
+                .store(Arc::new(queued(&[("a", 0.0, OPEN), ("b", 0.01, OPEN)])));
+            filter.affinity.index.confirm(&keys, &Arc::from("pool-b"));
+            assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
+            assert_eq!(
+                ctx.cluster.as_deref(),
+                Some("pool-b"),
+                "the newly available sticky site wins"
+            );
+            assert_eq!(
+                ctx.buffered_request_body,
+                Some(chat_prompt(size)),
+                "the buffer survives keying"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lone_admitted_cluster_keeps_its_history_across_reloads() -> Result<(), FilterError> {
+        let filter = filter(
+            queued(&[("a", 0.0, OPEN), ("b", 0.0, AdmissionState::ExistingOnly)]),
+            steady(),
+        );
+        let request = state_request(http::Method::POST, "/v1/chat/completions", true);
+        let prompt = chat_prompt(4096);
+        let keys = prefix::prefix_keys(Api::ChatCompletions, &prompt)
+            .ok_or("a cacheable prompt")?
+            .for_model("llama");
+        for status in [http::StatusCode::OK, http::StatusCode::SERVICE_UNAVAILABLE] {
+            let mut response = praxis_filter::Response {
+                headers: http::HeaderMap::new(),
+                status,
+            };
+            let mut ctx = context(&request);
+            let mut body = Some(prompt.clone());
+            assert!(matches!(
+                filter.on_request_body(&mut ctx, &mut body, true).await?,
+                FilterAction::Continue
+            ));
+            assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
+            assert_eq!(
+                ctx.cluster.as_deref(),
+                Some("pool-a"),
+                "the draining peer takes no new work"
+            );
+            ctx.upstream_reached = true;
+            ctx.response_header = Some(&mut response);
+            assert!(matches!(filter.on_response(&mut ctx).await?, FilterAction::Continue));
+            let expected = if status.is_success() { keys.as_slice().len() } else { 0 };
+            assert_eq!(
+                filter.affinity.index.depths(&keys, ["pool-a"]),
+                [expected],
+                "settle {status}"
+            );
+            filter.snapshot.store(Arc::new(queued(&[("a", 0.0, OPEN)])));
+        }
+        Ok(())
     }
 
     #[test]
@@ -5072,6 +5249,14 @@ pub(crate) mod tests {
     // ---------------------------------------------------------------------------
     // Test Utilities
     // ---------------------------------------------------------------------------
+
+    /// A cacheable chat prompt containing `size` bytes of text.
+    fn chat_prompt(size: usize) -> Bytes {
+        Bytes::from(format!(
+            r#"{{"model":"llama","messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "x".repeat(size)
+        ))
+    }
 
     /// The filter a control step serves: reading its `snapshot`, recording dial outcomes in its
     /// `health`, affinity at its defaults, and its turn counter starting at zero.
