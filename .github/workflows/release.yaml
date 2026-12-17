@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          ref: refs/tags/${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           persist-credentials: false
 
       - name: Validate tag and workspace version
@@ -103,7 +103,8 @@ jobs:
               exit 1
             fi
           done <<< "${GATEWAY_VERSIONS}"
-          SOURCE_SHA="$(git rev-parse HEAD)"
+          SOURCE_SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          test "$SOURCE_SHA" = "$(git rev-parse HEAD)"
           {
             echo "tag=${TAG}"
             echo "version=${TAG_VERSION}"
@@ -126,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
       - name: Install nightly rustfmt
@@ -174,7 +175,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -215,6 +216,16 @@ jobs:
           echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
           echo "Verified ${IMAGE_REF}@${DIGEST} (${REVISION})"
 
+      - &verify-release-tag
+        name: Recheck release tag
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+        run: |
+          set -o pipefail
+          git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+            bash scripts/verify-release-tag.sh "$TAG" "$SOURCE_SHA"
+
       - name: Build and push operator
         id: operator
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -238,6 +249,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-operator
           provenance: mode=max
           sbom: true
+
+      - *verify-release-tag
 
       - name: Build and push operator FIPS image
         id: operator_fips
@@ -263,6 +276,8 @@ jobs:
           provenance: mode=max
           sbom: true
 
+      - *verify-release-tag
+
       - name: Build and push gateway
         id: gateway
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -286,6 +301,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-gateway
           provenance: mode=max
           sbom: true
+
+      - *verify-release-tag
 
       - name: Build and push enrollment
         id: enrollment
@@ -311,6 +328,8 @@ jobs:
           provenance: mode=max
           sbom: true
 
+      - *verify-release-tag
+
       - name: Build and push mock providers
         id: mock_providers
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -334,6 +353,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-mock-providers
           provenance: mode=max
           sbom: true
+
+      - *verify-release-tag
 
       - name: Build and push overlay-sync
         id: overlay_sync
@@ -359,6 +380,8 @@ jobs:
           provenance: mode=max
           sbom: true
 
+      - *verify-release-tag
+
       - name: Build and push overlay-sync FIPS image
         id: overlay_sync_fips
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -382,6 +405,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-overlay-sync-fips
           provenance: mode=max
           sbom: true
+
+      - *verify-release-tag
 
       - name: Build and push fleet dashboard
         id: fleet_dashboard
@@ -432,7 +457,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
       - name: Install Helm
@@ -487,8 +512,14 @@ jobs:
 
       - name: Push charts to OCI registry
         id: push
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
         run: |
+          set -o pipefail
           for dir in ${CHART_DIRS}; do
+            git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+              bash scripts/verify-release-tag.sh "$TAG" "$SOURCE_SHA"
             chart=$(basename "${dir}")
             OUTPUT=$(helm push "${chart}-${{ needs.validate.outputs.version }}.tgz" oci://ghcr.io/praxis-proxy/charts 2>&1)
             echo "$OUTPUT"
@@ -519,7 +550,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
       - name: Download chart artifact
@@ -592,6 +623,8 @@ jobs:
           must supply a Praxis AI image built with the token-rate-limit filter.
           Grid does not publish a replacement AI rollup.
           EOF
+
+      - *verify-release-tag
 
       - name: Create GitHub release
         env:
