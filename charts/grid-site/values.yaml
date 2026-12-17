@@ -63,12 +63,14 @@ gridSite:
 # verifying serverName, which must be <name>.grid.internal, the default. The peer's signals are polled at
 # the same host, under server name <name>-signals.grid.internal, so each site puts its
 # gateway and signals behind one router or one load balancer, unless signalsEndpoint
-# says otherwise: address (host:port), serverName and port, each optional.
+# overrides the address or serverName. Include the port in the address.
 # digest pins the peer's leaf. To rotate, set nextDigest to the new digest, then move
 # it to digest once the peer is Active.
 peers: {}
 #   site-a:
 #     address: 203.0.113.20:8080
+#     signalsEndpoint:
+#       address: 203.0.113.20:9443
 #     digest: <64 lowercase hex>
 
 # -- InferenceProviders keyed by name. providerKind defaults to vllm
