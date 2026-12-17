@@ -890,7 +890,7 @@ struct Measured {
     ceiling: Option<f64>,
     /// Ready units, where the site publishes the comparator's inputs.
     units: Option<f64>,
-    /// Smoothed saturation at the nearer provider-reported or counted limit.
+    /// Smoothed saturation from the preferred available source.
     rho: f64,
     /// At the ceiling with a backlog for `full_after_ms`; `None` without a queue reading.
     full: Option<bool>,
@@ -3580,6 +3580,7 @@ mod tests {
         };
         with_in_flight(&store, "a", 10.0, 1_000);
         with_queue(&store, "a", 0.0, 1_000);
+        with_series(&store, "a", "llm_d_epp_average_kv_cache_utilization", 0.08, 1_000);
         with_series(&store, "a", "llm_d_epp_flow_control_pool_saturation", 2.0, 1_000);
         let comparator = RouteSnapshot::from_store(
             one("a"),
