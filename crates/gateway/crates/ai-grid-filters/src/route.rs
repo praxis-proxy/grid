@@ -471,7 +471,11 @@ impl GridSiteRouteFilter {
         let turn = self.turn.fetch_add(1, Ordering::Relaxed);
         let now_ms = grid_signals::now_ms();
         if snapshot.is_shedding(model, now_ms) {
-            return Err(refuse(Refused::Shed, model, turn));
+            let reason = fenced(snapshot, model, fence.and_then(Fencing::enforced), Refused::Shed);
+            if reason == Refused::Fenced {
+                FenceCause::OutsideZones.record(true);
+            }
+            return Err(refuse(reason, model, turn));
         }
         let routable = |candidate: &RouteCandidate| {
             !candidate.expired_at(now_ms)
@@ -622,11 +626,6 @@ impl GridSiteRouteFilter {
             Ok(pinned) => pinned,
             Err(answer) => return Ok(Some(answer)),
         };
-        // A pin names where the state lives; it does not exempt the request from shedding.
-        if let Some(model) = model.filter(|model| snapshot.is_shedding(model, now_ms)) {
-            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(refuse(Refused::Shed, model, turn)));
-        }
         let site = holder.as_ref().map(|holder| &holder.site);
         let candidate = match pinned_target(&snapshot, holder.as_ref(), model, now_ms) {
             Target::Found(candidate) => candidate,
@@ -645,6 +644,11 @@ impl GridSiteRouteFilter {
             tracing::debug!(site = ?site, "grid_site_route: the state lives outside the request's sovereignty zones");
             let turn = self.turn.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(refuse(Refused::Fenced, model.unwrap_or_default(), turn)));
+        }
+        // A pin names where the state lives; it does not exempt the request from shedding.
+        if let Some(model) = model.filter(|model| snapshot.is_shedding(model, now_ms)) {
+            let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(refuse(Refused::Shed, model, turn)));
         }
         Self::route_pinned(ctx, &snapshot, candidate, rewrite, None)?;
         Ok(Some(FilterAction::Continue))
@@ -3897,6 +3901,45 @@ pub(crate) mod tests {
             Ok(BTreeSet::from(["a".to_owned(), "b".to_owned()])),
             "a site with no zone never passes a fence"
         );
+    }
+
+    #[test]
+    fn shedding_preserves_zone_refusals() {
+        let fixture = || {
+            let mut snapshot = queued(&[("a", 0.0, OPEN)]);
+            for candidate in &mut snapshot.candidates {
+                candidate.sovereignty_zone = Some(Arc::from("eu"));
+            }
+            snapshot
+        };
+        let normal = filter(fixture(), AffinitySettings::default());
+        assert_eq!(fenced_picks(&normal, "llama", &["us"]), Err(403));
+        let mut snapshot = fixture();
+        snapshot.shedding.insert(Arc::from("llama"));
+        let busy = filter(snapshot, AffinitySettings::default());
+        assert_eq!(fenced_picks(&busy, "llama", &["us"]), Err(403));
+        assert_eq!(fenced_picks(&busy, "llama", &["eu"]), Err(429));
+    }
+
+    #[tokio::test]
+    async fn pinned_owner_is_checked_before_shedding() {
+        let owners = in_zone(one("llama", "local", "pool-a", AdmissionState::ExistingOnly), "eu");
+        let other = in_zone(one("llama", "local", "pool-b", OPEN), "us");
+        let mut snapshot = RouteSnapshot::from_static(owners.into_iter().chain(other).collect(), Arc::from("local"));
+        snapshot.shedding.insert(Arc::from("llama"));
+        let filter = fencing(filter(snapshot, AffinitySettings::default()));
+        let path = format!(
+            "/v1/conversations/conv_{}conversation-1",
+            pin::tag("local", "pool-a", None)
+        );
+        for (zone, expected) in [("us", 403), ("eu", 429)] {
+            let mut request = state_request(http::Method::GET, &path, true);
+            request.headers.insert(ZONE, http::HeaderValue::from_static(zone));
+            let mut ctx = context(&request);
+            let action = filter.on_request(&mut ctx).await.expect("refusal");
+            assert_eq!(refusal(&action).map(|(status, _)| status), Some(expected));
+            assert!(ctx.cluster.is_none() && ctx.upstream.is_none());
+        }
     }
 
     #[test]
