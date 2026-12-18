@@ -302,37 +302,24 @@ pub fn parse_prometheus_text(text: &str, names: &MetricNames) -> Result<PartialM
 
 /// Return the finite value of a sample belonging to the requested pool.
 fn sample_value(line: &str, pool: Option<&str>) -> Option<f64> {
-    let mut parts = line.split_whitespace();
-    let name_part = parts.next()?;
-    if let Some(expected) = pool
-        && !has_label_value(name_part, "name", expected)
-    {
+    let (name, rest) = line.split_once(char::is_whitespace)?;
+    if name.contains('{') || rest.trim_start().starts_with('{') {
+        let metric = grid_signals::exposition::parse(line)?;
+        if let Some(expected) = pool
+            && !metric.labels().any(|(key, value)| key == "name" && value == expected)
+        {
+            return None;
+        }
+        return Some(metric.value());
+    }
+    if pool.is_some() {
         return None;
     }
-    parts.next()?.parse::<f64>().ok().filter(|value| value.is_finite())
-}
-
-/// Check whether a metric name token contains a specific label key-value pair.
-///
-/// `has_label_value("my_metric{name=\"pool-a\",zone=\"us\"}", "name", "pool-a")` -> `true`.
-///
-/// Returns `false` when the token has no labels or the label is absent/mismatched.
-fn has_label_value(name_with_labels: &str, label_key: &str, expected_value: &str) -> bool {
-    let Some((_, labels_with_brace)) = name_with_labels.split_once('{') else {
-        return false;
-    };
-    let labels = labels_with_brace.trim_end_matches('}');
-    for pair in labels.split(',') {
-        let pair = pair.trim();
-        if let Some((key, raw_val)) = pair.split_once('=') {
-            let key = key.trim();
-            let val = raw_val.trim().trim_matches('"');
-            if key == label_key && val == expected_value {
-                return true;
-            }
-        }
-    }
-    false
+    rest.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 // ---------------------------------------------------------------------------
@@ -523,6 +510,35 @@ ready{name="a"} 0"#;
 
         assert_eq!(signals.queue_depth, Some(4.0), "only an exact name matches");
         assert_eq!(signals.healthy, Some(1.0), "labels delimit the name");
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_label_text_is_never_the_sample_value() -> Result<(), String> {
+        let text = r#"queued{name="chat",path="x 3 "} 5
+queued{name="chat",path="a b"} 9"#;
+        for pool_name in [Some("chat".to_owned()), None] {
+            let names = MetricNames {
+                queue_depth: Some("queued".to_owned()),
+                pool_name,
+                ..MetricNames::default()
+            };
+            assert_eq!(parse_prometheus_text(text, &names)?.queue_depth, Some(5.0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_selection_respects_quoted_delimiters_and_escapes() -> Result<(), String> {
+        let names = MetricNames {
+            queue_depth: Some("queued".to_owned()),
+            pool_name: Some("chat,blue}".to_owned()),
+            ..MetricNames::default()
+        };
+        let text = r#"queued{name="chat,blue}",path="unterminated} 1
+queued{path="a b, } \"quoted\"",name="chat,blue}"} 5 123
+queued{name="chat,blue}"} 9"#;
+        assert_eq!(parse_prometheus_text(text, &names)?.queue_depth, Some(5.0));
         Ok(())
     }
 
@@ -788,45 +804,45 @@ test_kv_cache{model="llama"} 0.3
     }
 
     // -----------------------------------------------------------------------
-    // has_label_value: label selector
+    // sample_value: pool selector
     // -----------------------------------------------------------------------
 
     #[test]
-    fn has_label_value_matches_single_label() {
+    fn sample_value_matches_single_label() {
         assert!(
-            has_label_value(r#"my_metric{name="pool-a"}"#, "name", "pool-a"),
+            sample_value(r#"my_metric{name="pool-a"} 1"#, Some("pool-a")).is_some(),
             "must match exact label"
         );
     }
 
     #[test]
-    fn has_label_value_matches_among_multiple_labels() {
+    fn sample_value_matches_among_multiple_labels() {
         assert!(
-            has_label_value(r#"my_metric{zone="us",name="pool-a",host="h1"}"#, "name", "pool-a"),
+            sample_value(r#"my_metric{zone="us",name="pool-a",host="h1"} 1"#, Some("pool-a")).is_some(),
             "must match label among multiple"
         );
     }
 
     #[test]
-    fn has_label_value_rejects_wrong_value() {
+    fn sample_value_rejects_wrong_value() {
         assert!(
-            !has_label_value(r#"my_metric{name="pool-b"}"#, "name", "pool-a"),
+            sample_value(r#"my_metric{name="pool-b"} 1"#, Some("pool-a")).is_none(),
             "must reject mismatched value"
         );
     }
 
     #[test]
-    fn has_label_value_rejects_no_labels() {
+    fn sample_value_rejects_no_labels() {
         assert!(
-            !has_label_value("my_metric", "name", "pool-a"),
+            sample_value("my_metric 1", Some("pool-a")).is_none(),
             "must reject when no labels present"
         );
     }
 
     #[test]
-    fn has_label_value_rejects_absent_key() {
+    fn sample_value_rejects_absent_key() {
         assert!(
-            !has_label_value(r#"my_metric{zone="us"}"#, "name", "pool-a"),
+            sample_value(r#"my_metric{zone="us"} 1"#, Some("pool-a")).is_none(),
             "must reject when label key is absent"
         );
     }
