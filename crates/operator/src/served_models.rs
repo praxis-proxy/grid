@@ -447,7 +447,7 @@ fn next_inventory_revision(revisions: &AtomicU64) -> u64 {
     )
     .unwrap_or(u64::MAX);
     revisions
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
             Some(previous.max(now_ms).saturating_add(1))
         })
         .map_or(u64::MAX, |previous| previous.max(now_ms).saturating_add(1))

@@ -47,4 +47,4 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check workspace compiles on MSRV
-        run: cargo check --workspace
+        run: cargo +1.96.0 check --workspace

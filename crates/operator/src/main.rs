@@ -833,7 +833,6 @@ async fn resolve_grid_modes(
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
-    clippy::large_stack_frames,
     reason = "sequential env-var parsing + runtime startup; splitting would obscure the startup sequence"
 )]
 async fn maybe_start_swim(
@@ -1501,10 +1500,6 @@ fn revision_renewer(client: Client, site_name: String) -> swim_runtime::Revision
 }
 
 /// Persist the lease `plan` makes from the held revision and generation marks, before any of it is used.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the Kubernetes read/create/replace CAS loop keeps each conflict and fail-closed path explicit"
-)]
 async fn cas_revision_lease(
     client: &Client,
     site_name: &str,
@@ -2982,10 +2977,6 @@ async fn spoke_in_time(
 }
 
 /// Handshake one connection, then serve it with the scope its certificate earns.
-#[cfg_attr(
-    not(feature = "fips"),
-    expect(clippy::large_stack_frames, reason = "async future over a rustls handshake")
-)]
 async fn serve_signals_connection(
     serving: Serving,
     tcp: tokio::net::TcpStream,
@@ -7049,7 +7040,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::significant_drop_tightening, reason = "slots are held to reach the cap")]
     fn peers_never_take_the_local_reserve() {
         let peers = PeerSlots::new(2, 3);
         let held: Vec<PeerSlot> = ["a", "b", "c"].iter().filter_map(|site| peers.acquire(site)).collect();

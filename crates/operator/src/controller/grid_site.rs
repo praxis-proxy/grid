@@ -84,11 +84,6 @@ pub struct SiteContext {
 /// # Errors
 ///
 /// Returns [`OperatorError`] on Kubernetes API failures.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "TLS material loading + event recording requires intermediaries; \
-              splitting hides the reconciliation flow"
-)]
 pub async fn reconcile(site: Arc<GridSite>, ctx: Arc<SiteContext>) -> Result<Action, OperatorError> {
     let client = Arc::clone(&ctx.client);
     let name = site.metadata.name.as_deref().unwrap_or_else(|| std::process::abort());
@@ -464,10 +459,6 @@ fn advertised_leaf_der(site: &GridSite) -> Option<Vec<u8>> {
 ///
 /// Returns a `GatewayProbeOutcome` on failure so the caller can
 /// report the precise failure mode.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "TLS material parsing requires several Vec<u8> intermediaries"
-)]
 async fn build_probe_config_from_secrets(
     site: &GridSite,
     addr: &str,
@@ -633,7 +624,6 @@ async fn tcp_probe(addr: &str) -> bool {
 /// `last_transition_time` when the phase changes.
 #[expect(
     clippy::too_many_arguments,
-    clippy::large_stack_frames,
     clippy::cognitive_complexity,
     reason = "status patch requires phase, reason, message, and probe flag from the reconcile caller; \
               CAS conflict handling + mutation detection adds branches"

@@ -78,7 +78,7 @@ This writes `deploy/crds/` and `charts/grid-operator/templates/crds/`. CI runs
 Rust types.
 
 **Container image pattern**: The operator Containerfile uses a
-`rust:1.96-alpine` builder with BuildKit cache mounts, and an `alpine:3.23`
+`rust:1.100.1-alpine` builder with BuildKit cache mounts, and an `alpine:3.23`
 runtime with a non-root user and no build toolchain.  The Kubernetes Deployment
 adds a restricted security context for OpenShift-style clusters.
 

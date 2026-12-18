@@ -791,7 +791,7 @@ async fn publication_order(
     }
     Ok(ctx
         .signal_sequence
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |value| value.checked_add(1),
@@ -2137,10 +2137,6 @@ async fn adopt_status_grid_id(network: &GridNetwork, client: &Client) -> Result<
 }
 
 /// Add or remove the SWIM-withdrawal finalizer without changing other finalizers.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async Kubernetes API calls carry large request and response values"
-)]
 async fn patch_withdrawal_finalizer(
     network: &GridNetwork,
     client: &Client,
@@ -2214,10 +2210,6 @@ fn set_withdrawal_finalizer(finalizers: &mut Vec<String>, present: bool) -> bool
 #[expect(
     clippy::cognitive_complexity,
     reason = "finalizer lifecycle has explicit branches for every safe deletion outcome"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async Kubernetes finalizer patching carries API request and response values"
 )]
 async fn reconcile_deleting_grid_network(
     network: &GridNetwork,
@@ -3277,8 +3269,14 @@ fn config_enrolls(config: &crate::operator_config::Snapshot) -> bool {
 /// Generates both together so the CA is available for signing the site
 /// certificate. Never replaces an existing CA: one that enrollment or bootstrap
 /// wrote is the grid's, and a new one would split it.
+#[cfg_attr(
+    not(feature = "fips"),
+    expect(
+        clippy::large_stack_frames,
+        reason = "the default TLS build holds certificate material through Kubernetes Secret writes"
+    )
+)]
 #[expect(
-    clippy::large_stack_frames,
     clippy::cognitive_complexity,
     reason = "decide, then create the CA and the identity it signs, as one step"
 )]
@@ -4914,10 +4912,6 @@ fn inactive_consumer_config_map_name(base: &str, active: &str) -> String {
 #[expect(
     clippy::too_many_arguments,
     reason = "the exact GridNetwork/gateway inputs define this immutable render"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "render result crosses the optional delegated async boundary"
 )]
 async fn apply_consumer_config_for_gateway(
     overlay: &routing_overlay::RoutingOverlay,
@@ -8042,10 +8036,6 @@ fn already_recorded_invalid(existing: Option<&GridSiteStatus>, message: &str) ->
 #[expect(
     clippy::cognitive_complexity,
     reason = "three sequential match arms, each a distinct security invariant (store/reject/security-log); splitting further would fragment cohesive I/O steps rather than reduce complexity"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async future over Kubernetes API types with serde_json values"
 )]
 async fn reconcile_site_cert_pem(
     api: &Api<GridSite>,

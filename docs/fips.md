@@ -10,13 +10,13 @@ routes the TLS stacks through system openssl instead of rustls:
 
     cargo build -p operator --no-default-features --features fips
 
-Default builds keep rustls and are unchanged.
+Default builds use rustls.
 
 ## Runtime images
 
 The deployable FIPS images use the same opt-in feature set and dynamically link
-to the system OpenSSL libraries. They are built on Rust 1.96 and run on a pinned
-Red Hat UBI 9 minimal image that includes OpenSSL's FIPS provider:
+to the system OpenSSL libraries. They are built on Rust 1.100.1 and run on a
+pinned Red Hat UBI 9 minimal image that includes OpenSSL's FIPS provider:
 
 | Component | Containerfile | Local build target | Release tag |
 | --- | --- | --- | --- |
@@ -27,9 +27,8 @@ Both Containerfiles accept `UBI9_MINIMAL_DIGEST`; the local Make targets pass th
 shared `FIPS_UBI9_MINIMAL_DIGEST` value. Override it when intentionally updating
 the pinned UBI runtime image.
 
-The standard Alpine images are unchanged. The FIPS images require a host running
-with `fips=1`; UBI's OpenSSL follows the host FIPS state and activates the
-provider. A release image is
+The FIPS images require a host running with `fips=1`. UBI's OpenSSL follows the
+host FIPS state and activates the provider. A release image is
 `ghcr.io/praxis-proxy/grid-operator:<version>-fips`, and the matching
 overlay-sync image uses the same tag. These images select the FIPS code path at build time;
 they do not enable FIPS mode on the host.
