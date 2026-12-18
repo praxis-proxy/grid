@@ -125,6 +125,9 @@ The data of the chart-rendered gateway ConfigMap, also hashed into checksum/conf
               {{- range (($cfg.provider).allowedPathPrefixes | default (list "/v1/conversations/")) }}
               - {{ . | quote }}
               {{- end }}
+            {{- if (($cfg.provider).forwardLlmdContractHeaders) }}
+            forward_llm_d_contract_headers: true
+            {{- end }}
           {{- with ($cfg.peerTrust).rateLimit }}
           - filter: rate_limit
             mode: global
