@@ -36,6 +36,18 @@ tests:
       - notMatchRegex:
           path: data["praxis.yaml"]
           pattern: 'load_balancer|router|grid_site_route|intelligent_route|provider_route|static_response|clusters:'
+      - notMatchRegex:
+          path: data["praxis.yaml"]
+          pattern: 'forward_llm_d_contract_headers'
+
+  - it: opts the operator-managed provider into forwarding llm-d contract headers
+    template: templates/gateway-config.yaml
+    set:
+      praxisConfig.render.provider.forwardLlmdContractHeaders: true
+    asserts:
+      - matchRegex:
+          path: data["praxis.yaml"]
+          pattern: '(?s)- filter: grid_provider\s+allowed_paths:.*allowed_path_prefixes:.*forward_llm_d_contract_headers: true\s+- filter: headers'
 
   - it: keeps trace_context ahead and a static rate limit behind grid_provider
     template: templates/gateway-config.yaml
