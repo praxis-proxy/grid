@@ -1,12 +1,29 @@
-# Default PromQL per key. Evaluated once per site. An empty value disables the key.
-readyEndpoints: max(llm_d_epp_ready_endpoints)
-gpuTotal: sum(kube_node_status_allocatable{resource="nvidia_com_gpu"})
-gpuUtil: avg(DCGM_FI_DEV_GPU_UTIL)
-gpuUtilFallback: avg(vllm:gpu_cache_usage_perc) * 100
-models: count by (model_name) (vllm:num_requests_running)
-rps: sum(rate(vllm:request_success_total[1m]))
-p50LatencyMs: histogram_quantile(0.5, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[5m]))) * 1000
-tokensPerSec: sum(rate(vllm:generation_tokens_total[1m]))
-queueDepth: sum(vllm:num_requests_waiting)
-replicasDown: sum(kube_deployment_spec_replicas{deployment=~".*vllm.*"}) - sum(kube_deployment_status_replicas_available{deployment=~".*vllm.*"})
-tenants: ""
+# Default PromQL per key. An empty value disables the key.
+queries:
+  readyEndpoints: max(llm_d_epp_ready_endpoints)
+  gpuTotal: sum(kube_node_status_allocatable{resource="nvidia_com_gpu"})
+  gpuUtil: avg(DCGM_FI_DEV_GPU_UTIL)
+  gpuUtilFallback: avg(vllm:gpu_cache_usage_perc) * 100
+  models: count by (model_name) (vllm:num_requests_running)
+  rps: sum(rate(vllm:request_success_total[1m]))
+  p50LatencyMs: histogram_quantile(0.5, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[5m]))) * 1000
+  tokensPerSec: sum(rate(vllm:generation_tokens_total[1m]))
+  queueDepth: sum(vllm:num_requests_waiting)
+  replicasDown: sum(kube_deployment_spec_replicas{deployment=~".*vllm.*"}) - sum(kube_deployment_status_replicas_available{deployment=~".*vllm.*"})
+  tenants: ""
+# timestamp() returns the original source sample timestamp as a value.
+# Timestamp the oldest latest raw source sample among the input series. This
+# measures input freshness for aggregations and rate windows without calling
+# the expected historical rate window stale. Custom queries need a matching
+# entry or freshness stays unknown.
+sampleTimes:
+  readyEndpoints: min(timestamp(llm_d_epp_ready_endpoints))
+  gpuTotal: min(timestamp(kube_node_status_allocatable{resource="nvidia_com_gpu"}))
+  gpuUtil: min(timestamp(DCGM_FI_DEV_GPU_UTIL))
+  gpuUtilFallback: min(timestamp(vllm:gpu_cache_usage_perc))
+  models: min(timestamp(vllm:num_requests_running))
+  rps: min(timestamp(vllm:request_success_total))
+  p50LatencyMs: min(timestamp(vllm:e2e_request_latency_seconds_bucket))
+  tokensPerSec: min(timestamp(vllm:generation_tokens_total))
+  queueDepth: min(timestamp(vllm:num_requests_waiting))
+  replicasDown: min(timestamp(kube_deployment_spec_replicas{deployment=~".*vllm.*"}) or label_replace(timestamp(kube_deployment_status_replicas_available{deployment=~".*vllm.*"}), "grid_sample_source", "available", "deployment", ".*"))

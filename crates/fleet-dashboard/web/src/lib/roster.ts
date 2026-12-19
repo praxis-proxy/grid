@@ -9,7 +9,7 @@ export const SORT_OPTIONS: ReadonlyArray<{ value: SortKey; label: string }> = [
   { value: 'region', label: 'Region' },
 ]
 
-const HEALTH_RANK: Record<Health, number> = { red: 0, yellow: 1, green: 2 }
+const HEALTH_RANK: Record<Health, number> = { red: 0, yellow: 1, unknown: 2, green: 3 }
 
 function displayName(site: Site): string {
   return site.displayName || site.name
@@ -55,8 +55,9 @@ export function filterSites(sites: readonly Site[], query: string, health: Healt
   })
 }
 
-export function fleetGpuTotal(sites: readonly Site[]): number {
-  return sites.reduce((sum, site) => sum + site.gpus.total, 0)
+export function fleetGpuTotal(sites: readonly Site[]): number | null {
+  if (sites.some((site) => site.gpus.total === null)) return null
+  return sites.reduce((sum, site) => sum + (site.gpus.total ?? 0), 0)
 }
 
 /** DOM id of a roster option, the target of the listbox's aria-activedescendant. */

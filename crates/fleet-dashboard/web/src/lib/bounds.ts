@@ -9,6 +9,12 @@ export type FitPlan =
 
 export const SINGLE_POINT_ZOOM = 4
 
+export function fitKey(sites: readonly Site[], hub: Hub | null): string {
+  return [`hub:${hub?.name ?? ''}:${hub?.lat ?? ''}:${hub?.lng ?? ''}`, ...sites.map((site) => `${site.name}:${site.lat ?? ''}:${site.lng ?? ''}`)]
+    .sort()
+    .join('|')
+}
+
 export function placedPoints(sites: readonly Site[], hub: Hub | null): LatLng[] {
   const points: LatLng[] = []
   for (const site of sites) {

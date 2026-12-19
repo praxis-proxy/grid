@@ -2,11 +2,13 @@ import type { SiteModel } from '../../api/types'
 
 export interface ModelsTableProps {
   models: SiteModel[]
+  reported?: boolean
+  emptyMessage?: string
 }
 
 /** Model name, running count, and a bar proportional to the busiest model. */
-export default function ModelsTable({ models }: ModelsTableProps) {
-  if (models.length === 0) return <p className="text-xs text-ink-2">No models reporting</p>
+export default function ModelsTable({ models, reported = true, emptyMessage }: ModelsTableProps) {
+  if (models.length === 0) return <p className="text-xs text-ink-2">{emptyMessage ?? (reported ? 'No model series in this poll' : 'No model series available')}</p>
   const max = Math.max(1, ...models.map((model) => model.running))
   return (
     <table className="w-full text-xs">

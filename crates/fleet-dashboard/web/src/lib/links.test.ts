@@ -12,12 +12,13 @@ describe('resolveLinks', () => {
   it('draws nothing in none mode', () => {
     expect(resolveLinks(sites, hub, [], 'none', 'a')).toEqual([])
   })
-  it('assumes hub-to-site for every placed site when there are no routes, at full opacity with no selection', () => {
+  it('marks hub-to-site links inferred when no configured topology is present', () => {
     const links = resolveLinks(sites, hub, [], 'all', null)
     expect(links.map((l) => l.key)).toEqual(['hub>a', 'hub>b'])
     expect(links[0].from).toEqual([38.95, -77.45])
     expect(links[0].to).toEqual([41, -83])
     expect(links.every((l) => l.muted)).toBe(false)
+    expect(links.every((l) => l.provenance === 'inferred')).toBe(true)
   })
   it('keeps only links touching the selected site in selected mode, at full opacity', () => {
     const links = resolveLinks(sites, hub, [], 'selected', 'b')
@@ -31,10 +32,11 @@ describe('resolveLinks', () => {
       ['hub>b', false],
     ])
   })
-  it('follows registered routes instead of the hub assumption when present', () => {
+  it('marks configured routes separately from inferred hub-to-site links', () => {
     const links = resolveLinks(sites, hub, [{ from: 'a', to: 'b' }, { from: 'b', to: 'u' }, { from: 'x', to: 'a' }], 'all', null)
     expect(links.map((l) => l.key)).toEqual(['a>b'])
     expect(links[0].from).toEqual([41, -83])
+    expect(links[0].provenance).toBe('configured')
   })
   it('draws nothing without a placed hub and no routes', () => {
     expect(resolveLinks(sites, { ...hub, lat: null, lng: null }, [], 'all', null)).toEqual([])

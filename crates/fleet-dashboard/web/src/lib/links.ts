@@ -7,6 +7,8 @@ export interface ResolvedLink {
   key: string
   from: LatLng
   to: LatLng
+  /** Provenance of the line; neither kind is evidence of a request path. */
+  provenance: 'configured' | 'inferred'
   /** In "all" mode with a selected site, every link not touching it is drawn faint (0.35). */
   muted: boolean
 }
@@ -24,9 +26,9 @@ function positions(sites: readonly Site[], hub: Hub | null): Map<string, LatLng>
 }
 
 /**
- * Which links to draw. With registered routes the pairs come from `routes`;
- * otherwise every placed site is assumed to route through the hub. Pairs whose
- * endpoints are not placed are dropped.
+ * Which topology links to draw. Configured pairs come from `routes`; when none
+ * are provided, hub-to-site links are inferred for the map. Pairs whose
+ * endpoints are not placed are dropped. Neither kind shows request traffic.
  */
 export function resolveLinks(
   sites: readonly Site[],
@@ -37,20 +39,27 @@ export function resolveLinks(
 ): ResolvedLink[] {
   if (mode === 'none') return []
   const pos = positions(sites, hub)
-  const pairs: Array<[string, string]> =
+  const pairs: Array<{ from: string; to: string; provenance: ResolvedLink['provenance'] }> =
     routes.length > 0
-      ? routes.map((route) => [route.from, route.to])
+      ? routes.map((route) => ({ from: route.from, to: route.to, provenance: 'configured' }))
       : hub
-        ? sites.filter((site) => site.name !== hub.name).map((site) => [hub.name, site.name])
+        ? sites.filter((site) => site.name !== hub.name).map((site) => ({ from: hub.name, to: site.name, provenance: 'inferred' }))
         : []
   const out: ResolvedLink[] = []
-  for (const [fromName, toName] of pairs) {
+  for (const pair of pairs) {
+    const { from: fromName, to: toName } = pair
     const from = pos.get(fromName)
     const to = pos.get(toName)
     if (!from || !to) continue
     const touchesSelected = selected !== null && (fromName === selected || toName === selected)
     if (mode === 'selected' && !touchesSelected) continue
-    out.push({ key: `${fromName}>${toName}`, from, to, muted: mode === 'all' && selected !== null && !touchesSelected })
+    out.push({
+      key: `${fromName}>${toName}`,
+      from,
+      to,
+      provenance: pair.provenance,
+      muted: mode === 'all' && selected !== null && !touchesSelected,
+    })
   }
   return out
 }

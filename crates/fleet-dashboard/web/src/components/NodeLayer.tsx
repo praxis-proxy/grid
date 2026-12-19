@@ -4,6 +4,7 @@ import 'leaflet.markercluster'
 import type { Health, Hub, Site } from '../api/types'
 import { REDUCED_MOTION_QUERY, useMediaQuery } from '../hooks/useMediaQuery'
 import type { SelectionSource } from '../hooks/useSelectedSite'
+import { hubSelectionKey } from '../hooks/useSelectedSite'
 import { clusterIcon, clusterRadius, hubGlyph, markerLabel, nodeGlyph, worstHealth, type Glyph } from '../lib/glyph'
 import { healthWord } from '../lib/health'
 import { shouldLabel, type LabelMode } from '../lib/mapModes'
@@ -18,6 +19,7 @@ export interface NodeLayerProps {
 }
 
 const SELECTED_Z_OFFSET = 1000
+const MOBILE_LABEL_QUERY = '(max-width: 639px)'
 
 function glyphIcon(glyph: Glyph): L.DivIcon {
   return L.divIcon({
@@ -71,6 +73,10 @@ function applyMarkerA11y(marker: L.Marker, label: string): void {
   el.setAttribute('aria-label', label)
 }
 
+function hubMarkerLabel(hub: Hub): string {
+  return `Open ${hub.name} hub details${hub.region ? `, region ${hub.region}` : ''}`
+}
+
 /**
  * leaflet.markercluster overrides `eachLayer` to walk every individual child
  * marker (even the ones currently bundled inside a cluster icon), not the
@@ -112,6 +118,14 @@ function applyClusterA11y(group: L.MarkerClusterGroup, healthByMarker: WeakMap<L
  */
 export default function NodeLayer({ map, sites, hub, selected, onSelect, labels }: NodeLayerProps) {
   const reducedMotion = useMediaQuery(REDUCED_MOTION_QUERY)
+  const mobileLabels = useMediaQuery(MOBILE_LABEL_QUERY)
+  const labelSideBySite = useMemo(() => {
+    const ordered = sites
+      .filter((site) => site.lat !== null && site.lng !== null)
+      .slice()
+      .sort((left, right) => (left.lng ?? 0) - (right.lng ?? 0) || left.name.localeCompare(right.name))
+    return new Map(ordered.map((site, index) => [site.name, index % 2 === 0 ? 'below' : 'above'] as const))
+  }, [sites])
   const groupRef = useRef<L.MarkerClusterGroup | null>(null)
   const markersRef = useRef(new Map<string, L.Marker>())
   // Last-applied glyph signature and lat/lng per site name, so unchanged
@@ -126,11 +140,16 @@ export default function NodeLayer({ map, sites, hub, selected, onSelect, labels 
   const hubMarkerRef = useRef<L.Marker | null>(null)
   const hubGlyphSigRef = useRef<string | null>(null)
   const hubPositionSigRef = useRef<string | null>(null)
+  const hubRef = useRef(hub)
   const onSelectRef = useRef(onSelect)
 
   useEffect(() => {
     onSelectRef.current = onSelect
   }, [onSelect])
+
+  useEffect(() => {
+    hubRef.current = hub
+  }, [hub])
 
   // markercluster reads maxClusterRadius once, when it builds its grids at
   // addTo -- a function that reads a ref filled in later never sees an
@@ -181,7 +200,12 @@ export default function NodeLayer({ map, sites, hub, selected, onSelect, labels 
       if (site.lat === null || site.lng === null) continue
       seen.add(site.name)
       const isSelected = site.name === selected
-      const glyph = nodeGlyph(site, { selected: isSelected, labelled: shouldLabel(site.health, isSelected, labels), now })
+      const glyph = nodeGlyph(site, {
+        selected: isSelected,
+        labelled: shouldLabel(site.health, isSelected, labels),
+        labelPosition: mobileLabels ? labelSideBySite.get(site.name) : undefined,
+        now,
+      })
       const glyphSig = glyphSignature(glyph)
       const labelSig = labelSignature(glyph)
       const position: L.LatLngTuple = [site.lat, site.lng]
@@ -243,7 +267,7 @@ export default function NodeLayer({ map, sites, hub, selected, onSelect, labels 
     if (healthChanged) group.refreshClusters()
     // Cover clusters formed or changed by this pass's addLayer/removeLayer/refreshClusters calls.
     applyClusterA11y(group, healthByMarker)
-  }, [map, sites, selected, labels])
+  }, [map, sites, selected, labels, mobileLabels, labelSideBySite])
 
   useEffect(() => {
     if (!map) return
@@ -259,7 +283,16 @@ export default function NodeLayer({ map, sites, hub, selected, onSelect, labels 
     const glyph = hubGlyph(hub.name)
     const glyphSig = glyphSignature(glyph)
     if (!hubMarkerRef.current) {
-      hubMarkerRef.current = L.marker(position, { title: hub.name, interactive: false, icon: glyphIcon(glyph) })
+      const marker = L.marker(position, { title: hub.name, keyboard: true, icon: glyphIcon(glyph) })
+      marker.on('click', () => {
+        const currentHub = hubRef.current
+        if (currentHub) onSelectRef.current(hubSelectionKey(currentHub.name), 'map')
+      })
+      marker.on('add', () => {
+        const currentHub = hubRef.current
+        if (currentHub) applyMarkerA11y(marker, hubMarkerLabel(currentHub))
+      })
+      hubMarkerRef.current = marker
       hubMarkerRef.current.addTo(map)
       hubPositionSigRef.current = positionSig
       hubGlyphSigRef.current = glyphSig
@@ -271,6 +304,7 @@ export default function NodeLayer({ map, sites, hub, selected, onSelect, labels 
       hubMarkerRef.current.setIcon(glyphIcon(glyph))
       hubGlyphSigRef.current = glyphSig
     }
+    applyMarkerA11y(hubMarkerRef.current, hubMarkerLabel(hub))
   }, [map, hub])
 
   useEffect(() => {
