@@ -64,6 +64,14 @@ const FORWARDED_HEADERS: [&str; 10] = [
     "tracestate",
 ];
 
+/// The llm-d contract headers an operator can opt a provider into forwarding. This list mirrors
+/// the accepted RHAIRFE-2710/2713 header registry and is not part of the default allowlist.
+const CONTRACT_HEADERS: [&str; 3] = [
+    "x-llm-d-inference-priority-class",
+    "x-llm-d-inference-fairness-id",
+    "x-gateway-inference-fairness-id",
+];
+
 /// Consecutive reads a provider file must be missing before admission is withdrawn, so a
 /// read racing a mount swap does not refuse every peer.
 const MISSING_TICKS: u8 = 2;
@@ -436,6 +444,10 @@ struct ProviderFilterConfig {
     /// The request-path prefixes a peer may call.
     #[serde(default)]
     allowed_path_prefixes: Vec<String>,
+
+    /// Whether to forward the accepted llm-d contract headers to the local backend.
+    #[serde(default)]
+    forward_llm_d_contract_headers: bool,
 }
 
 /// Serves an admitted peer's request to the local backend its stable ID names.
@@ -445,6 +457,9 @@ pub(crate) struct GridProviderFilter {
 
     /// Path prefixes a peer may call.
     allowed_path_prefixes: BTreeSet<String>,
+
+    /// Whether [`CONTRACT_HEADERS`] extends the forwarded-header allowlist.
+    forward_llm_d_contract_headers: bool,
 
     /// The live snapshot.
     snapshot: Arc<ArcSwap<ProviderSnapshot>>,
@@ -470,6 +485,7 @@ impl GridProviderFilter {
         Ok(Box::new(Self {
             allowed_paths: parsed.allowed_paths.into_iter().collect(),
             allowed_path_prefixes: parsed.allowed_path_prefixes.into_iter().collect(),
+            forward_llm_d_contract_headers: parsed.forward_llm_d_contract_headers,
             snapshot,
         }))
     }
@@ -528,7 +544,7 @@ impl HttpFilter for GridProviderFilter {
         let Some(Served { cluster, dialed }) = snapshot.by_id.get(id) else {
             return Ok(refuse(UNSERVED_CANDIDATE, 503));
         };
-        forward_only_allowed(ctx);
+        forward_only_allowed(ctx, self.forward_llm_d_contract_headers);
         // A credentialed backend gets the dial's own token, never anything a peer sent.
         if let Some(token) = dialed.credential() {
             ctx.request_headers_to_set
@@ -627,14 +643,18 @@ fn reread(builder: &mut Builder, path: &Path) {
     }
 }
 
-/// Drop every request header but [`FORWARDED_HEADERS`], and the caller's credential query
-/// parameters: a backend authorizes nothing a peer sends.
-fn forward_only_allowed(ctx: &mut HttpFilterContext<'_>) {
+/// Drop every request header except the forwarded headers, and the caller's credential query
+/// parameters: a backend authorizes nothing a peer sends. `contract_headers` opts only the
+/// accepted llm-d contract headers into the base allowlist.
+fn forward_only_allowed(ctx: &mut HttpFilterContext<'_>, contract_headers: bool) {
     let dropped: Vec<http::header::HeaderName> = ctx
         .request
         .headers
         .keys()
-        .filter(|name| !FORWARDED_HEADERS.contains(&name.as_str()))
+        .filter(|name| {
+            !(FORWARDED_HEADERS.contains(&name.as_str())
+                || contract_headers && CONTRACT_HEADERS.contains(&name.as_str()))
+        })
         .cloned()
         .collect();
     ctx.request_headers_to_remove.extend(dropped);
@@ -1071,6 +1091,9 @@ mod tests {
             ("x-ai-routing-request-id", "req-1"),
             ("content-type", "application/json"),
             ("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+            ("x-llm-d-inference-priority-class", "spoofed"),
+            ("x-llm-d-inference-fairness-id", "spoofed"),
+            ("x-gateway-inference-fairness-id", "spoofed"),
         ] {
             request.headers.insert(
                 http::header::HeaderName::from_static(name),
@@ -1108,6 +1131,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opted_in_contract_headers_are_forwarded_unchanged() -> Result<(), FilterError> {
+        let filter = filter_with_contract_headers(&minimal(), true);
+        let mut request = request(http::Method::POST, "/v1/chat/completions?api_key=s3cret&stream=true");
+        let values = ["priority-class", "tenant-a", "tenant-a,legacy"];
+        for (name, value) in CONTRACT_HEADERS.iter().zip(values) {
+            let parsed: http::HeaderName = name.to_uppercase().parse().expect("header name");
+            request.headers.insert(parsed, http::HeaderValue::from_static(value));
+        }
+        for (name, value) in [
+            ("authorization", "Bearer caller"),
+            ("cookie", "session=1"),
+            ("x-model", "llama"),
+            (CANDIDATE_HEADER, "ccac628c"),
+            ("x-ai-routing-revision", "7"),
+            ("x-custom-peer-header", "value"),
+        ] {
+            request.headers.insert(
+                http::header::HeaderName::from_static(name),
+                http::HeaderValue::from_static(value),
+            );
+        }
+        let mut ctx = context(&request);
+        ctx.peer_identity = Some(peer("site-b"));
+        assert!(
+            matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue),
+            "served"
+        );
+        let removed: BTreeSet<&str> = ctx
+            .request_headers_to_remove
+            .iter()
+            .map(http::header::HeaderName::as_str)
+            .collect();
+        for (name, value) in CONTRACT_HEADERS.iter().zip(values) {
+            assert!(
+                !removed.contains(name),
+                "{name}: the opted-in contract header is forwarded"
+            );
+            assert_eq!(
+                request.headers.get(*name).map(http::HeaderValue::as_bytes),
+                Some(value.as_bytes()),
+                "{name}: the value is neither rewritten nor joined"
+            );
+            assert_eq!(
+                request.headers.get_all(*name).iter().count(),
+                1,
+                "{name}: the value is neither added to nor coalesced"
+            );
+            assert!(
+                ctx.request_headers_to_set.iter().all(|(set, _)| set.as_str() != *name),
+                "{name}: Grid adds no replacement value"
+            );
+        }
+        assert!(
+            removed.contains("authorization")
+                && removed.contains("cookie")
+                && removed.contains("x-model")
+                && removed.contains(CANDIDATE_HEADER)
+                && removed.contains("x-ai-routing-revision")
+                && removed.contains("x-custom-peer-header"),
+            "credentials, model identity, and Grid context remain stripped"
+        );
+        assert_eq!(
+            ctx.rewritten_path.as_deref(),
+            Some("/v1/chat/completions?stream=true"),
+            "credential query parameters are stripped"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_credentialed_backend_gets_the_dials_token_not_the_peers() -> Result<(), FilterError> {
         let base = std::env::temp_dir().join(format!("provider-token-{}", std::process::id()));
         std::fs::create_dir_all(base.join("model-token")).expect("token dir");
@@ -1128,6 +1221,7 @@ mod tests {
         let filter = GridProviderFilter {
             allowed_paths: BTreeSet::from(["/v1/chat/completions".to_owned()]),
             allowed_path_prefixes: BTreeSet::new(),
+            forward_llm_d_contract_headers: false,
             snapshot: Arc::clone(&builder.snapshot),
         };
         let mut request = request(http::Method::POST, "/v1/chat/completions");
@@ -1282,6 +1376,10 @@ mod tests {
     }
 
     fn filter_over(config: &ProviderConfig) -> GridProviderFilter {
+        filter_with_contract_headers(config, false)
+    }
+
+    fn filter_with_contract_headers(config: &ProviderConfig, enabled: bool) -> GridProviderFilter {
         let mut builder = builder(loopback());
         builder.tick(Some(text(config).into_bytes()));
         GridProviderFilter {
@@ -1291,6 +1389,7 @@ mod tests {
                 "/v1/models".to_owned(),
             ]),
             allowed_path_prefixes: BTreeSet::from(["/v1/conversations/".to_owned()]),
+            forward_llm_d_contract_headers: enabled,
             snapshot: Arc::clone(&builder.snapshot),
         }
     }
