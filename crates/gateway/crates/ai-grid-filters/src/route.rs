@@ -107,28 +107,20 @@ fn route_decision(snapshot: &RouteSnapshot, earlier_selected: bool, model: Optio
         let Some(model) = model else {
             return RouteDecision::KeepEarlier;
         };
-        let matching =
-            |candidate: &RouteCandidate| candidate.kind == CapabilityKind::InferenceModel && &*candidate.name == model;
-        if !snapshot.candidates.iter().any(&matching) {
+        let mut matching = snapshot
+            .rows(CapabilityKind::InferenceModel, Some(model))
+            .map(|(_, candidate)| candidate)
+            .peekable();
+        if matching.peek().is_none() {
             RouteDecision::KeepEarlier
-        } else if snapshot
-            .candidates
-            .iter()
-            .filter(|candidate| matching(candidate))
-            .all(|candidate| candidate.expired_at(now_ms))
-        {
+        } else if matching.clone().all(|candidate| candidate.expired_at(now_ms)) {
             RouteDecision::NoRoute
-        } else if snapshot
-            .candidates
-            .iter()
-            .filter(|candidate| matching(candidate))
-            .all(|candidate| candidate.expires_at_ms.is_none())
-        {
+        } else if matching.all(|candidate| candidate.expires_at_ms.is_none()) {
             RouteDecision::KeepEarlier
         } else {
             RouteDecision::Select
         }
-    } else if snapshot.candidates.iter().all(|candidate| candidate.expired_at(now_ms)) {
+    } else if snapshot.expired_at(now_ms) {
         RouteDecision::NoRoute
     } else {
         RouteDecision::Select
@@ -1018,6 +1010,8 @@ impl HttpFilter for GridSiteRouteFilter {
             Ok(fence) => fence,
             Err(answer) => return Ok(answer),
         };
+        // Custom filter registrations can supply static snapshots outside the control plane.
+        snapshot.prepare_index();
         let decision = route_decision(&snapshot, earlier_selected, model, grid_signals::now_ms());
         let keeps_earlier = matches!(decision, RouteDecision::KeepEarlier) || (earlier_selected && model.is_none());
         match decision {
@@ -1242,8 +1236,8 @@ fn pinned_target<'snap>(
 ) -> Target<'snap> {
     let established = holder.is_some_and(Holder::is_established);
     let mut at_site = snapshot
-        .candidates
-        .iter()
+        .rows(CapabilityKind::InferenceModel, model)
+        .map(|(_, candidate)| candidate)
         .filter(|candidate| {
             holder.is_none_or(|holder| {
                 *candidate.site == *holder.site
@@ -1251,9 +1245,7 @@ fn pinned_target<'snap>(
                         .mark
                         .as_deref()
                         .is_none_or(|mark| pin::cluster_mark(&candidate.cluster) == mark)
-            }) && candidate.kind == CapabilityKind::InferenceModel
-                && model.is_none_or(|model| &*candidate.name == model)
-                && !candidate.expired_at(now_ms)
+            }) && !candidate.expired_at(now_ms)
         })
         .peekable();
     if at_site.peek().is_none() {
@@ -1323,9 +1315,8 @@ fn refuse(reason: Refused, model: &str, turn: usize) -> FilterAction {
 /// Why no candidate took a request for `model`: unknown, unroutable, or excluded.
 fn unserved(snapshot: &RouteSnapshot, model: &str, routable: impl Fn(&RouteCandidate) -> bool) -> Refused {
     let mut matches = snapshot
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.kind == CapabilityKind::InferenceModel && &*candidate.name == model)
+        .rows(CapabilityKind::InferenceModel, Some(model))
+        .map(|(_, candidate)| candidate)
         .peekable();
     if matches.peek().is_none() {
         return Refused::UnknownModel;
@@ -1382,11 +1373,10 @@ fn fenced(snapshot: &RouteSnapshot, model: &str, fence: Option<&Fence>, unserved
     let Some(fence) = fence.filter(|_| unserved != Refused::UnknownModel) else {
         return unserved;
     };
-    let mut served = snapshot
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.kind == CapabilityKind::InferenceModel && *candidate.name == *model);
-    if served.any(|candidate| fence.admits(candidate)) {
+    if snapshot
+        .rows(CapabilityKind::InferenceModel, Some(model))
+        .any(|(_, candidate)| fence.admits(candidate))
+    {
         unserved
     } else {
         Refused::Fenced
@@ -1636,15 +1626,16 @@ where
 {
     let now_ms = grid_signals::now_ms();
     snapshot
-        .candidates
-        .iter()
-        .zip(&snapshot.scores)
-        .zip(&snapshot.decisions)
-        .map(|((candidate, score), decisions)| (candidate, *score, decisions))
+        .rows(kind, Some(name))
+        .filter_map(|(position, candidate)| {
+            Some((
+                candidate,
+                *snapshot.scores.get(position)?,
+                snapshot.decisions.get(position)?,
+            ))
+        })
         .filter(move |(candidate, ..)| {
-            candidate.kind == kind
-                && &*candidate.name == name
-                && is_admitted_for_new_request(candidate.admission_state)
+            is_admitted_for_new_request(candidate.admission_state)
                 && !candidate.expired_at(now_ms)
                 && routable(candidate)
         })
@@ -1847,6 +1838,42 @@ pub(crate) mod tests {
         .unwrap();
         candidates[0].admission_state = admission;
         candidates
+    }
+
+    #[test]
+    fn indexed_selection_keeps_scores_and_decisions_aligned_through_demotion() {
+        let mut candidates = one("llama", "east", "pool-a", OPEN);
+        candidates.extend(one("other", "west", "pool-b", OPEN));
+        candidates.extend(one("llama", "south", "pool-c", OPEN));
+        candidates.extend(one("llama", "west", "pool-b", AdmissionState::ExistingOnly));
+        let mut snapshot = RouteSnapshot::from_static(candidates, Arc::from("east"));
+        snapshot.scores = vec![0.0, 1.0, 2.0, 3.0];
+        let snapshot = snapshot.demote(&BTreeSet::from([Arc::from("pool-a")])).shared();
+
+        let rows: Vec<_> = matching(&snapshot, CapabilityKind::InferenceModel, "llama", &|_| true).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.cluster.as_ref(), "pool-c");
+        assert_eq!(rows[0].1.to_bits(), 2.0_f64.to_bits());
+        assert!(std::ptr::eq(rows[0].2, &snapshot.decisions[1]));
+        assert_eq!(rows[1].0.cluster.as_ref(), "pool-a");
+        assert!(rows[1].1.is_nan());
+        assert!(std::ptr::eq(rows[1].2, &snapshot.decisions[3]));
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "south");
+        assert_eq!(
+            selected_site(&snapshot, 0, |candidate| candidate.site.as_ref() != "south"),
+            "east"
+        );
+    }
+
+    #[test]
+    fn indexed_selection_applies_the_site_limit_after_matching_and_eligibility() {
+        let mut snapshot = selection_window_snapshot(65, &[64]);
+        let mut candidates = one("other", "east", "pool-other", OPEN);
+        candidates.append(&mut snapshot.candidates);
+        let shared = RouteSnapshot::from_static(candidates, Arc::from("hub")).shared();
+        let expected = shared.candidates.last().unwrap().site.as_ref();
+
+        assert_eq!(selected_site(&shared, 0, |_| true), expected);
     }
 
     #[test]
