@@ -15,16 +15,16 @@ kind: GridSite
 metadata:
   {{- if eq (dig "membership" "source" "Swim" $.Values.grid) "Local" }}
   {{- /* Under Local membership nothing discovers a peer, so its object is named after the site. */}}
-  name: {{ $name }}
+  name: {{ $name | quote }}
   {{- else }}
   {{- /* The name the operator gives the peer it discovers over SWIM. */}}
-  name: {{ printf "%s-%s" (regexReplaceAll "[^a-z0-9]" ($network | lower) "-" | trimAll "-") $name }}
+  name: {{ printf "%s-%s" (regexReplaceAll "[^a-z0-9]" ($network | lower) "-" | trimAll "-") $name | quote }}
   {{- end }}
   labels:
     {{- include "grid-site.labels" $ | nindent 4 }}
     grid.praxis.fast/network: {{ $network | quote }}
 spec:
-  gridNetworkRef: {{ $network }}
+  gridNetworkRef: {{ $network | quote }}
   {{- with $p.region }}
   region: {{ . | quote }}
   {{- end }}

@@ -3,7 +3,7 @@
 apiVersion: grid.praxis.fast/v1alpha1
 kind: GridNetwork
 metadata:
-  name: {{ .Values.gridNetwork.name }}
+  name: {{ .Values.gridNetwork.name | quote }}
   labels:
     {{- include "grid-site.labels" . | nindent 4 }}
     {{- if .Values.gridNetwork.autoDiscoverSites }}

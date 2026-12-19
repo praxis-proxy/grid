@@ -2110,7 +2110,8 @@ DUPE_RENDER=$(helm template verify-dupe "$SITE_DIR" --namespace grid-system \
     {"name":"same-name","gridNetworkRef":"test-grid","providerKind":"InCluster","backendKind":"Mock","endpoint":"http://a:8080"},
     {"name":"same-name","gridNetworkRef":"test-grid","providerKind":"InCluster","backendKind":"Mock","endpoint":"http://b:8080"}
   ]' 2>&1)
-DUPE_COUNT=$(echo "$DUPE_RENDER" | grep -c 'name: same-name' || true)
+DUPE_COUNT=$(yq eval-all '[select(.kind == "InferenceProvider" and .metadata.name == "same-name")] | length' \
+  <<<"$DUPE_RENDER")
 if [ "$DUPE_COUNT" -eq 2 ]; then
   pass "duplicate provider names: both render (K8s API rejects at apply time)"
 else

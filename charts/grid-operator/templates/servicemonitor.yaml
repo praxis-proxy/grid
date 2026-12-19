@@ -42,7 +42,7 @@ spec:
           configMap:
             name: openshift-service-ca.crt
             key: service-ca.crt
-        serverName: {{ printf "%s-metrics.%s.svc" (include "grid-operator.fullname" .) .Release.Namespace }}
+        serverName: {{ printf "%s.%s.svc" (include "grid-operator.serviceName" (list . "metrics")) .Release.Namespace }}
         {{- else if eq (include "grid-operator.metricsTls.source" .) "siteIdentity" }}
         {{- if not .Values.swim.siteName }}
         {{- fail "serviceMonitor with the site identity needs swim.siteName or enrollment.siteName, the name its certificate carries" }}

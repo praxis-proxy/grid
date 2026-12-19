@@ -3,14 +3,14 @@
 apiVersion: grid.praxis.fast/v1alpha1
 kind: GridSite
 metadata:
-  name: {{ .Values.gridSite.name }}
+  name: {{ .Values.gridSite.name | quote }}
   labels:
     {{- include "grid-site.labels" . | nindent 4 }}
     {{- if .Values.gridSite.providerSiteLabel }}
     grid.praxis.fast/provider-site: {{ .Values.gridSite.providerSiteLabel | quote }}
     {{- end }}
 spec:
-  gridNetworkRef: {{ required "gridNetwork.name is required when gridSite is defined" .Values.gridNetwork.name }}
+  gridNetworkRef: {{ required "gridNetwork.name is required when gridSite is defined" .Values.gridNetwork.name | quote }}
   {{- with .Values.gridSite.region }}
   region: {{ . | quote }}
   {{- end }}

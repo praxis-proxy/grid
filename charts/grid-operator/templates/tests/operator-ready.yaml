@@ -23,9 +23,9 @@ spec:
           {{- if include "grid-operator.metricsTls.enabled" . }}
           # Checks readiness. The ServiceMonitor verifies the certificate.
           wget -qO- --timeout=5 --no-check-certificate \
-            https://{{ include "grid-operator.fullname" . }}-metrics:{{ .Values.metrics.service.port }}/readyz
+            https://{{ include "grid-operator.serviceName" (list . "metrics") }}:{{ .Values.metrics.service.port }}/readyz
           {{- else }}
           wget -qO- --timeout=5 \
-            http://{{ include "grid-operator.fullname" . }}-metrics:{{ .Values.metrics.service.port }}/readyz
+            http://{{ include "grid-operator.serviceName" (list . "metrics") }}:{{ .Values.metrics.service.port }}/readyz
           {{- end }}
 {{- end }}
