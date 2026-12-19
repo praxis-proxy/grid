@@ -178,6 +178,14 @@ jobs:
           ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
+      - &load-release-tag-verifier
+        name: Load release tag verifier from workflow revision
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          git show "${WORKFLOW_SHA}:scripts/verify-release-tag.sh" > "$RUNNER_TEMP/verify-release-tag.sh"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -224,7 +232,7 @@ jobs:
         run: |
           set -o pipefail
           git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
-            bash scripts/verify-release-tag.sh "$TAG" "$SOURCE_SHA"
+            bash "$RUNNER_TEMP/verify-release-tag.sh" "$TAG" "$SOURCE_SHA"
 
       - name: Build and push operator
         id: operator
@@ -460,6 +468,8 @@ jobs:
           ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
+      - *load-release-tag-verifier
+
       - name: Install Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
@@ -519,7 +529,7 @@ jobs:
           set -o pipefail
           for dir in ${CHART_DIRS}; do
             git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
-              bash scripts/verify-release-tag.sh "$TAG" "$SOURCE_SHA"
+              bash "$RUNNER_TEMP/verify-release-tag.sh" "$TAG" "$SOURCE_SHA"
             chart=$(basename "${dir}")
             OUTPUT=$(helm push "${chart}-${{ needs.validate.outputs.version }}.tgz" oci://ghcr.io/praxis-proxy/charts 2>&1)
             echo "$OUTPUT"
@@ -552,6 +562,8 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
+
+      - *load-release-tag-verifier
 
       - name: Download chart artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
