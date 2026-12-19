@@ -451,6 +451,11 @@
                     "pattern": "^(/[A-Za-z0-9_-]+)+/$"
                   },
                   "description": "Path prefixes forwarded to the local backend. Each prefix ends with a slash."
+                },
+                "forwardLlmdContractHeaders": {
+                  "type": "boolean",
+                  "description": "Forward the accepted llm-d contract headers to the operator-managed local backend.",
+                  "default": false
                 }
               }
             },

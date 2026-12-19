@@ -949,6 +949,13 @@ service integration is owned by
 optional provider-local integration and is not part of the AGN overlay
 contract.
 
+The project-owned `grid_provider` filter keeps its base request-header isolation
+by default. A provider can opt in to forwarding the accepted llm-d contract
+headers through `praxisConfig.render.provider.forwardLlmdContractHeaders`; Grid
+neither generates nor normalizes those values. Whatever trusted filter stamps
+them must replace caller-supplied copies before the request enters the Grid
+provider hop.
+
 ## Metrics and CRDT inputs
 
 Local provider metrics enter routing through `InferenceProvider.spec.metricsConfig`.
