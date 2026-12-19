@@ -61,13 +61,28 @@ describe('escapeHtml', () => {
 })
 
 describe('glyphLabel', () => {
-  const site = { name: 'spoke1', displayName: 'Ohio', health: 'green' as const, gpus: { total: 16, utilPct: 50 }, lastSeen: '2026-09-06T12:00:00Z' }
+  const site = { name: 'spoke1', displayName: 'Ohio', health: 'green' as const, gpus: { total: 16, utilPct: 50 }, lastSeen: '2026-09-06T12:00:00Z', metricsReachable: true }
   it('shows GPU count and utilization for reachable sites', () => {
     expect(glyphLabel(site, now)).toEqual(['Ohio', '16 GPU · 50%'])
   })
   it('shows the outage and age for down sites', () => {
-    expect(glyphLabel({ ...site, health: 'red' }, now)).toEqual(['Ohio', 'unreachable · last seen 45s'])
-    expect(glyphLabel({ ...site, health: 'red', lastSeen: null }, now)).toEqual(['Ohio', 'unreachable · never seen'])
+    expect(glyphLabel({ ...site, health: 'red', metricsReachable: false }, now)).toEqual(['Ohio', 'metrics unreachable · last responding poll 45s'])
+    expect(glyphLabel({ ...site, metricsReachable: false, lastSeen: null }, now)).toEqual(['Ohio', 'metrics unreachable · never responded'])
+  })
+  it('keeps reported zero separate from a missing GPU count', () => {
+    expect(glyphLabel({ ...site, gpus: { total: 0, utilPct: 0 } }, now)).toEqual(['Ohio', '0 GPU · 0%'])
+    expect(glyphLabel({ ...site, gpus: { total: null, utilPct: null } }, now)).toEqual(['Ohio', 'GPU count -- · --'])
+  })
+  it('labels inference health as unknown when readiness telemetry is missing', () => {
+    expect(
+      markerLabel({
+        name: 'london',
+        displayName: 'London',
+        health: 'unknown',
+        gpus: { total: null, utilPct: null },
+        reasons: ['No inference telemetry'],
+      }),
+    ).toBe('London, unknown, GPU count unknown, utilization unknown, No inference telemetry')
   })
   it('falls back to the name when displayName is empty', () => {
     expect(glyphLabel({ ...site, displayName: '' }, now)[0]).toBe('spoke1')
@@ -75,7 +90,7 @@ describe('glyphLabel', () => {
 })
 
 describe('nodeGlyph', () => {
-  const site = { name: 'aigrid-ds-spoke1', displayName: 'Ohio', health: 'yellow' as const, gpus: { total: 16, utilPct: 50 }, lastSeen: '2026-09-06T12:00:00Z' }
+  const site = { name: 'aigrid-ds-spoke1', displayName: 'Ohio', health: 'yellow' as const, gpus: { total: 16, utilPct: 50 }, lastSeen: '2026-09-06T12:00:00Z', metricsReachable: true }
 
   it('draws a 3 px health ring, a gauge track, a half arc and the count for a large ring', () => {
     const g = nodeGlyph(site, opts)
@@ -86,6 +101,11 @@ describe('nodeGlyph', () => {
     expect(g.html).toContain('>16</text>')
     expect(g.html).not.toContain('fleet-node__halo')
     expect(g.className).toBe('fleet-node fleet-node--yellow')
+  })
+  it('draws a neutral diamond for unknown inference health', () => {
+    const g = nodeGlyph({ ...site, health: 'unknown' }, opts)
+    expect(g.html).toContain('stroke="#8a99a6"')
+    expect(g.html).toContain('<polygon points="42,13 48,19 42,25 36,19" fill="#8a99a6"/>')
   })
 
   it('omits the count below 24 px and the arc when utilization is unknown', () => {
@@ -102,12 +122,12 @@ describe('nodeGlyph', () => {
   })
 
   it('draws down sites with a halo, a square mark and no gauge', () => {
-    const g = nodeGlyph({ ...site, health: 'red' }, opts)
+    const g = nodeGlyph({ ...site, health: 'red', metricsReachable: false }, opts)
     expect(g.html).toContain('class="fleet-node__halo"')
     expect(g.html).toContain('<polygon points="33,33 51,33 51,51 33,51" fill="#de4b3f"/>')
     expect(g.html).not.toContain('<path')
     expect(g.html).not.toContain('stroke="#2c3944"')
-    expect(g.html).toContain('<span>unreachable · last seen 45s</span>')
+    expect(g.html).toContain('<span>metrics unreachable · last responding poll 45s</span>')
   })
 
   it('adds an accent ring 7 px outside when selected, and the labelled class when labelled', () => {
@@ -131,6 +151,11 @@ describe('markerLabel', () => {
   it('says utilization is unknown when null', () => {
     expect(markerLabel({ name: 'x', displayName: '', health: 'red', gpus: { total: 4, utilPct: null }, reasons: [] })).toBe(
       'x, down, 4 GPUs, utilization unknown',
+    )
+  })
+  it('does not report a missing GPU count as zero', () => {
+    expect(markerLabel({ name: 'x', displayName: '', health: 'yellow', gpus: { total: null, utilPct: null }, reasons: [] })).toBe(
+      'x, degraded, GPU count unknown, utilization unknown',
     )
   })
 })

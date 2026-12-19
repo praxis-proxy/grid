@@ -8,18 +8,22 @@ describe('HealthShape', () => {
     expect(screen.getByRole('img', { name: 'Healthy' })).toBeInTheDocument()
     expect(container.querySelector('circle')).toHaveAttribute('fill', '#38b26a')
   })
-  it('draws a triangle for degraded and a square for down', () => {
+  it('draws a triangle for degraded, diamond for unknown, and square for down', () => {
     const { container } = render(
       <>
         <HealthShape health="yellow" size={12} />
+        <HealthShape health="unknown" size={12} />
         <HealthShape health="red" size={12} />
       </>,
     )
     const polygons = container.querySelectorAll('polygon')
-    expect(polygons).toHaveLength(2)
+    expect(polygons).toHaveLength(3)
     expect(polygons[0]).toHaveAttribute('points', '6,0 12,12 0,12')
-    expect(polygons[1]).toHaveAttribute('fill', '#de4b3f')
+    expect(polygons[1]).toHaveAttribute('points', '6,0 12,6 6,12 0,6')
+    expect(polygons[1]).toHaveAttribute('fill', '#8a99a6')
+    expect(polygons[2]).toHaveAttribute('fill', '#de4b3f')
     expect(screen.getByRole('img', { name: 'Degraded' })).toHaveAttribute('width', '12')
+    expect(screen.getByRole('img', { name: 'Unknown' })).toHaveAttribute('width', '12')
   })
   it('accepts a custom label and can be decorative', () => {
     render(<HealthShape health="red" label="Ohio down" />)

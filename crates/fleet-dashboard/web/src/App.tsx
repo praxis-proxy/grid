@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { Health, Hub, SeriesRange } from './api/types'
+import type { Health, SeriesRange } from './api/types'
 import AttentionStrip from './components/AttentionStrip'
 import FleetMap from './components/FleetMap'
 import FleetOverlay, { type FleetOverlayKind } from './components/FleetOverlay'
@@ -23,11 +23,11 @@ export default function App() {
   const [healthFilter, setHealthFilter] = useState<Health | null>(null)
   const [rosterCollapsed, setRosterCollapsed] = useState(false)
   const narrow = useMediaQuery(NARROW_SCREEN_QUERY)
+  const mobile = useMediaQuery('(max-width: 767px)')
   const { series, error: seriesError } = useSeries(range)
   // Tile deltas always compare against one hour ago, whatever the chart shows.
   const { series: hourly } = useSeries('1h')
   const snapshot = fleet.snapshot
-  const hub: Hub | null = snapshot?.hub ?? config.hub
   const sites = useMemo(() => snapshot?.sites ?? [], [snapshot])
   const placed = useMemo(() => sites.filter((site) => site.placed), [sites])
   const selectedSite = useMemo(() => sites.find((site) => site.name === selected) ?? null, [sites, selected])
@@ -45,9 +45,10 @@ export default function App() {
         : null
 
   return (
-    <div className="grid h-screen grid-rows-[48px_minmax(0,1fr)_200px] bg-bg text-ink">
+    <div className="grid h-screen min-w-0 grid-rows-[48px_minmax(0,1fr)_200px] bg-bg text-ink max-md:h-auto max-md:min-h-screen max-md:grid-rows-[auto_minmax(420px,1fr)_auto]">
       <TopBar
-        hub={hub}
+        inventorySource="epp-clusters"
+        metricsMode={config.metricsMode}
         version={config.version}
         status={fleet.status}
         lastUpdate={fleet.lastUpdate}
@@ -55,8 +56,12 @@ export default function App() {
         healthFilter={healthFilter}
         onHealthFilterChange={setHealthFilter}
         user={config.user}
+        demo={config.demo}
       />
-      <main className="grid min-h-0" style={{ gridTemplateColumns: mainColumns(collapsed, selectedSite !== null) }}>
+      <main
+        className="relative grid min-h-0 min-w-0 max-md:min-h-[420px]"
+        style={{ gridTemplateColumns: mobile ? '56px minmax(0,1fr)' : mainColumns(collapsed, selectedSite !== null) }}
+      >
         <RosterRail
           sites={sites}
           selected={selected}
@@ -79,16 +84,24 @@ export default function App() {
             via absolute positioning below -- capped so it never runs under the
             map tools at the top right.
           */}
-          <div className="pointer-events-none absolute top-3 left-3 z-[1001] max-w-[calc(100%-460px)] [&>*]:pointer-events-auto">
+          <div className="pointer-events-none absolute top-3 left-3 z-[1001] max-w-[calc(100%-1rem)] md:max-w-[calc(100%-460px)] [&>*]:pointer-events-auto">
             <AttentionStrip sites={sites} selected={selected} onSelect={select} />
           </div>
-          <FleetMap sites={placed} hub={hub} routes={snapshot?.routes ?? []} selected={selected} selectedSource={selectedSource} onSelect={select} />
+          <FleetMap sites={placed} selected={selected} selectedSource={selectedSource} onSelect={select} />
           {overlay ? <FleetOverlay kind={overlay} message={fleet.error ?? undefined} onRetry={fleet.retry} /> : null}
           </div>
         </div>
         {selectedSite ? (
-          <aside className="min-h-0 border-l border-line bg-surface">
-            <SitePanel site={selectedSite} onClose={clear} refreshKey={snapshot?.generatedAt} thresholds={config.thresholds} />
+          <aside className={`min-h-0 min-w-0 border-l border-line bg-surface ${mobile ? 'absolute inset-0 z-[1002]' : ''}`}>
+            <SitePanel
+              site={selectedSite}
+              onClose={clear}
+              refreshKey={snapshot?.generatedAt}
+              thresholds={config.thresholds}
+              pollIntervalSeconds={config.pollIntervalSeconds}
+              sampleStaleAfterSeconds={config.sampleStaleAfterSeconds}
+              metricsMode={config.metricsMode}
+            />
           </aside>
         ) : null}
       </main>

@@ -36,6 +36,8 @@ pub struct Options {
     pub queries: QuerySet,
     /// When a site turns yellow or red.
     pub thresholds: Thresholds,
+    /// Maximum age of samples used to derive site health.
+    pub sample_stale_after_seconds: u64,
     /// The hub glyph, when configured.
     pub hub: Option<Hub>,
     /// How often every site is polled.
@@ -73,6 +75,8 @@ pub struct Collector {
     pub(super) queries: QuerySet,
     /// When a site turns yellow or red.
     thresholds: Thresholds,
+    /// Maximum age of samples used to derive site health.
+    sample_stale_after_seconds: u64,
     /// The hub glyph, when configured.
     hub: Option<Hub>,
     /// How often every site is polled.
@@ -98,6 +102,7 @@ impl Collector {
             source,
             queries,
             thresholds,
+            sample_stale_after_seconds,
             hub,
             interval,
             site_timeout,
@@ -110,6 +115,7 @@ impl Collector {
             source,
             queries,
             thresholds,
+            sample_stale_after_seconds,
             hub,
             interval,
             site_timeout,
@@ -237,8 +243,17 @@ impl Collector {
     /// Records reachability, derives health, and assembles the wire view.
     fn build_site(&self, state: &mut State, site: &Site, metrics: SiteMetrics, at: OffsetDateTime) -> model::Site {
         let failures = self.record_reachability(state, site, &metrics, at);
-        let verdict = health::derive(&inputs(&metrics, failures), &self.thresholds);
-        view(site, metrics, verdict, state.last_seen.get(&site.name).copied())
+        let verdict = health::derive(
+            &inputs(&metrics, failures, at, self.sample_stale_after_seconds),
+            &self.thresholds,
+        );
+        view(
+            site,
+            self.source.source_origin(site),
+            metrics,
+            verdict,
+            state.last_seen.get(&site.name).copied(),
+        )
     }
 
     /// Updates the failure counter, last-seen time, and gauge; returns the
@@ -306,21 +321,35 @@ fn point_of(snapshot: &FleetSnapshot, name: &str) -> Option<model::Point> {
 }
 
 /// What health derivation needs from one poll.
-fn inputs(metrics: &SiteMetrics, consecutive_failures: u32) -> Inputs {
+fn inputs(metrics: &SiteMetrics, consecutive_failures: u32, at: OffsetDateTime, stale_after: u64) -> Inputs {
+    let current = |key: &str, value| {
+        let stale = metrics
+            .metric_freshness
+            .get(key)
+            .and_then(|evidence| evidence.sample_at)
+            .and_then(|sample_at| u64::try_from((at - sample_at).whole_seconds()).ok())
+            .is_some_and(|age| age > stale_after);
+        if stale { None } else { value }
+    };
     Inputs {
         reachable: metrics.reachable,
         consecutive_failures,
-        ready_endpoints: metrics.ready_endpoints,
-        gpu_util: metrics.gpu_util,
-        queue_depth: metrics.queue_depth,
-        replicas_down: metrics.replicas_down,
-        p50_latency_ms: metrics.p50_latency_ms,
-        missing: metrics.missing.clone(),
+        ready_endpoints: current("readyEndpoints", metrics.ready_endpoints),
+        gpu_util: current("gpuUtil", metrics.gpu_util),
+        queue_depth: current("queueDepth", metrics.queue_depth),
+        replicas_down: current("replicasDown", metrics.replicas_down),
+        p50_latency_ms: current("p50LatencyMs", metrics.p50_latency_ms),
     }
 }
 
 /// The wire view of one site.
-fn view(site: &Site, metrics: SiteMetrics, verdict: Verdict, last_seen: Option<OffsetDateTime>) -> model::Site {
+fn view(
+    site: &Site,
+    metrics_source: String,
+    metrics: SiteMetrics,
+    verdict: Verdict,
+    last_seen: Option<OffsetDateTime>,
+) -> model::Site {
     model::Site {
         name: site.name.clone(),
         display_name: site.display_name.clone(),
@@ -329,19 +358,28 @@ fn view(site: &Site, metrics: SiteMetrics, verdict: Verdict, last_seen: Option<O
         lat: site.lat,
         lng: site.lng,
         placed: site.lat.is_some() && site.lng.is_some(),
+        location_source: site.location_source,
         address: site.address.clone(),
+        metrics_source,
+        metrics_reachable: metrics.reachable,
+        ready_endpoints: metrics.ready_endpoints,
+        missing_metrics: metrics.missing_metrics,
+        failed_queries: metrics.failed_queries,
+        metric_freshness: metrics.metric_freshness,
         health: verdict.health,
         reasons: verdict.reasons,
         gpus: model::Gpus {
-            total: metrics.gpu_total.unwrap_or_default(),
+            total: metrics.gpu_total,
             util_pct: metrics.gpu_util,
         },
         models: metrics.models,
+        models_reported: metrics.models_reported,
         rps: metrics.rps,
         p50_latency_ms: metrics.p50_latency_ms,
         tokens_per_sec: metrics.tokens_per_sec,
         queue_depth: metrics.queue_depth,
         tenants: metrics.tenants,
+        tenants_reported: metrics.tenants_reported,
         last_seen,
         last_error: metrics.err,
     }
@@ -352,32 +390,51 @@ fn view(site: &Site, metrics: SiteMetrics, verdict: Verdict, last_seen: Option<O
 /// and not the mean.
 fn summarize(sites: &[model::Site]) -> Summary {
     let mut summary = Summary::default();
-    let (mut weighted, mut weighted_gpus) = (0.0_f64, 0.0_f64);
     let mut models = BTreeSet::new();
     let mut tenants = BTreeSet::new();
     for site in sites {
-        summary.gpu_total += site.gpus.total;
-        if let Some(util) = site.gpus.util_pct {
-            weighted += util * site.gpus.total;
-            weighted_gpus += site.gpus.total;
-        }
-        summary.tokens_per_sec += site.tokens_per_sec.unwrap_or_default();
-        summary.rps += site.rps.unwrap_or_default();
         models.extend(site.models.iter().map(|model| model.name.as_str()));
         tenants.extend(site.tenants.iter().map(|tenant| tenant.name.as_str()));
         count_health(&mut summary, site.health);
     }
-    if weighted_gpus > 0.0 {
-        summary.gpu_util_pct = weighted / weighted_gpus;
+    summary.gpu_total = complete_sum(sites, |site| site.gpus.total);
+    summary.tokens_per_sec = complete_sum(sites, |site| site.tokens_per_sec);
+    summary.rps = complete_sum(sites, |site| site.rps);
+    if sites
+        .iter()
+        .all(|site| site.gpus.total.is_some() && (site.gpus.total == Some(0.0) || site.gpus.util_pct.is_some()))
+    {
+        let (weighted, weighted_gpus) = sites.iter().fold((0.0, 0.0), |(sum, total), site| {
+            let gpus = site.gpus.total.unwrap_or_default();
+            let util = site.gpus.util_pct.unwrap_or_default();
+            (sum + util * gpus, total + gpus)
+        });
+        if weighted_gpus > 0.0 {
+            summary.gpu_util_pct = Some(weighted / weighted_gpus);
+        }
     }
-    summary.active_models = models.len();
-    summary.active_tenants = tenants.len();
+    if sites.iter().all(|site| site.models_reported) {
+        summary.active_models = Some(models.len());
+    }
+    if sites.iter().all(|site| site.tenants_reported) {
+        summary.active_tenants = Some(tenants.len());
+    }
     summary
+}
+
+/// Sums a metric only when every registered site has reported it.
+fn complete_sum(sites: &[model::Site], value: impl Fn(&model::Site) -> Option<f64>) -> Option<f64> {
+    sites
+        .iter()
+        .map(value)
+        .collect::<Option<Vec<_>>>()
+        .map(|values| values.into_iter().sum())
 }
 
 /// Adds one site to its health bucket.
 fn count_health(summary: &mut Summary, health: Health) {
     match health {
+        Health::Unknown => summary.sites_unknown = summary.sites_unknown.saturating_add(1),
         Health::Green => summary.sites_green = summary.sites_green.saturating_add(1),
         Health::Yellow => summary.sites_yellow = summary.sites_yellow.saturating_add(1),
         Health::Red => summary.sites_red = summary.sites_red.saturating_add(1),
@@ -387,7 +444,6 @@ fn count_health(summary: &mut Summary, health: Health) {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 #[expect(clippy::indexing_slicing, reason = "test assertions on known snapshot shapes")]
-#[expect(clippy::float_cmp, reason = "exact values chosen so the arithmetic is exact")]
 mod tests {
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -424,7 +480,14 @@ mod tests {
         let shape = (ohio.name.as_str(), ohio.health, ohio.display_name.as_str(), ohio.placed);
         assert_eq!(shape, ("spoke1", Health::Green, "Ohio", true), "{ohio:?}");
         assert!(ohio.last_seen.is_some(), "a reachable site records lastSeen");
-        assert_eq!(ohio.gpus.total, 2.0, "gpuTotal is copied");
+        assert_eq!(ohio.gpus.total, Some(2.0), "gpuTotal is copied");
+        assert!(ohio.metrics_reachable, "the metrics source answered this poll");
+        assert_eq!(ohio.ready_endpoints, Some(2.0), "ready endpoint count is exposed");
+        assert!(
+            ohio.metrics_source.starts_with("http://127.0.0.1:"),
+            "{}",
+            ohio.metrics_source
+        );
         let oregon = &snapshot.sites[1];
         assert_eq!(
             (oregon.health, oregon.reasons[0].as_str()),
@@ -433,25 +496,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_readiness_is_counted_as_unknown_not_degraded() {
+        let queries = QuerySet::defaults().unwrap();
+        let mut answers = healthy_answers();
+        answers.insert("readyEndpoints", (200, EMPTY.to_owned()));
+        let base = fake_for(&queries, &answers).serve().await;
+        let site = spoke("spoke1", "Ohio", "us-east-2", &base);
+        let (collector, _sites) = fleet(vec![site], queries, INTERVAL, TIMEOUT);
+        let snapshot = collector.poll().await;
+
+        assert_eq!(snapshot.sites[0].health, Health::Unknown, "{:?}", snapshot.sites[0]);
+        assert_eq!(snapshot.sites[0].reasons, ["No inference telemetry"]);
+        assert_eq!(snapshot.summary.sites_unknown, 1);
+        assert_eq!(snapshot.summary.sites_yellow, 0);
+    }
+
+    #[tokio::test]
     async fn the_summary_totals_and_weights_gpu_utilization_by_gpu_count() {
         let (collector, _sites) = two_site_fleet(INTERVAL).await;
         let summary = collector.poll().await.summary.clone();
         assert_eq!(
             (summary.gpu_total, summary.tokens_per_sec, summary.active_models),
-            (6.0, 2930.0, 2),
+            (Some(6.0), Some(2930.0), Some(2)),
             "{summary:?}"
         );
         assert_eq!(
-            (summary.sites_green, summary.sites_yellow, summary.sites_red),
-            (1, 1, 0),
+            (
+                summary.sites_green,
+                summary.sites_unknown,
+                summary.sites_yellow,
+                summary.sites_red,
+            ),
+            (1, 0, 1, 0),
             "{summary:?}"
         );
-        let mean = summary.gpu_util_pct;
+        let mean = summary.gpu_util_pct.unwrap_or_default();
         assert!((77.1..77.2).contains(&mean), "(41.5*2 + 95*4) / 6 = 77.17, got {mean}");
     }
 
     #[tokio::test]
-    async fn the_summary_excludes_sites_without_utilization_from_the_mean() {
+    async fn fleet_utilization_is_unknown_when_one_site_has_no_series() {
         let no_fallback = BTreeMap::from([("gpuUtilFallback".to_owned(), String::new())]);
         let queries = QuerySet::defaults().unwrap().with(&no_fallback);
         let mut answers = healthy_answers();
@@ -474,14 +558,11 @@ mod tests {
         let summary = &snapshot.summary;
         assert_eq!(
             (summary.gpu_total, summary.gpu_util_pct),
-            (6.0, 41.5),
-            "GPUs without a reading count toward the total only"
+            (Some(6.0), None),
+            "the fleet mean is withheld when a site's utilization is missing"
         );
         let oregon = &snapshot.sites[1];
-        assert_eq!(
-            (oregon.health, oregon.reasons[0].as_str()),
-            (Health::Yellow, "no data for gpuUtil")
-        );
+        assert_eq!((oregon.health, oregon.reasons.len()), (Health::Green, 0));
     }
 
     #[tokio::test]

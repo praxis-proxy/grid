@@ -20,7 +20,7 @@ use crate::{
         PerSiteSource, Source,
         testing::{TOKEN, install_provider, secrets},
     },
-    model::Hub,
+    model::{Hub, LocationSource},
     queries::{QuerySet, Thresholds},
     registry::{Site, SiteList},
 };
@@ -51,6 +51,7 @@ pub(crate) fn spoke(name: &str, display: &str, region: &str, base: &str) -> Site
         cluster_value: name.to_owned(),
         lat: placed.map(|at| at.latitude),
         lng: placed.map(|at| at.longitude),
+        location_source: placed.map(|_| LocationSource::RegionEstimate),
         ..Site::default()
     }
 }
@@ -79,12 +80,14 @@ pub(crate) fn fleet(
         region: "us-east-1".to_owned(),
         lat: Some(38.95),
         lng: Some(-77.45),
+        location_source: Some(LocationSource::ExplicitCoordinates),
     };
     let collector = Collector::new(Options {
         sites: receiver,
         source: Source::PerSite(PerSiteSource::new(secrets(&SECRETS), site_timeout)),
         queries,
         thresholds: Thresholds::default(),
+        sample_stale_after_seconds: 45,
         hub: Some(hub),
         interval,
         site_timeout,

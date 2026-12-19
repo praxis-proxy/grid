@@ -114,6 +114,16 @@ fn api_config(options: &Options, config: &ConfigFile) -> Config {
     Config {
         hub: config.hub.clone(),
         poll_interval_seconds: options.poll_interval.as_secs(),
+        sample_stale_after_seconds: config.sample_stale_after_seconds,
+        metrics_mode: if options.demo {
+            "demo".to_owned()
+        } else {
+            match options.metrics_mode {
+                MetricsMode::PerSite => "perSite".to_owned(),
+                MetricsMode::Central => "central".to_owned(),
+            }
+        },
+        demo: options.demo,
         version: version::VERSION.to_owned(),
         thresholds: config.api_thresholds(),
         user: None,
@@ -131,8 +141,11 @@ fn collector(
     Ok(Collector::new(CollectorOptions {
         sites,
         source,
-        queries: QuerySet::defaults()?.with(&config.queries),
+        queries: QuerySet::defaults()?
+            .with(&config.queries)
+            .with_sample_times(&config.sample_times),
         thresholds: config.thresholds,
+        sample_stale_after_seconds: config.sample_stale_after_seconds,
         hub: config.hub,
         interval: options.poll_interval,
         site_timeout: options.site_timeout,

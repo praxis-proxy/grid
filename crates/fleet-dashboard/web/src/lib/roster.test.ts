@@ -16,6 +16,10 @@ describe('sortSites', () => {
   it('worst first: down, degraded, healthy; ties by utilization descending, unknown last', () => {
     expect(sortSites(all, 'worst').map((s) => s.name)).toEqual(['lima', 'london', 'tokyo', 'ohio', 'aigrid-lab'])
   })
+  it('places unknown health after observed problems and before healthy sites', () => {
+    const unknown = makeSite({ name: 'unknown', displayName: 'San Francisco', health: 'unknown' })
+    expect(sortSites([ohio, unknown, london], 'worst').map((site) => site.name)).toEqual(['london', 'unknown', 'ohio'])
+  })
   it('utilization: highest first, unknown last, ties by name', () => {
     expect(sortSites(all, 'utilization').map((s) => s.name)).toEqual(['tokyo', 'london', 'ohio', 'aigrid-lab', 'lima'])
   })
@@ -51,6 +55,7 @@ describe('fleetGpuTotal', () => {
   it('sums GPUs across sites', () => {
     expect(fleetGpuTotal(all)).toBe(94)
     expect(fleetGpuTotal([])).toBe(0)
+    expect(fleetGpuTotal([ohio, makeSite({ gpus: { total: null, utilPct: null } })])).toBeNull()
   })
 })
 

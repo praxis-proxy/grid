@@ -39,19 +39,21 @@ export interface Glyph {
   label?: [string, string]
 }
 
-export type GlyphSite = Pick<Site, 'name' | 'displayName' | 'health' | 'gpus' | 'lastSeen'>
+export type GlyphSite = Pick<Site, 'name' | 'displayName' | 'health' | 'gpus' | 'lastSeen' | 'metricsReachable'>
 
 export interface GlyphOptions {
   selected: boolean
   /** Whether the label under the glyph is visible without hover (see lib/mapModes shouldLabel). */
   labelled: boolean
+  /** Move compact-screen labels above alternating markers to avoid overlap. */
+  labelPosition?: 'above' | 'below'
   /** Epoch ms used for the "last seen" age of down sites. */
   now: number
 }
 
 /** Outer ring radius: clamp(12 + 5 * sqrt(gpus), 12, 34). */
-export function ringRadius(gpuTotal: number): number {
-  const gpus = Number.isFinite(gpuTotal) && gpuTotal > 0 ? gpuTotal : 0
+export function ringRadius(gpuTotal: number | null): number {
+  const gpus = gpuTotal !== null && Number.isFinite(gpuTotal) && gpuTotal > 0 ? gpuTotal : 0
   return Math.min(RING_MAX, Math.max(RING_MIN, 12 + 5 * Math.sqrt(gpus)))
 }
 
@@ -96,11 +98,12 @@ export function escapeHtml(s: string): string {
 /** The two label lines under a glyph: name, then "N GPU · U%" or, when down, "unreachable · last seen 45s". */
 export function glyphLabel(site: GlyphSite, now: number): [string, string] {
   const name = site.displayName || site.name
-  if (site.health === 'red') {
+  if (!site.metricsReachable) {
     const age = ageSeconds(site.lastSeen, now)
-    return [name, age === null ? 'unreachable · never seen' : `unreachable · last seen ${formatAgeShort(age)}`]
+    return [name, age === null ? 'metrics unreachable · never responded' : `metrics unreachable · last responding poll ${formatAgeShort(age)}`]
   }
-  return [name, `${site.gpus.total} GPU · ${formatPct(site.gpus.utilPct)}`]
+  const count = site.gpus.total === null ? 'GPU count --' : `${site.gpus.total} GPU`
+  return [name, `${count} · ${formatPct(site.gpus.utilPct)}`]
 }
 
 function labelMarkup(lines: [string, string]): string {
@@ -113,7 +116,8 @@ export function markerLabel(site: Pick<Site, 'name' | 'displayName' | 'health' |
     site.gpus.utilPct === null || !Number.isFinite(site.gpus.utilPct)
       ? 'utilization unknown'
       : `${Math.round(site.gpus.utilPct)} percent utilization`
-  const parts = [site.displayName || site.name, healthWord(site.health), `${site.gpus.total} GPUs`, util, ...site.reasons]
+  const gpuCount = site.gpus.total === null ? 'GPU count unknown' : `${site.gpus.total} GPUs`
+  const parts = [site.displayName || site.name, healthWord(site.health), gpuCount, util, ...site.reasons]
   return parts.join(', ')
 }
 
@@ -145,16 +149,16 @@ export function nodeGlyph(site: GlyphSite, opts: GlyphOptions): Glyph {
     if (arc) {
       parts.push(`<path d="${arc}" fill="none" stroke="${color}" stroke-width="${GAUGE_STROKE}" stroke-linecap="round"/>`)
     }
-    if (site.health === 'yellow') {
+    if (site.health === 'yellow' || site.health === 'unknown') {
       // Health always carries a shape as well as a color (spec section 2); draw the
       // triangle mark used by the cluster icon so it coexists with the count text
       // below -- at the top of the ring normally, centered when there is no count.
       const mark = Math.round(r * DEGRADED_MARK_RATIO)
       const markX = c - mark / 2
       const markY = r >= COUNT_MIN_RADIUS ? c - r + DEGRADED_MARK_TOP_PAD : c - mark / 2
-      parts.push(healthShapeMarkup('yellow', mark, markX, markY))
+      parts.push(healthShapeMarkup(site.health, mark, markX, markY))
     }
-    if (r >= COUNT_MIN_RADIUS) {
+    if (r >= COUNT_MIN_RADIUS && site.gpus.total !== null) {
       parts.push(
         `<text x="${c}" y="${c}" text-anchor="middle" dominant-baseline="central" font-size="11" font-weight="600" fill="${INK}">${site.gpus.total}</text>`,
       )
@@ -166,6 +170,7 @@ export function nodeGlyph(site: GlyphSite, opts: GlyphOptions): Glyph {
     `fleet-node--${site.health}`,
     opts.selected ? 'fleet-node--selected' : '',
     opts.labelled ? 'fleet-node--labelled' : '',
+    opts.labelPosition ? `fleet-node--label-${opts.labelPosition}` : '',
   ]
     .filter(Boolean)
     .join(' ')
@@ -187,10 +192,10 @@ export function hubGlyph(name: string): Glyph {
 export const CLUSTER_RADIUS = 22
 const CLUSTER_PAD = 4
 const CLUSTER_FILL = '#12181d'
-/** Worst-health shape mark drawn above the count; omitted entirely when the worst health is green. */
+/** Worst-health shape mark drawn above the count; omitted when all sites are green. */
 const CLUSTER_MARK_SIZE = 8
 const CLUSTER_MARK_Y = 5
-const HEALTH_RANK: Record<Health, number> = { red: 0, yellow: 1, green: 2 }
+const HEALTH_RANK: Record<Health, number> = { red: 0, yellow: 1, unknown: 2, green: 3 }
 
 export function worstHealth(healths: readonly Health[]): Health {
   let worst: Health = 'green'
@@ -204,8 +209,8 @@ export function worstHealth(healths: readonly Health[]): Health {
  * Distance in px under which two glyphs are merged into a cluster: the sum of
  * the two largest possible ring radii for this fleet, so rings never overlap.
  */
-export function clusterRadius(gpuTotals: readonly number[]): number {
-  const largest = gpuTotals.reduce((max, gpus) => Math.max(max, ringRadius(gpus)), RING_MIN)
+export function clusterRadius(gpuTotals: readonly (number | null)[]): number {
+  const largest = gpuTotals.reduce<number>((max, gpus) => Math.max(max, ringRadius(gpus)), RING_MIN)
   return 2 * largest
 }
 
@@ -213,9 +218,7 @@ export function clusterRadius(gpuTotals: readonly number[]): number {
  * Cluster glyph: 22 px ring in the worst member health, member count in the
  * middle, "sites" below. Health always carries a shape as well as a color
  * (spec section 2), so the worst health's shape mark is drawn above the
- * count too -- a triangle for degraded, a square for down. Skipped when the
- * worst health is green, since the healthy shape is a plain circle and would
- * just duplicate the ring.
+ * count too. Skipped when the worst health is green.
  */
 export function clusterIcon(healths: readonly Health[]): Glyph {
   const worst = worstHealth(healths)

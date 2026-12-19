@@ -14,7 +14,7 @@ import {
 
 const ohio = makeSite({ name: 'ohio', gpus: { total: 64, utilPct: 67 }, p50LatencyMs: 800, queueDepth: 12, tenants: [{ name: 'research', sharePct: 60 }, { name: 'platform', sharePct: 40 }] })
 const london = makeSite({ name: 'london', gpus: { total: 16, utilPct: 91 }, p50LatencyMs: 1200, queueDepth: 60, models: [{ name: 'mistral-7b', running: 2 }], tenants: [{ name: 'platform', sharePct: 100 }] })
-const lima = makeSite({ name: 'lima', health: 'red', placed: false, gpus: { total: 4, utilPct: null }, p50LatencyMs: null, queueDepth: null, models: [], tenants: [] })
+const lima = makeSite({ name: 'lima', health: 'red', placed: false, gpus: { total: 4, utilPct: null }, p50LatencyMs: null, queueDepth: null, models: [], modelsReported: false, tenants: [], tenantsReported: false })
 const sites = [ohio, london, lima]
 
 describe('seriesDelta', () => {
@@ -45,21 +45,26 @@ describe('delta formatting', () => {
 })
 
 describe('fleet aggregates', () => {
-  it('weights p50 by GPUs and skips sites without one', () => {
-    expect(fleetP50(sites)).toBe((800 * 64 + 1200 * 16) / 80)
+  it('weights p50 by GPUs only when every site reports the required values', () => {
+    expect(fleetP50([ohio, london])).toBe((800 * 64 + 1200 * 16) / 80)
+    expect(fleetP50(sites)).toBeNull()
     expect(fleetP50([lima])).toBeNull()
   })
-  it('sums queue depth and finds the top contributor', () => {
-    expect(fleetQueueDepth(sites)).toBe(72)
+  it('sums queue depth and finds the top contributor only with complete values', () => {
+    expect(fleetQueueDepth([ohio, london])).toBe(72)
+    expect(fleetQueueDepth(sites)).toBeNull()
     expect(fleetQueueDepth([lima])).toBeNull()
-    expect(topQueue(sites)?.name).toBe('london')
+    expect(topQueue([ohio, london])?.name).toBe('london')
+    expect(topQueue(sites)).toBeNull()
     expect(topQueue([lima])).toBeNull()
   })
   it('counts running models', () => {
-    expect(totalRunning(sites)).toBe(8)
+    expect(totalRunning([ohio, london])).toBe(8)
+    expect(totalRunning(sites)).toBeNull()
   })
   it('names the tenant with the largest GPU-weighted share', () => {
-    expect(tenantLeader(sites)).toEqual({ name: 'platform', gpus: 0.4 * 64 + 16 })
+    expect(tenantLeader([ohio, london])).toEqual({ name: 'platform', gpus: 0.4 * 64 + 16 })
+    expect(tenantLeader(sites)).toBeNull()
     expect(tenantLeader([lima])).toBeNull()
   })
   it('counts placed and unplaced sites', () => {

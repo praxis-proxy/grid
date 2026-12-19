@@ -136,7 +136,7 @@ fn cached_series_and_weights(
     collector: &Collector,
     range: &str,
     now: OffsetDateTime,
-) -> (Option<Series>, BTreeMap<String, f64>) {
+) -> (Option<Series>, BTreeMap<String, Option<f64>>) {
     let state = collector.state.read().unwrap_or_else(PoisonError::into_inner);
     let fresh = |at: &OffsetDateTime| now.unix_timestamp().saturating_sub(at.unix_timestamp()) < CACHE_TTL_SECS;
     let cached = state
@@ -189,12 +189,13 @@ async fn range_query(collector: &Collector, site: &Site, key: &'static str, wind
 
 /// Folds per-site matrices into one point per timestamp, in time order. A
 /// site without a GPU count weighs 1 in the utilization mean.
-fn fold(results: Vec<SiteMatrix>, gpu_weights: &BTreeMap<String, f64>) -> Vec<Point> {
+fn fold(results: Vec<SiteMatrix>, gpu_weights: &BTreeMap<String, Option<f64>>) -> Vec<Point> {
     let mut cells: BTreeMap<i64, Cell> = BTreeMap::new();
     for (site, key, matrix) in results {
         let weight = gpu_weights
             .get(&site)
             .copied()
+            .flatten()
             .filter(|total| *total > 0.0)
             .unwrap_or(1.0);
         for sample in matrix.into_iter().flat_map(|series| series.points) {

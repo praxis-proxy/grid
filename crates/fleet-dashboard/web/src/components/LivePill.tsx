@@ -5,6 +5,7 @@ import type { StreamStatus } from '../lib/fleetState'
 export interface LivePillProps {
   status: StreamStatus
   lastUpdate: number | null
+  demo?: boolean
 }
 
 const STYLES: Record<StreamStatus, { dot: string; text: string; label: string; agePrefix: string }> = {
@@ -17,9 +18,11 @@ const STYLES: Record<StreamStatus, { dot: string; text: string; label: string; a
  * Only the state word lives in the live region: announcing "updated 6s ago"
  * every second would make a screen reader unusable.
  */
-export default function LivePill({ status, lastUpdate }: LivePillProps) {
+export default function LivePill({ status, lastUpdate, demo = false }: LivePillProps) {
   const ageSeconds = useAgeTicker(lastUpdate)
-  const style = STYLES[status]
+  const style = demo
+    ? { dot: 'bg-degraded', text: 'text-degraded', label: 'SYNTHETIC', agePrefix: 'generated' }
+    : STYLES[status]
   const showAge = style.agePrefix !== '' && ageSeconds !== null
   return (
     <span className={`inline-flex h-7 items-center gap-2 rounded-full border border-line bg-surface px-2.5 text-xs font-medium ${style.text}`}>

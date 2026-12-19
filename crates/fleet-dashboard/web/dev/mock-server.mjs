@@ -86,6 +86,7 @@ function buildSnapshot() {
     activeModels: new Set(sites.flatMap((s) => s.models.map((m) => m.name))).size,
     activeTenants: new Set(sites.flatMap((s) => s.tenants.map((t) => t.name))).size,
     sitesGreen: sites.filter((s) => s.health === 'green').length,
+    sitesUnknown: sites.filter((s) => s.health === 'unknown').length,
     sitesYellow: sites.filter((s) => s.health === 'yellow').length,
     sitesRed: sites.filter((s) => s.health === 'red').length,
   }

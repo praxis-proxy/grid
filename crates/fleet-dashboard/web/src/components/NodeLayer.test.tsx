@@ -1,5 +1,5 @@
 import { render } from '@testing-library/react'
-import { beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import type L from 'leaflet'
 import { makeSite } from '../test/fixtures'
 import { clusterRadius } from '../lib/glyph'
@@ -145,6 +145,7 @@ describe('NodeLayer', () => {
     leaflet.markers.length = 0
     leaflet.groups.length = 0
   })
+  afterEach(() => vi.unstubAllGlobals())
 
   it('renders nothing until the map exists', () => {
     renderLayer({ map: null })
@@ -172,6 +173,21 @@ describe('NodeLayer', () => {
     expect(leaflet.markers[0].addTo).not.toHaveBeenCalled()
     expect(leaflet.markers[2].addTo).toHaveBeenCalledWith(map)
     expect(leaflet.markers[2].latlng).toEqual([38.95, -77.45])
+  })
+
+  it('alternates compact-screen site labels by longitude to keep nearby city names readable', () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(max-width: 639px)', addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+    renderLayer({
+      sites: [
+        makeSite({ name: 'san-francisco', displayName: 'San Francisco', lat: 37.7749, lng: -122.4194 }),
+        makeSite({ name: 'new-york', displayName: 'New York', lat: 40.7128, lng: -74.006 }),
+        makeSite({ name: 'london', displayName: 'London', lat: 51.5074, lng: -0.1278 }),
+      ],
+      labels: 'all',
+    })
+    expect(iconClass(leaflet.markers[0])).toContain('fleet-node--label-below')
+    expect(iconClass(leaflet.markers[1])).toContain('fleet-node--label-above')
+    expect(iconClass(leaflet.markers[2])).toContain('fleet-node--label-below')
   })
 
   it('builds cluster icons from the worst member health and sizes the radius from the fleet', () => {
@@ -242,6 +258,17 @@ describe('NodeLayer', () => {
     expect(el.getAttribute('aria-label')).toBe('Ohio, degraded, 12 GPUs, 95 percent utilization, GPU utilization 95% >= 90%')
   })
 
+  it('makes the configured hub marker keyboard accessible and opens its detail selection', () => {
+    const onSelect = vi.fn()
+    renderLayer({ sites: [], onSelect })
+    const marker = leaflet.markers[0]
+    expect(marker.element).toHaveAttribute('role', 'button')
+    expect(marker.element).toHaveAttribute('tabindex', '0')
+    expect(marker.element).toHaveAttribute('aria-label', 'Open aigrid-ds-hub hub details, region us-east-1')
+    marker.handlers.click()
+    expect(onSelect).toHaveBeenCalledWith('__grid_hub__:aigrid-ds-hub', 'map')
+  })
+
   it('calls onSelect with the site name and the map source on click', () => {
     const onSelect = vi.fn()
     renderLayer({ hub: null, onSelect })
@@ -309,18 +336,18 @@ describe('NodeLayer', () => {
   it('updates a down site label in place on a lastSeen tick, without restarting the halo via setIcon', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-06T12:00:00Z'))
-    const site = makeSite({ health: 'red', lastSeen: '2026-09-06T11:59:30Z' })
+    const site = makeSite({ health: 'red', metricsReachable: false, lastSeen: '2026-09-06T11:59:30Z' })
     const { rerender } = renderLayer({ sites: [site], hub: null })
     const marker = leaflet.markers[0]
     expect(marker.setIcon).not.toHaveBeenCalled()
-    expect(marker.element.querySelectorAll('.fleet-node__label span')[1]?.textContent).toBe('unreachable · last seen 30s')
+    expect(marker.element.querySelectorAll('.fleet-node__label span')[1]?.textContent).toBe('metrics unreachable · last responding poll 30s')
 
     // Same site payload; only the poll clock (and so the label's age text) has moved on.
     vi.setSystemTime(new Date('2026-09-06T12:00:45Z'))
     rerender(<NodeLayer map={map} sites={[{ ...site }]} hub={null} selected={null} onSelect={() => {}} labels="unhealthy" />)
 
     expect(marker.setIcon).not.toHaveBeenCalled()
-    expect(marker.element.querySelectorAll('.fleet-node__label span')[1]?.textContent).toBe('unreachable · last seen 1m')
+    expect(marker.element.querySelectorAll('.fleet-node__label span')[1]?.textContent).toBe('metrics unreachable · last responding poll 1m')
     vi.useRealTimers()
   })
 })

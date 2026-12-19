@@ -27,6 +27,9 @@ use crate::queries::QuerySet;
 /// The token every fake expects.
 pub(crate) const TOKEN: &str = "tok";
 
+/// Timestamp returned by default fake sources, matching the site collector test clock.
+const SAMPLE_TIME: f64 = 1_757_160_000.0;
+
 /// How long a hanging fake sleeps before answering; longer than any test timeout.
 const HANG: Duration = Duration::from_secs(60);
 
@@ -243,8 +246,14 @@ pub(crate) fn fake_for(queries: &QuerySet, answers: &BTreeMap<&str, (u16, String
     KEYS.iter()
         .filter(|key| queries.enabled(key))
         .fold(FakePrometheus::new(), |fake, key| {
+            let query = queries.query(key);
             let (status, body) = answers.get(key).cloned().unwrap_or_else(|| (200, EMPTY.to_owned()));
-            fake.answer("/api/v1/query", &queries.query(key).promql, status, &body)
+            let fake = fake.answer("/api/v1/query", &query.promql, status, &body);
+            if query.sample_time_promql.is_empty() {
+                fake
+            } else {
+                fake.answer("/api/v1/query", &query.sample_time_promql, 200, &one(SAMPLE_TIME))
+            }
         })
 }
 
