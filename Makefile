@@ -20,7 +20,7 @@ endif
 		coverage coverage-check \
 	mutants semver publish-dry-run \
 	require-container-engine \
-	images container operator-image operator-fips-image gateway-image \
+	images container operator-image operator-fips-image gateway-image gateway-fips-image fips-scan \
 	mock-providers-image overlay-sync-image overlay-sync-fips-image fleet-dashboard-image fleet-dashboard-web glb-demo-images \
 	kind-up kind-down \
 	dev-env dev-push \
@@ -207,7 +207,7 @@ BUILD_ARGS = --build-arg 'GRID_GIT_COMMIT=$(GRID_GIT_COMMIT)' \
 	--build-arg 'GRID_GIT_VERSION=$(GRID_GIT_VERSION)' \
 	--build-arg 'GRID_GIT_TREE_STATE=$(GRID_GIT_TREE_STATE)' \
 	--build-arg 'GRID_BUILD_DATE=$(GRID_BUILD_DATE)'
-FIPS_UBI9_MINIMAL_DIGEST ?= sha256:8ebe2ad8fdf3cab3e5a53c1edc69194c98209cfadab24b884f4ad9ebcf7bbbfc
+FIPS_UBI9_MINIMAL_DIGEST ?= sha256:8f9823218c47955ba8bb32eb9840a3c0ee5c95a026f301cc96d041afa9fec411
 FIPS_BUILD_ARGS = --build-arg 'UBI9_MINIMAL_DIGEST=$(FIPS_UBI9_MINIMAL_DIGEST)'
 
 require-container-engine:
@@ -230,6 +230,9 @@ operator-fips-image: | require-container-engine
 gateway-image: | require-container-engine
 	$(CONTAINER_ENGINE) build $(BUILD_ARGS) -f deploy/gateway/Containerfile -t grid-gateway:latest .
 
+gateway-fips-image: | require-container-engine
+	$(CONTAINER_ENGINE) build $(BUILD_ARGS) $(FIPS_BUILD_ARGS) -f deploy/gateway/Containerfile.fips -t grid-gateway:latest-fips .
+
 mock-providers-image: | require-container-engine
 	$(CONTAINER_ENGINE) build $(BUILD_ARGS) -f crates/mock-providers/Containerfile -t grid-mock-providers:latest .
 
@@ -238,6 +241,13 @@ overlay-sync-image: | require-container-engine
 
 overlay-sync-fips-image: | require-container-engine
 	$(CONTAINER_ENGINE) build $(BUILD_ARGS) $(FIPS_BUILD_ARGS) -f crates/overlay-sync/Containerfile.fips -t grid-overlay-sync:latest-fips .
+
+# check-payload scan of the FIPS images. The default gateway image bundles
+# AWS-LC and is the negative control.
+FIPS_SCAN_IMAGES ?= grid-operator:latest-fips grid-gateway:latest-fips grid-overlay-sync:latest-fips
+FIPS_SCAN_CONTROL ?= grid-gateway:latest
+fips-scan: | require-container-engine
+	CONTAINER_ENGINE=$(CONTAINER_ENGINE) ./scripts/fips-scan.sh --must-fail $(FIPS_SCAN_CONTROL) $(FIPS_SCAN_IMAGES)
 
 fleet-dashboard-image: | require-container-engine
 	$(CONTAINER_ENGINE) build $(BUILD_ARGS) -f crates/fleet-dashboard/Containerfile -t grid-fleet-dashboard:latest .
@@ -350,6 +360,8 @@ help:
 	@echo "  operator-image       build operator container image"
 	@echo "  operator-fips-image  build operator FIPS container image on UBI 9"
 	@echo "  gateway-image        build gateway container image"
+	@echo "  gateway-fips-image   build gateway FIPS container image on UBI 9"
+	@echo "  fips-scan            check-payload scan of the built FIPS images"
 	@echo "  mock-providers-image build mock-providers container image"
 	@echo "  overlay-sync-image   build overlay-sync sidecar image"
 	@echo "  overlay-sync-fips-image build overlay-sync FIPS sidecar image on UBI 9"

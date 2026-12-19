@@ -22,8 +22,9 @@ Red Hat UBI 9 minimal image that includes OpenSSL's FIPS provider:
 | --- | --- | --- | --- |
 | Operator | `deploy/operator/Containerfile.fips` | `make operator-fips-image` | `grid-operator:<version>-fips` |
 | Overlay sync | `crates/overlay-sync/Containerfile.fips` | `make overlay-sync-fips-image` | `grid-overlay-sync:<version>-fips` |
+| Gateway | `deploy/gateway/Containerfile.fips` | `make gateway-fips-image` | Not published |
 
-Both Containerfiles accept `UBI9_MINIMAL_DIGEST`; the local Make targets pass the
+The Containerfiles accept `UBI9_MINIMAL_DIGEST`; the local Make targets pass the
 shared `FIPS_UBI9_MINIMAL_DIGEST` value. Override it when intentionally updating
 the pinned UBI runtime image.
 
@@ -199,8 +200,24 @@ The standard `deploy/gateway/Containerfile` builds the default profile with
 static OpenSSL on Alpine. It is not a FIPS runtime image. The chart
 `fips.required` value sets `PRAXIS_REQUIRE_FIPS=1` on the Praxis container and
 refuses overrides that disable it, but a deployment must supply a Gateway image
-built with one of the FIPS profiles above. Grid does not yet publish a dedicated
-Gateway FIPS image, and this change does not validate traffic on a FIPS host.
+built with one of the FIPS profiles above. `deploy/gateway/Containerfile.fips`
+builds one on UBI 9 with the combined `fips,policy-jwt-fips` profile; Grid does
+not yet publish it, and nothing here validates traffic on a FIPS host.
+
+## Image scan
+
+`make fips-scan` runs [check-payload], the scanner Red Hat release pipelines
+gate on, against the built operator, gateway and overlay-sync FIPS images. Helm
+CI runs the same script on the images it builds. The scan first has to report
+bundled crypto in the default gateway image, which carries AWS-LC, so a scanner
+that cannot see into the binaries fails the job instead of passing it.
+
+The scan reads symbols. The gateway keeps its symbol table; the operator and
+overlay-sync release builds are stripped, so for those two the scan proves the
+system OpenSSL linkage and the certified provider package, and the CI
+dependency-tree checks are what rule out bundled crypto.
+
+[check-payload]: https://github.com/openshift/check-payload
 
 [Praxis #1516]: https://github.com/praxis-proxy/praxis/pull/1516
 [Policy FIPS]: https://github.com/praxis-proxy/policy/blob/main/docs/content/fips.md

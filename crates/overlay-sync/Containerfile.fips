@@ -4,7 +4,7 @@
 # Stage 1: Build with the FIPS feature set and dynamic system OpenSSL
 # ------------------------------------------------------------------------------
 
-ARG UBI9_MINIMAL_DIGEST=sha256:8ebe2ad8fdf3cab3e5a53c1edc69194c98209cfadab24b884f4ad9ebcf7bbbfc
+ARG UBI9_MINIMAL_DIGEST=sha256:8f9823218c47955ba8bb32eb9840a3c0ee5c95a026f301cc96d041afa9fec411
 
 FROM rust:1.96-bookworm AS builder
 
