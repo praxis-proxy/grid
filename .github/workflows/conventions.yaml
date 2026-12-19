@@ -5,7 +5,8 @@ name: Coding Conventions
 # ------------------------------------------------------------------------------
 
 on:
-  pull_request_target:
+  # The read-only token for fork PRs is enough to list commits.
+  pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
