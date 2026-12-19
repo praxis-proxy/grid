@@ -6457,7 +6457,10 @@ mod tests {
     ) {
         for message in output.messages {
             if message.addr == receiver_id.socket_addr() {
-                for reply in receiver.handle_data(&message.data).messages {
+                let replies = receiver
+                    .handle_data(&message.data)
+                    .unwrap_or_else(|_| std::process::abort());
+                for reply in replies.messages {
                     if reply.addr == source_id.socket_addr() {
                         drop(source.handle_data(&reply.data));
                     }
