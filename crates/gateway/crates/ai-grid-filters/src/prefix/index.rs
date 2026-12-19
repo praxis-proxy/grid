@@ -536,6 +536,63 @@ mod tests {
     }
 
     #[test]
+    fn the_larger_index_retains_every_key_across_a_rotation() -> Result<(), &'static str> {
+        let prompts = long_prompts()?;
+        let east = name("east");
+        let now = Instant::now();
+
+        for (capacity, depth, evictions) in [(16_384, 0, 65_280), (65_536, 255, 0)] {
+            let series = Series::default();
+            metrics::with_local_recorder(&series, || {
+                let index = sized(capacity);
+                for prompt in &prompts {
+                    index.record_at(prompt, &east, now);
+                    index.confirm_at(prompt, &east, now);
+                }
+
+                let before = series.count("east", "capacity");
+                for prompt in &prompts {
+                    assert_eq!(index.depths_at(prompt, ["east"], now), [depth], "capacity {capacity}");
+                    index.record_at(prompt, &east, now);
+                    index.confirm_at(prompt, &east, now);
+                }
+
+                assert_eq!(series.count("east", "capacity").checked_sub(before), Some(evictions));
+                assert_eq!(index.len("east"), capacity.min(65_280));
+                for reason in ["ttl", "pending", "forgotten"] {
+                    assert_eq!(series.count("east", reason), 0, "unexpected {reason} eviction");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmark, run in release mode with --ignored --nocapture"]
+    #[expect(clippy::print_stdout, reason = "reports the timing of each warmed rotation")]
+    fn prefix_rotation_cost() -> Result<(), &'static str> {
+        let prompts = long_prompts()?;
+        let east = name("east");
+        for (capacity, distinct) in [(16_384, 1), (16_384, 64), (16_384, 256), (65_536, 256)] {
+            let index = sized(capacity);
+            let run = || {
+                for prompt in prompts.iter().take(distinct).cycle().take(4_096) {
+                    std::hint::black_box(index.depths(prompt, ["east"]));
+                    index.record(prompt, &east);
+                    index.confirm(prompt, &east);
+                }
+            };
+
+            run();
+            let start = Instant::now();
+            run();
+            let per_request = start.elapsed() / 4_096;
+            println!("{distinct} prompts, capacity {capacity}: {per_request:?} per request");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retain_drops_a_removed_candidate() {
         let index = PrefixIndex::default();
         let (east, west) = (name("east"), name("west"));
@@ -1028,6 +1085,27 @@ mod tests {
                 "a request that held the dropped cluster does not revive its gauge"
             );
         });
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test Utilities
+    // ---------------------------------------------------------------------------
+
+    /// Distinct 64 KiB chat requests whose first block separates every prompt.
+    fn long_prompts() -> Result<Vec<PrefixKeys>, &'static str> {
+        use crate::prefix::{Api, prefix_keys};
+
+        let padding = "x".repeat(65_470);
+        let mut prompts = Vec::with_capacity(256);
+        for variant in 0..256 {
+            let body =
+                format!(r#"{{"model":"llama","messages":[{{"role":"user","content":"{variant:06} {padding}"}}]}}"#);
+            assert_eq!(body.len(), 65_536, "each body must be exactly 64 KiB");
+            let keys = prefix_keys(Api::ChatCompletions, body.as_bytes()).ok_or("missing chat keys")?;
+            assert_eq!(keys.as_slice().len(), 255, "only complete blocks take a key");
+            prompts.push(keys.for_model("llama"));
+        }
+        Ok(prompts)
     }
 
     /// The recorded deadline of a key, without changing its recency.

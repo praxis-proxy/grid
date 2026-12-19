@@ -73,6 +73,23 @@ impl LoadGate for QueueGate {
 }
 
 /// Prefix affinity settings from the grid serving config.
+///
+/// A replica needs room for every distinct key it should retain between turns.
+/// A larger limit applies to each backend cluster separately.
+///
+/// ```
+/// use ai_grid_filters::AffinitySettings;
+///
+/// # fn main() -> Result<(), serde_yaml::Error> {
+/// let defaults = AffinitySettings::default();
+/// assert_eq!(defaults.capacity.get(), 16_384);
+/// let larger: AffinitySettings = serde_yaml::from_str("capacity: 65536")?;
+/// assert_eq!(larger.capacity.get(), 65_536);
+/// assert_eq!(larger.ttl_secs, defaults.ttl_secs);
+/// assert!(serde_yaml::from_str::<AffinitySettings>("capacity: 0").is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AffinitySettings {
