@@ -16,7 +16,7 @@ export interface TabsProps<T extends string> {
 export default function Tabs<T extends string>({ label, tabs, active, onChange }: TabsProps<T>) {
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const index = tabs.findIndex((tab) => tab.id === active)
-    let next = index
+    let next: number
     if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
     else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
     else if (event.key === 'Home') next = 0
