@@ -10,8 +10,14 @@ the consumer `intelligent_route` filter are a separate path, described in
 Each site's operator collects provider metrics, polls its peers, and relays
 readings under the verified site identity. The gateway polls its local operator.
 It learns a soft bound from the most held with nothing waiting and a hard bound
-from the least held at a demonstrated limit. Saturation (rho) combines in-flight
-load relative to that ceiling with direct KV-cache pressure.
+from the least held at a demonstrated limit.
+
+The gateway uses fresh EPP pool saturation as the saturation reading (rho) when
+available. Otherwise, if the site reports cache usage, the gateway takes the
+larger of normalized KV-cache and queue pressure. It falls back to the in-flight
+count relative to the learned ceiling. A change of source restarts smoothing.
+See [measured site availability](routing.md#7b-measured-site-availability) for
+a worked example.
 
 Pressure tiers precede prefix affinity. Selection prefers queue-free sites with
 room, then queued sites with room, then sites not marked full. If none remain,

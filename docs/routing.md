@@ -726,19 +726,36 @@ measured request distribution
 
 # 7b. Measured site availability
 
-The gateway learns a soft capacity bound from the most in-flight a site has held with nothing
-waiting and a hard bound from the least it held at a demonstrated limit. A request count is read
-against the lesser bound, never below the floor. Saturation is the nearer of that counted limit
-and the site's reported KV-cache fullness (mean plus spread across pods), smoothed per new sample.
-Among sites with room, three or more use two choices by capacity: the first pick stands, and the
-request moves to the second only in proportion to the extra headroom the second has, so equal
-sites split by capacity and no site with room is shut out; two use a weighted pick.
-With shedding on, a model whose every site has been at its ceiling with work waiting for
-`full_after_ms` answers 429 with Retry-After until one site has room. Every input is a raw series the
-site's operator relays from its EPP: running and waiting per endpoint, ready endpoints, KV-cache
-mean and spread, and what flow control holds. The gateway concludes in-flight from those itself
-and counts nothing of its own. The operator's `grid_provider_*` conclusions are its Prometheus
-metrics, not gateway inputs.
+The soft bound (`grid_route_site_ceiling_soft`) is the largest number of
+in-flight requests the site has held with no work waiting. The hard bound
+(`grid_route_site_ceiling_hard`) is the smallest number it held at a
+demonstrated limit. The gateway selects one saturation reading (rho) per site in
+priority order.
+
+1. Use the EPP's published pool saturation while it is fresh.
+2. Otherwise, when a KV-cache reading is available, use the larger of normalized
+   cache pressure (mean plus spread) and normalized queue pressure.
+3. Otherwise, use the in-flight count divided by the lesser learned bound,
+   with `ceiling_floor` as the minimum denominator.
+
+Smoothing restarts when the source changes. Suppose the site has ten requests in
+flight and publishes a saturation of 2.0. The gateway uses 2.0. If the direct
+readings expire and the learned ceiling is ten, rho becomes 1.0. If the site
+then reports 8% cache usage with no spread or waiting work, rho becomes 0.1 at
+the default 80% cache threshold. The count stays at ten throughout.
+
+With room at two sites, the gateway makes a weighted choice. With three or more,
+it draws two sites by capacity and switches to the second in proportion to its
+extra headroom. Sites with equal headroom split requests by capacity.
+
+When shedding is enabled and all sites for a model have been at their ceilings
+with work waiting for `full_after_ms`, the gateway returns HTTP 429 with
+`Retry-After` until a site has room.
+
+The operator relays EPP series for pool saturation, running and waiting work per
+endpoint, ready endpoints, KV-cache mean and spread, and work held by flow
+control. The gateway derives in-flight work from these inputs. The operator's
+`grid_provider_*` metrics are for monitoring.
 
 Nothing needs setting. Every field below has a default, and the one switch is `shedding`.
 The fields live in the `availability` block of the `grid_site_route` filter in the gateway's
@@ -763,15 +780,15 @@ only in proportion to the extra headroom it has; a sampling floor does not
 guarantee a final request share.
 Admission and health checks still determine which sites can participate.
 
-Tune one metric against one truth: `grid_route_site_ceiling_soft` should track the largest
-queue-free load and `grid_route_site_ceiling_hard` the smallest demonstrated limit; their
-lesser, `grid_route_site_ceiling`, should settle near the engine's running plateau (far below
-means the site was queued whenever it ran high, raise
-`explore_floor`); `grid_route_site_rho` should reach 1.0 as the engine queue forms and fall as
-it drains (swinging, lower `smoothing`; lagging, raise it); `grid_route_selections_total{path}`
-should be mostly `two_choices` (much `by_capacity` means the grid is full or `ceiling_floor` is
-too low); with shedding on, `grid_route_shedding{model}` should engage as queues form and
-release as they drain (late, shorten `full_after_ms`; flapping, lengthen `room_after_ms`).
+Check which source supplies `grid_route_site_rho` before tuning it. Changing the
+learned ceiling affects count-based saturation only. Compare
+`grid_route_site_ceiling` with the engine's running plateau. Raise
+`explore_floor` if sites rarely see high loads without a queue. Lower
+`smoothing` for a noisy signal or raise it for a lagging one. Check
+`grid_route_selections_total{path}` for changes in the selection method. With
+shedding enabled, watch `grid_route_shedding{model}` as queues form and drain.
+Shorten `full_after_ms` if shedding starts late or lengthen `room_after_ms` if
+it switches too often.
 
 # 8. Session affinity
 
