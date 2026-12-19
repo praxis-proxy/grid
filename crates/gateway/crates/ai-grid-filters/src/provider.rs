@@ -39,6 +39,13 @@ pub const PROVIDER_FILE: &str = "provider.json";
 /// Seconds a peer should wait before retrying a candidate this site does not serve now.
 const RETRY_AFTER_SECS: &str = "5";
 
+/// Response header naming why this gateway refused a request with 503, so a consumer can tell a
+/// provider this site does not serve from a site asking it to wait.
+pub(crate) const REFUSAL_HEADER: &str = "x-grid-refusal";
+
+/// The [`REFUSAL_HEADER`] value for a candidate this site does not serve.
+pub(crate) const UNSERVED_CANDIDATE: &str = "candidate";
+
 /// Request header naming the candidate a consumer picked.
 const CANDIDATE_HEADER: &str = "x-ai-routing-candidate";
 
@@ -55,6 +62,14 @@ const FORWARDED_HEADERS: [&str; 10] = [
     "x-ai-routing-request-id",
     "traceparent",
     "tracestate",
+];
+
+/// The llm-d contract headers an operator can opt a provider into forwarding. This list mirrors
+/// the accepted RHAIRFE-2710/2713 header registry and is not part of the default allowlist.
+const CONTRACT_HEADERS: [&str; 3] = [
+    "x-llm-d-inference-priority-class",
+    "x-llm-d-inference-fairness-id",
+    "x-gateway-inference-fairness-id",
 ];
 
 /// Consecutive reads a provider file must be missing before admission is withdrawn, so a
@@ -429,6 +444,10 @@ struct ProviderFilterConfig {
     /// The request-path prefixes a peer may call.
     #[serde(default)]
     allowed_path_prefixes: Vec<String>,
+
+    /// Whether to forward the accepted llm-d contract headers to the local backend.
+    #[serde(default)]
+    forward_llm_d_contract_headers: bool,
 }
 
 /// Serves an admitted peer's request to the local backend its stable ID names.
@@ -438,6 +457,9 @@ pub(crate) struct GridProviderFilter {
 
     /// Path prefixes a peer may call.
     allowed_path_prefixes: BTreeSet<String>,
+
+    /// Whether [`CONTRACT_HEADERS`] extends the forwarded-header allowlist.
+    forward_llm_d_contract_headers: bool,
 
     /// The live snapshot.
     snapshot: Arc<ArcSwap<ProviderSnapshot>>,
@@ -463,6 +485,7 @@ impl GridProviderFilter {
         Ok(Box::new(Self {
             allowed_paths: parsed.allowed_paths.into_iter().collect(),
             allowed_path_prefixes: parsed.allowed_path_prefixes.into_iter().collect(),
+            forward_llm_d_contract_headers: parsed.forward_llm_d_contract_headers,
             snapshot,
         }))
     }
@@ -519,9 +542,9 @@ impl HttpFilter for GridProviderFilter {
             return Ok(refuse("malformed", 400));
         };
         let Some(Served { cluster, dialed }) = snapshot.by_id.get(id) else {
-            return Ok(refuse("candidate", 503));
+            return Ok(refuse(UNSERVED_CANDIDATE, 503));
         };
-        forward_only_allowed(ctx);
+        forward_only_allowed(ctx, self.forward_llm_d_contract_headers);
         // A credentialed backend gets the dial's own token, never anything a peer sent.
         if let Some(token) = dialed.credential() {
             ctx.request_headers_to_set
@@ -543,12 +566,21 @@ impl HttpFilter for GridProviderFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let (answered, reached) = (ctx.response_header.is_some(), ctx.upstream_reached);
+        let status = ctx.response_header.as_deref().map(|response| response.status);
+        let reached = ctx.upstream_reached;
         if let Some(dialed) = ctx
             .get_filter_state_mut::<ProviderState>()
             .and_then(|state| state.dialed.take())
         {
-            dialed.settle(answered, reached);
+            dialed.settle(status, reached);
+        }
+        // Only this gateway says why it refused, so a backend's copy goes. This hook also runs on
+        // the gateway's own refusal, which never reached a backend and keeps its reason.
+        if reached
+            && let Some(response) = ctx.response_header.as_mut()
+            && response.headers.remove(REFUSAL_HEADER).is_some()
+        {
+            ctx.response_headers_modified = true;
         }
         Ok(FilterAction::Continue)
     }
@@ -615,14 +647,18 @@ fn reread(builder: &mut Builder, path: &Path) {
     }
 }
 
-/// Drop every request header but [`FORWARDED_HEADERS`], and the caller's credential query
-/// parameters: a backend authorizes nothing a peer sends.
-fn forward_only_allowed(ctx: &mut HttpFilterContext<'_>) {
+/// Drop every request header except the forwarded headers, and the caller's credential query
+/// parameters: a backend authorizes nothing a peer sends. `contract_headers` opts only the
+/// accepted llm-d contract headers into the base allowlist.
+fn forward_only_allowed(ctx: &mut HttpFilterContext<'_>, contract_headers: bool) {
     let dropped: Vec<http::header::HeaderName> = ctx
         .request
         .headers
         .keys()
-        .filter(|name| !FORWARDED_HEADERS.contains(&name.as_str()))
+        .filter(|name| {
+            !(FORWARDED_HEADERS.contains(&name.as_str())
+                || contract_headers && CONTRACT_HEADERS.contains(&name.as_str()))
+        })
         .cloned()
         .collect();
     ctx.request_headers_to_remove.extend(dropped);
@@ -636,7 +672,7 @@ fn forward_only_allowed(ctx: &mut HttpFilterContext<'_>) {
     }
 }
 
-/// A refusal with `status`, counted by `reason`; a 503 carries Retry-After.
+/// A refusal with `status`, counted by `reason`; a 503 carries Retry-After and its reason.
 fn refuse(reason: &'static str, status: u16) -> FilterAction {
     metrics::counter!("grid_provider_requests_total", "result" => reason).increment(1);
     let mut response = TerminalResponse::new(status);
@@ -646,6 +682,7 @@ fn refuse(reason: &'static str, status: u16) -> FilterAction {
             http::header::RETRY_AFTER,
             http::HeaderValue::from_static(RETRY_AFTER_SECS),
         );
+        headers.insert(REFUSAL_HEADER, http::HeaderValue::from_static(reason));
         response = response.with_headers(headers);
     }
     FilterAction::TerminalResponse(Box::new(response))
@@ -912,6 +949,14 @@ mod tests {
                         status == 503,
                         "{what}: only an unserved candidate says when to retry"
                     );
+                    assert_eq!(
+                        response
+                            .headers
+                            .get(REFUSAL_HEADER)
+                            .and_then(|reason| reason.to_str().ok()),
+                        (status == 503).then_some(UNSERVED_CANDIDATE),
+                        "{what}: only an unserved candidate says so"
+                    );
                 },
                 FilterAction::Continue => {
                     assert_eq!(status, 0, "{what} must be refused");
@@ -943,6 +988,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_backend_cannot_speak_this_gateways_refusal() -> Result<(), FilterError> {
+        let filter = filter_over(&minimal());
+        let mut request = request(http::Method::POST, "/v1/chat/completions");
+        request.headers.insert(
+            http::header::HeaderName::from_static(CANDIDATE_HEADER),
+            http::HeaderValue::from_static("ccac628c"),
+        );
+        let mut head = praxis_filter::Response {
+            headers: http::HeaderMap::new(),
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
+        };
+        head.headers
+            .insert(REFUSAL_HEADER, http::HeaderValue::from_static(UNSERVED_CANDIDATE));
+        let mut ctx = context(&request);
+        ctx.peer_identity = Some(peer("site-b"));
+        assert!(
+            matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue),
+            "served"
+        );
+        ctx.upstream_reached = true;
+        ctx.response_header = Some(&mut head);
+        drop(filter.on_response(&mut ctx).await?);
+        assert!(ctx.response_headers_modified, "the backend's copy is removed");
+        assert!(
+            !head.headers.contains_key(REFUSAL_HEADER),
+            "a backend's 503 reaches the consumer as backpressure, not as a refusal"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_gateways_own_refusal_keeps_its_reason_through_the_response_hook() -> Result<(), FilterError> {
+        let filter = filter_over(&minimal());
+        let mut request = request(http::Method::POST, "/v1/chat/completions");
+        request.headers.insert(
+            http::header::HeaderName::from_static(CANDIDATE_HEADER),
+            http::HeaderValue::from_static("0badf00d"),
+        );
+        let mut ctx = context(&request);
+        ctx.peer_identity = Some(peer("site-b"));
+        let FilterAction::TerminalResponse(response) = filter.on_request(&mut ctx).await? else {
+            panic!("an unserved candidate is refused");
+        };
+        // Praxis runs the response hooks on a terminal response too, with no upstream reached.
+        let mut head = praxis_filter::Response {
+            headers: response.headers.clone(),
+            status: http::StatusCode::from_u16(response.status).expect("a status"),
+        };
+        ctx.response_header = Some(&mut head);
+        drop(filter.on_response(&mut ctx).await?);
+        assert_eq!(
+            head.headers.get(REFUSAL_HEADER).and_then(|reason| reason.to_str().ok()),
+            Some(UNSERVED_CANDIDATE),
+            "the consumer must read why it was refused"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backend_answering_server_errors_takes_its_dial_down() -> Result<(), FilterError> {
+        let filter = filter_over(&minimal());
+        let mut request = request(http::Method::POST, "/v1/chat/completions");
+        request.headers.insert(
+            http::header::HeaderName::from_static(CANDIDATE_HEADER),
+            http::HeaderValue::from_static("ccac628c"),
+        );
+        let health = Arc::clone(filter.snapshot.load().by_id["ccac628c"].dialed.health());
+        for sent in 1..=50 {
+            assert!(!health.down(), "up before answer {sent}");
+            let mut head = praxis_filter::Response {
+                headers: http::HeaderMap::new(),
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let mut ctx = context(&request);
+            ctx.peer_identity = Some(peer("site-b"));
+            assert!(
+                matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue),
+                "served"
+            );
+            ctx.upstream_reached = true;
+            ctx.response_header = Some(&mut head);
+            drop(filter.on_response(&mut ctx).await?);
+            if health.down() {
+                return Ok(());
+            }
+        }
+        panic!("fifty answers of 500 left the backend's dial up");
+    }
+
+    #[tokio::test]
     async fn a_served_request_carries_only_the_allowed_headers() -> Result<(), FilterError> {
         let filter = filter_over(&minimal());
         let mut request = request(
@@ -960,6 +1095,9 @@ mod tests {
             ("x-ai-routing-request-id", "req-1"),
             ("content-type", "application/json"),
             ("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+            ("x-llm-d-inference-priority-class", "spoofed"),
+            ("x-llm-d-inference-fairness-id", "spoofed"),
+            ("x-gateway-inference-fairness-id", "spoofed"),
         ] {
             request.headers.insert(
                 http::header::HeaderName::from_static(name),
@@ -997,6 +1135,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opted_in_contract_headers_are_forwarded_unchanged() -> Result<(), FilterError> {
+        let filter = filter_with_contract_headers(&minimal(), true);
+        let mut request = request(http::Method::POST, "/v1/chat/completions?api_key=s3cret&stream=true");
+        let values = ["priority-class", "tenant-a", "tenant-a,legacy"];
+        for (name, value) in CONTRACT_HEADERS.iter().zip(values) {
+            let parsed: http::HeaderName = name.to_uppercase().parse().expect("header name");
+            request.headers.insert(parsed, http::HeaderValue::from_static(value));
+        }
+        for (name, value) in [
+            ("authorization", "Bearer caller"),
+            ("cookie", "session=1"),
+            ("x-model", "llama"),
+            (CANDIDATE_HEADER, "ccac628c"),
+            ("x-ai-routing-revision", "7"),
+            ("x-custom-peer-header", "value"),
+        ] {
+            request.headers.insert(
+                http::header::HeaderName::from_static(name),
+                http::HeaderValue::from_static(value),
+            );
+        }
+        let mut ctx = context(&request);
+        ctx.peer_identity = Some(peer("site-b"));
+        assert!(
+            matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue),
+            "served"
+        );
+        let removed: BTreeSet<&str> = ctx
+            .request_headers_to_remove
+            .iter()
+            .map(http::header::HeaderName::as_str)
+            .collect();
+        for (name, value) in CONTRACT_HEADERS.iter().zip(values) {
+            assert!(
+                !removed.contains(name),
+                "{name}: the opted-in contract header is forwarded"
+            );
+            assert_eq!(
+                request.headers.get(*name).map(http::HeaderValue::as_bytes),
+                Some(value.as_bytes()),
+                "{name}: the value is neither rewritten nor joined"
+            );
+            assert_eq!(
+                request.headers.get_all(*name).iter().count(),
+                1,
+                "{name}: the value is neither added to nor coalesced"
+            );
+            assert!(
+                ctx.request_headers_to_set.iter().all(|(set, _)| set.as_str() != *name),
+                "{name}: Grid adds no replacement value"
+            );
+        }
+        assert!(
+            removed.contains("authorization")
+                && removed.contains("cookie")
+                && removed.contains("x-model")
+                && removed.contains(CANDIDATE_HEADER)
+                && removed.contains("x-ai-routing-revision")
+                && removed.contains("x-custom-peer-header"),
+            "credentials, model identity, and Grid context remain stripped"
+        );
+        assert_eq!(
+            ctx.rewritten_path.as_deref(),
+            Some("/v1/chat/completions?stream=true"),
+            "credential query parameters are stripped"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_credentialed_backend_gets_the_dials_token_not_the_peers() -> Result<(), FilterError> {
         let base = std::env::temp_dir().join(format!("provider-token-{}", std::process::id()));
         std::fs::create_dir_all(base.join("model-token")).expect("token dir");
@@ -1017,6 +1225,7 @@ mod tests {
         let filter = GridProviderFilter {
             allowed_paths: BTreeSet::from(["/v1/chat/completions".to_owned()]),
             allowed_path_prefixes: BTreeSet::new(),
+            forward_llm_d_contract_headers: false,
             snapshot: Arc::clone(&builder.snapshot),
         };
         let mut request = request(http::Method::POST, "/v1/chat/completions");
@@ -1171,6 +1380,10 @@ mod tests {
     }
 
     fn filter_over(config: &ProviderConfig) -> GridProviderFilter {
+        filter_with_contract_headers(config, false)
+    }
+
+    fn filter_with_contract_headers(config: &ProviderConfig, enabled: bool) -> GridProviderFilter {
         let mut builder = builder(loopback());
         builder.tick(Some(text(config).into_bytes()));
         GridProviderFilter {
@@ -1180,6 +1393,7 @@ mod tests {
                 "/v1/models".to_owned(),
             ]),
             allowed_path_prefixes: BTreeSet::from(["/v1/conversations/".to_owned()]),
+            forward_llm_d_contract_headers: enabled,
             snapshot: Arc::clone(&builder.snapshot),
         }
     }

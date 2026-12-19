@@ -107,6 +107,16 @@ mod tests {
             Some(503),
             "a stable ID this site does not serve has no upstream"
         );
+        let refusal = gateway.head(&ca, &west, ELSEWHERE).expect("answered");
+        assert!(
+            refusal.contains("x-grid-refusal: candidate"),
+            "the consumer must read why it was refused:\n{refusal}"
+        );
+        let answer = gateway.head(&ca, &west, SERVED).expect("answered");
+        assert!(
+            answer.starts_with("http/1.1 200") && !answer.contains("x-grid-refusal"),
+            "a backend cannot speak this gateway's refusal:\n{answer}"
+        );
         let served = backend.heads();
         let head = served
             .last()
@@ -277,6 +287,95 @@ mod tests {
     }
 
     #[test]
+    fn contract_headers_reach_the_backend_only_when_the_provider_opts_in() {
+        let work = fresh_work("provider-contract-headers");
+        let ca = generate_ca("grid-ca").expect("ca");
+        let tls = write_identity(&work, &ca, "site-a");
+        let west = generate_site_cert(&ca, "site-b").expect("west");
+        let backend = Backend::start();
+        let mut mount = Mount::new(work.join("serving"));
+        mount.write(&[("provider.json", provider_file(&["site-b"], &backend).as_bytes())]);
+        let contract_headers = [
+            ("X-LLM-D-Inference-Priority-Class", "priority-class"),
+            ("X-LLM-D-Inference-Fairness-Id", "tenant-a"),
+            ("X-Gateway-Inference-Fairness-Id", "tenant-a,legacy"),
+        ];
+
+        let mut default_gateway = Gateway::start(&work, &tls, &provider_config(&work, &tls), Some(&mount), &[]);
+        eventually("the default provider serves", || {
+            default_gateway.chat_with_headers(&ca, &west, SERVED, &contract_headers) == Some(200)
+        });
+        let default_head = backend
+            .heads()
+            .last()
+            .expect("the default request reached the backend")
+            .to_ascii_lowercase();
+        for (name, _) in contract_headers {
+            assert_eq!(
+                header_values(&default_head, name),
+                Vec::<String>::new(),
+                "{name} stays stripped by default: {default_head}"
+            );
+        }
+        assert!(
+            !default_head.contains("authorization:"),
+            "credentials stay stripped: {default_head}"
+        );
+        assert!(
+            !default_head.contains("x-peer-extra:"),
+            "unknown headers stay stripped: {default_head}"
+        );
+        assert!(
+            !default_head.contains("api_key=") && !default_head.contains("token="),
+            "queries stay stripped: {default_head}"
+        );
+        default_gateway.assert_running();
+        drop(default_gateway);
+
+        let mut opted_in_gateway = Gateway::start(
+            &work,
+            &tls,
+            &provider_config_with_contract_headers(&work, &tls),
+            Some(&mount),
+            &[],
+        );
+        eventually("the opted-in provider serves", || {
+            opted_in_gateway.chat_with_headers(&ca, &west, SERVED, &contract_headers) == Some(200)
+        });
+        let opted_in_head = backend
+            .heads()
+            .last()
+            .expect("the opted-in request reached the backend")
+            .to_ascii_lowercase();
+        for (name, value) in contract_headers {
+            assert_eq!(
+                header_values(&opted_in_head, name),
+                vec![value.to_owned()],
+                "{name} reaches the backend unchanged: {opted_in_head}"
+            );
+        }
+        assert!(
+            !opted_in_head.contains("authorization:"),
+            "credentials stay stripped: {opted_in_head}"
+        );
+        assert!(
+            !opted_in_head.contains("cookie:"),
+            "cookies stay stripped: {opted_in_head}"
+        );
+        assert!(
+            !opted_in_head.contains("x-peer-extra:"),
+            "unknown headers stay stripped: {opted_in_head}"
+        );
+        assert!(
+            !opted_in_head.contains("api_key=") && !opted_in_head.contains("token="),
+            "queries stay stripped: {opted_in_head}"
+        );
+        opted_in_gateway.assert_running();
+        drop(opted_in_gateway);
+        let _cleaned = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn the_chart_render_serves_admitted_peers_only() {
         let work = fresh_work("provider-chart");
         let ca = generate_ca("grid-ca").expect("ca");
@@ -326,6 +425,14 @@ mod tests {
         let tls = tls.display();
         format!(
             "insecure_options:\n  allow_private_endpoints: true\nadmin:\n  metrics_address: \"127.0.0.1:{admin}\"\nlisteners:\n  - name: gateway\n    address: \"127.0.0.1:{listen}\"\n    tls:\n      certificates:\n        - cert_path: \"{tls}/tls.crt\"\n          key_path: \"{tls}/tls.key\"\n      client_ca:\n        ca_path: \"{tls}/ca.crt\"\n      client_cert_mode: require_named\n    filter_chains: [main]\nfilter_chains:\n  - name: main\n    filters:\n      - filter: grid_provider\n        allowed_paths: [/v1/chat/completions, /v1/models]\n"
+        )
+    }
+
+    /// [`provider_config`] with contract-header forwarding enabled.
+    fn provider_config_with_contract_headers(work: &Path, tls: &Path) -> String {
+        provider_config(work, tls).replace(
+            "      - filter: grid_provider\n        allowed_paths: [/v1/chat/completions, /v1/models]\n",
+            "      - filter: grid_provider\n        allowed_paths: [/v1/chat/completions, /v1/models]\n        forward_llm_d_contract_headers: true\n",
         )
     }
 
@@ -467,7 +574,9 @@ mod tests {
                         while let Ok((head, _body)) = read_request(&mut stream) {
                             seen.lock().expect("heads").push(head);
                             if stream
-                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nX-Grid-Refusal: candidate\r\nContent-Length: 2\r\n\r\nok",
+                                )
                                 .is_err()
                             {
                                 return;
@@ -558,6 +667,24 @@ mod tests {
             Client::connect(ca, leaf, self.listen).ok()?.chat(candidate)
         }
 
+        /// A chat request carrying `headers`, or `None` when the connection is refused or cut.
+        fn chat_with_headers(
+            &self,
+            ca: &CaCert,
+            leaf: &SiteCertOutput,
+            candidate: &str,
+            headers: &[(&str, &str)],
+        ) -> Option<u16> {
+            Client::connect(ca, leaf, self.listen)
+                .ok()?
+                .chat_with_headers(candidate, headers)
+        }
+
+        /// The lowercased response head of [`Self::chat`].
+        fn head(&self, ca: &CaCert, leaf: &SiteCertOutput, candidate: &str) -> Option<String> {
+            Client::connect(ca, leaf, self.listen).ok()?.exchange(candidate)
+        }
+
         fn lines(&self, needle: &str) -> usize {
             self.output
                 .lock()
@@ -617,9 +744,32 @@ mod tests {
         /// One chat request carrying every credential a caller might send, the status, or
         /// `None` when the connection is refused or cut.
         fn chat(&mut self, candidate: &str) -> Option<u16> {
+            self.exchange(candidate)?.split_whitespace().nth(1)?.parse().ok()
+        }
+
+        /// [`Self::chat`] with extra request headers.
+        fn chat_with_headers(&mut self, candidate: &str, headers: &[(&str, &str)]) -> Option<u16> {
+            self.exchange_with_headers(candidate, headers)?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        }
+
+        /// [`Self::chat`], returning the lowercased response head.
+        fn exchange(&mut self, candidate: &str) -> Option<String> {
+            self.exchange_with_headers(candidate, &[])
+        }
+
+        /// [`Self::exchange`] with extra request headers.
+        fn exchange_with_headers(&mut self, candidate: &str, headers: &[(&str, &str)]) -> Option<String> {
             let body = r#"{"model":"llama"}"#;
+            let extra_headers = headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect::<String>();
             let request = format!(
-                "POST /v1/chat/completions?api_key=s3cret&stream=true&token=t HTTP/1.1\r\nHost: site-a.grid.internal\r\nAuthorization: Bearer caller\r\nProxy-Authorization: Basic x\r\nCookie: session=1\r\nX-Api-Key: k\r\nX-Goog-Api-Key: g\r\nx-ai-routing-candidate: {candidate}\r\nx-ai-routing-revision: 7\r\nx-ai-routing-request-id: req-1\r\nX-Peer-Extra: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /v1/chat/completions?api_key=s3cret&stream=true&token=t HTTP/1.1\r\nHost: site-a.grid.internal\r\nAuthorization: Bearer caller\r\nProxy-Authorization: Basic x\r\nCookie: session=1\r\nX-Api-Key: k\r\nX-Goog-Api-Key: g\r\nx-ai-routing-candidate: {candidate}\r\nx-ai-routing-revision: 7\r\nx-ai-routing-request-id: req-1\r\nX-Peer-Extra: 1\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             self.stream.write_all(request.as_bytes()).ok()?;
@@ -639,7 +789,15 @@ mod tests {
                 .unwrap_or(0);
             let mut rest = vec![0_u8; length];
             self.stream.read_exact(&mut rest).ok()?;
-            head.split_whitespace().nth(1)?.parse().ok()
+            Some(head)
         }
+    }
+
+    /// The values sent for every occurrence of header `name` in a lowercased request head.
+    fn header_values(head: &str, name: &str) -> Vec<String> {
+        let name = name.to_ascii_lowercase();
+        head.lines()
+            .filter_map(|line| Some(line.strip_prefix(name.as_str())?.strip_prefix(':')?.trim().to_owned()))
+            .collect()
     }
 }

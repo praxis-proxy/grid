@@ -537,6 +537,7 @@ impl GridSiteRouteFilter {
             state.responses = tags_state;
             state.served = Some((Arc::clone(&candidate.site), Arc::clone(&candidate.cluster)));
             state.dialed = InFlight::of(candidate, false);
+            state.hop = provider_hop(candidate, snapshot);
             if let Some(keys) = keys {
                 self.affinity.index.record(&keys, &candidate.cluster);
                 state.recorded = Some((keys, Arc::clone(&candidate.cluster)));
@@ -715,6 +716,7 @@ impl GridSiteRouteFilter {
             state.responses = true;
             state.served = Some((Arc::clone(&candidate.site), Arc::clone(&candidate.cluster)));
             state.dialed = InFlight::of(candidate, probe);
+            state.hop = provider_hop(candidate, snapshot);
         });
         select_upstream(ctx, candidate);
         write_provider_context(ctx, candidate, snapshot)?;
@@ -750,12 +752,30 @@ impl GridSiteRouteFilter {
                 .get(http::header::CONTENT_ENCODING)
                 .is_none_or(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
         });
-        let (answered, reached) = (head.is_some(), ctx.upstream_reached);
+        let (status, reached) = (head.map(|response| response.status), ctx.upstream_reached);
+        // A provider gateway that does not serve the candidate says so, apart from asking to wait.
+        let refused = head.is_some_and(|response| {
+            response.status == http::StatusCode::SERVICE_UNAVAILABLE
+                && response
+                    .headers
+                    .get(crate::provider::REFUSAL_HEADER)
+                    .is_some_and(|reason| reason.as_bytes() == crate::provider::UNSERVED_CANDIDATE.as_bytes())
+        });
         let Some(state) = ctx.get_filter_state_mut::<RouteState>() else {
             return Ok(());
         };
+        // Only a provider gateway is believed, and only about the candidate it was asked for.
+        if let Some((cluster, candidate)) = state.hop.take().filter(|_| refused)
+            && self.health.refuse(&cluster, &candidate)
+        {
+            tracing::warn!(
+                cluster = %cluster,
+                candidate = %candidate,
+                "grid_site_route: the site does not serve this candidate; ordering it last for a cooldown"
+            );
+        }
         if let Some(dialed) = state.dialed.take() {
-            dialed.settle(answered, reached);
+            dialed.settle(status, reached);
         }
         // Keep the selected route after releasing the mutable borrow of filter state in `ctx`.
         let served = state.served.clone();
@@ -789,7 +809,7 @@ fn select_upstream(ctx: &mut HttpFilterContext<'_>, candidate: &RouteCandidate) 
     }
 }
 
-/// Whether a dialed request reached a working site: `None` when the dial never owned the outcome.
+/// Whether a dialed request's connect worked: `None` when the dial never owned the outcome.
 ///
 /// Any response head proves the connect and handshake. Praxis 0.7.5 hands a filter no error
 /// kind, so a missing head counts only while it could still be a connect, DNS, TLS or
@@ -803,6 +823,25 @@ fn dial_outcome(answered: bool, reached: bool, elapsed: Duration, budget: Durati
         return Some(true);
     }
     (elapsed <= budget).then_some(false)
+}
+
+/// `candidate`'s cluster and stable ID when the request reaches it through a provider gateway,
+/// over a dial or a declared cluster.
+fn provider_hop(candidate: &RouteCandidate, snapshot: &RouteSnapshot) -> Option<(Arc<str>, Arc<str>)> {
+    snapshot
+        .provider_hop_clusters
+        .contains(candidate.cluster.as_ref())
+        .then(|| (Arc::clone(&candidate.cluster), Arc::clone(&candidate.stable_id)))
+}
+
+/// Whether an answer of `status` says the site itself is failing. A 503 or 504 is how a loaded
+/// site says wait, and counting those would push every site out in turn under load.
+fn site_failure(status: http::StatusCode) -> bool {
+    status.is_server_error()
+        && !matches!(
+            status,
+            http::StatusCode::SERVICE_UNAVAILABLE | http::StatusCode::GATEWAY_TIMEOUT
+        )
 }
 
 /// A request sent over a dial, whose outcome its response records.
@@ -834,11 +873,24 @@ impl InFlight {
         }
     }
 
-    /// Record the request's outcome, `answered` with a head after `reached` the upstream, and
-    /// hand back the probe it holds.
-    pub(crate) fn settle(self, answered: bool, reached: bool) {
-        if let Some(working) = dial_outcome(answered, reached, self.sent.elapsed(), self.budget) {
-            self.state.record(working, crate::health::monotonic_ms());
+    /// Record the request's outcome, answered with a head of `status` after `reached` the
+    /// upstream, and hand back the probe it holds.
+    pub(crate) fn settle(self, status: Option<http::StatusCode>, reached: bool) {
+        // Only the probe may bring a down dial back. The dial decides that from who is asking,
+        // not from a reading of its state taken here, which a concurrent demotion would outdate.
+        let now_ms = crate::health::monotonic_ms();
+        match (
+            dial_outcome(status.is_some(), reached, self.sent.elapsed(), self.budget),
+            status,
+        ) {
+            (Some(true), Some(status)) if !self.probe => self.state.observed(site_failure(status), now_ms),
+            // A down site that now says wait has not shown it can serve.
+            (Some(true), Some(status)) if site_failure(status) || !status.is_server_error() => {
+                self.state.answered(site_failure(status), now_ms);
+            },
+            (Some(false), _) if self.probe || !self.state.down() => self.state.record(false, now_ms),
+            (Some(false), _) => self.state.count_failure(),
+            _ => {},
         }
         if self.probe {
             self.state.release_probe();
@@ -1111,6 +1163,8 @@ struct RouteState {
     tagger: Option<Tagger>,
     /// The health of the dial the request was sent over, recorded once its outcome is known.
     dialed: Option<InFlight>,
+    /// The cluster and stable ID a provider gateway was asked for, `None` on any other route.
+    hop: Option<(Arc<str>, Arc<str>)>,
 }
 
 /// Run `change` on this request's state, created on first use.
@@ -1418,7 +1472,7 @@ impl Narrow for Sticky<'_> {
     }
 }
 
-/// Most sites with room one request weighs. Past it, the rest wait for a later snapshot order.
+/// Maximum number of eligible sites weighed for one request.
 const MAX_SITES: usize = 64;
 
 /// Bounds of either site's share when two sites with room are picked between.
@@ -1427,7 +1481,7 @@ const TWO_SITE_SHARE: (f64, f64) = (0.1, 0.9);
 /// A candidate with its decision counters.
 type Site<'snap> = (&'snap RouteCandidate, &'snap SiteDecisions, f64);
 
-/// Up to [`MAX_SITES`] sites, the first `len` filled.
+/// Up to [`MAX_SITES`] candidates that pass the filters before selection.
 struct Sites<'snap> {
     /// The sites, filled from the front.
     slots: [Option<Site<'snap>>; MAX_SITES],
@@ -1436,7 +1490,7 @@ struct Sites<'snap> {
 }
 
 impl<'snap> Sites<'snap> {
-    /// The first [`MAX_SITES`] of `sites`, warning once when more are offered.
+    /// The first [`MAX_SITES`] of `sites`, warning once when more pass its filters.
     fn gather(sites: impl Iterator<Item = Site<'snap>>) -> Self {
         let mut gathered = Self {
             slots: [None; MAX_SITES],
@@ -1494,27 +1548,38 @@ pub(crate) fn select_spread<'snap>(
     let matches = matches.filter(move |(candidate, ..)| candidate.selection_group == selection_group);
     let (front, front_score, front_decisions) = matches.clone().next()?;
     let site = |(candidate, score, decisions): Scored<'snap>| (candidate, decisions, score);
-    let healthy = Sites::gather(matches.filter(|(_, score, _)| !score.is_nan()).map(site));
-    if healthy.len == 0 {
+    let healthy = matches.clone().filter(|(_, score, _)| !score.is_nan());
+    let (healthy_count, live_count, live_unmeasured_remote) = healthy.clone().fold(
+        (0_usize, 0_usize, true),
+        |(healthy_count, live_count, live_unmeasured_remote), (candidate, ..)| {
+            if candidate.silent {
+                (healthy_count.saturating_add(1), live_count, live_unmeasured_remote)
+            } else {
+                (
+                    healthy_count.saturating_add(1),
+                    live_count.saturating_add(1),
+                    live_unmeasured_remote && !candidate.publishes_load && *candidate.site != *snapshot.local_site,
+                )
+            }
+        },
+    );
+    if healthy_count == 0 {
         // Demotion scores a candidate NaN: every healthy site is gone, so try the front one.
         return Some(Pick::new((front, front_decisions, front_score), true));
     }
     // A silent site takes nothing while a live one can; when all are silent they take it, and the
     // pick counts as a fallback. So does a pick of a peer that publishes no load while every site
     // that does is silent: from here it cannot be told from one that cannot be scraped.
-    let live = Sites::gather(healthy.iter().filter(|(candidate, ..)| !candidate.silent));
-    let all_silent = live.len == 0
-        || (live.len < healthy.len
-            && live
-                .iter()
-                .all(|(candidate, ..)| !candidate.publishes_load && *candidate.site != *snapshot.local_site));
-    let healthy = if live.len > 0 { live } else { healthy };
+    let all_silent = live_count == 0 || (live_count < healthy_count && live_unmeasured_remote);
+    let sites = healthy
+        .map(site)
+        .filter(move |(candidate, ..)| live_count == 0 || !candidate.silent);
     let room = Sites::gather(
-        healthy
-            .iter()
+        sites
+            .clone()
             .filter(|(candidate, ..)| has_room(candidate) && candidate.backlog != Some(true)),
     );
-    let eligible = if room.len > 0 { room } else { overflow(&healthy) };
+    let eligible = if room.len > 0 { room } else { overflow(sites) };
     let spread = eligible.iter().all(|(candidate, ..)| has_room(candidate));
     let kept = narrowed(&eligible, narrow);
     let pressure_known = kept.iter().all(|(candidate, ..)| candidate.rho.is_some());
@@ -1528,15 +1593,15 @@ pub(crate) fn select_spread<'snap>(
 }
 
 /// Keep queued but unsaturated sites ahead of saturated sites, then retain the not-full fallback.
-fn overflow<'snap>(healthy: &Sites<'snap>) -> Sites<'snap> {
-    let available = Sites::gather(healthy.iter().filter(|(candidate, ..)| has_room(candidate)));
+fn overflow<'snap>(healthy: impl Iterator<Item = Site<'snap>> + Clone) -> Sites<'snap> {
+    let available = Sites::gather(healthy.clone().filter(|(candidate, ..)| has_room(candidate)));
     if available.len > 0 {
         return available;
     }
     // A candidate whose site publishes no load is never the overflow an unmeasured site takes.
     let open = Sites::gather(
         healthy
-            .iter()
+            .clone()
             .filter(|(candidate, ..)| candidate.full != Some(true) && candidate.publishes_load),
     );
     if open.len > 0 {
@@ -1544,11 +1609,11 @@ fn overflow<'snap>(healthy: &Sites<'snap>) -> Sites<'snap> {
     }
     // A full site may publish held work but no queue, tying a no-load site's unmeasured score, so
     // the last resort keeps to the sites that publish load while any remain.
-    let publishing = Sites::gather(healthy.iter().filter(|(candidate, ..)| candidate.publishes_load));
+    let publishing = Sites::gather(healthy.clone().filter(|(candidate, ..)| candidate.publishes_load));
     if publishing.len > 0 {
         publishing
     } else {
-        Sites::gather(healthy.iter())
+        Sites::gather(healthy)
     }
 }
 
@@ -1655,12 +1720,18 @@ fn between_two<'snap>(first: Site<'snap>, second: Site<'snap>, turn: usize, unpu
     if unit(turn, SALTS.0) < share { first } else { second }
 }
 
-/// Two distinct picks from `sites` by capacity, taking the lower rho; exact ties go to the first.
+/// Two distinct picks from `sites` by capacity; the request moves to the second only in
+/// proportion to the extra headroom it has, so a tie never moves.
+///
+/// Taking the lighter outright sends every request to the same site until the next sample.
 fn two_choices<'snap>(sites: &Sites<'snap>, turn: usize, unpublished: f64) -> Option<Site<'snap>> {
     let capacity = |candidate: &RouteCandidate| candidate.capacity.unwrap_or(unpublished) * f64::from(candidate.weight);
     let first = weighted(sites, unit(turn, SALTS.0), None, capacity)?;
     let second = weighted(sites, unit(turn, SALTS.1), Some(first.0), capacity).unwrap_or(first);
-    Some(if second.0.rho < first.0.rho { second } else { first })
+    let headroom = |candidate: &RouteCandidate| (1.0 - candidate.rho.unwrap_or(0.0)).max(0.0);
+    let (kept, other) = (headroom(first.0), headroom(second.0));
+    let moved = if other > kept { 1.0 - kept / other } else { 0.0 };
+    Some(if unit(turn, SALTS.2) < moved { second } else { first })
 }
 
 /// The site `point` (in 0..1) lands on when `sites` are weighted by `weight`, skipping `skip`.
@@ -1687,8 +1758,8 @@ fn weighted<'snap>(
     last
 }
 
-/// Salts that make a request's two picks independent.
-const SALTS: (u64, u64) = (0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F);
+/// Salts that make a request's two picks, and the move between them, independent.
+const SALTS: (u64, u64, u64) = (0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9);
 
 /// A uniform value in [0, 1) from `turn` and `salt`, mixed so consecutive turns do not correlate.
 fn unit(turn: usize, salt: u64) -> f64 {
@@ -1710,13 +1781,13 @@ fn random_seed() -> usize {
     usize::try_from(hashed).unwrap_or_else(|_| usize::try_from(hashed >> 32).unwrap_or(0))
 }
 
-/// Log once that a model has more sites than one request weighs.
+/// Log once when a selection tier exceeds the fixed request window.
 fn warn_past_max_sites() {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         tracing::warn!(
             max = MAX_SITES,
-            "grid_site_route: more sites than one request weighs; the rest wait for a later order"
+            "grid_site_route: more eligible sites than one request weighs; later candidates are skipped"
         );
     });
 }
@@ -1894,6 +1965,102 @@ pub(crate) mod tests {
 
     const OPEN: AdmissionState = AdmissionState::NewAndExisting;
 
+    /// A `llama` snapshot with room only at the listed positions.
+    fn selection_window_snapshot(count: usize, room: &[usize]) -> RouteSnapshot {
+        let mut candidates = Vec::with_capacity(count);
+        for index in 0..count {
+            let site = format!("site-{index}");
+            let cluster = format!("pool-{index}");
+            let mut candidate = one("llama", &site, &cluster, OPEN)
+                .pop()
+                .unwrap_or_else(|| std::process::abort());
+            let has_room = room.contains(&index);
+            candidate.rho = Some(if has_room { 0.5 } else { 1.0 });
+            candidate.backlog = Some(!has_room);
+            candidate.full = Some(!has_room);
+            candidates.push(candidate);
+        }
+        RouteSnapshot::from_static(candidates, Arc::from("hub"))
+    }
+
+    /// A production-ranked snapshot with 64 full candidates before one candidate with room.
+    fn full_sites_before_room_snapshot() -> RouteSnapshot {
+        let store = grid_signals::LoadStore::new(Duration::from_secs(60));
+        let mut candidates = Vec::with_capacity(65);
+        for index in 0..65 {
+            let site = format!("site-{index}");
+            let cluster = format!("pool-{index}");
+            candidates.extend(one("llama", &site, &cluster, OPEN));
+            publish_running(&store, &site, &cluster, 100.0, 1_000);
+        }
+        let availability = AvailabilitySettings {
+            smoothing: 1.0,
+            ceiling_floor: 1.0,
+            full_after_ms: 0,
+            room_after_ms: 0,
+            ..AvailabilitySettings::default()
+        };
+        let mut learned = Learned::default();
+        let mut inputs = Inputs {
+            signals: &store,
+            now_ms: 1_000,
+            window_ms: 1_500,
+            horizon_ms: 1_500,
+            availability: &availability,
+            learned: &mut learned,
+        };
+        RouteSnapshot::from_store(candidates.clone(), Arc::from("hub"), &mut inputs);
+        for index in 0..65 {
+            let site = format!("site-{index}");
+            let cluster = format!("pool-{index}");
+            let held = if index < 64 { 10.0 } else { 0.0 };
+            let running = if index < 64 { 100.0 } else { 50.0 };
+            publish_running(&store, &site, &cluster, running, 2_000);
+            if held > 0.0 {
+                let labels = format!(r#"grid_site="{site}",grid_provider="{cluster}""#);
+                store.ingest_at(
+                    &format!("llm_d_epp_flow_control_queue_size{{{labels}}} {held} 2000"),
+                    2_000,
+                    2_000,
+                    &site,
+                );
+            }
+        }
+        inputs.now_ms = 2_000;
+        RouteSnapshot::from_store(candidates.clone(), Arc::from("hub"), &mut inputs);
+        for index in 0..65 {
+            if index < 64 {
+                let site = format!("site-{index}");
+                let cluster = format!("pool-{index}");
+                publish_running(&store, &site, &cluster, 100.0, 4_000);
+                let labels = format!(r#"grid_site="{site}",grid_provider="{cluster}""#);
+                store.ingest_at(
+                    &format!("llm_d_epp_flow_control_queue_size{{{labels}}} 10 4000"),
+                    4_000,
+                    4_000,
+                    &site,
+                );
+            } else {
+                publish_running(&store, "site-64", "pool-64", 50.0, 4_000);
+            }
+        }
+        inputs.now_ms = 4_000;
+        RouteSnapshot::from_store(candidates, Arc::from("hub"), &mut inputs)
+    }
+
+    /// The selected site for `turn` in a `llama` snapshot.
+    fn selected_site(snapshot: &RouteSnapshot, turn: usize, routable: impl Fn(&RouteCandidate) -> bool) -> String {
+        select_spread(
+            snapshot,
+            CapabilityKind::InferenceModel,
+            "llama",
+            turn,
+            routable,
+            &KeepAll,
+        )
+        .map_or_else(|| std::process::abort(), |pick| pick.candidate.site.to_string())
+    }
+
     #[test]
     fn a_conversation_stays_on_the_site_holding_its_prompt() {
         let filter = filter(queued(&[("a", 0.1, OPEN), ("b", 0.0, OPEN)]), steady());
@@ -1905,10 +2072,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn prefix_affinity_distinguishes_backend_clusters_at_the_same_site() {
+        let candidates = one("llama", "local", "provider-a", OPEN)
+            .into_iter()
+            .chain(one("llama", "local", "provider-b", OPEN))
+            .collect();
+        let mut snapshot = RouteSnapshot::from_static(candidates, Arc::from("local"));
+        snapshot.scores = vec![0.0, 0.0];
+        let filter = filter(snapshot, steady());
+        let keys = PrefixKeys::from_keys((0..4).collect());
+        filter.affinity.index.confirm(&keys, &Arc::from("provider-a"));
+
+        let live_snapshot = filter.snapshot.load();
+        let picked = filter
+            .choose(
+                &live_snapshot,
+                "llama",
+                Scope {
+                    keys: Some(&keys),
+                    fence: None,
+                },
+                None,
+            )
+            .expect("a sticky candidate is available");
+
+        assert_eq!(&*picked.candidate.site, "local");
+        assert_eq!(&*picked.candidate.cluster, "provider-a");
+    }
+
+    #[test]
     fn a_much_deeper_queue_gives_way_to_the_lighter_site() {
         // 40 keys save 0.256s of prefill, 0.128 of a queued request at 2s each.
         let filter = filter(queued(&[("a", 1.0, OPEN), ("b", 0.0, OPEN)]), steady());
         assert_eq!(pick_for_a_prompt(&filter).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn zero_queue_cost_keeps_affinity_but_not_excluded_sites() {
+        let settings = AffinitySettings {
+            queued_request_seconds: 0.0,
+            ..steady()
+        };
+        let sticky = filter(queued(&[("a", 1.0, OPEN), ("b", 0.0, OPEN)]), settings.clone());
+        assert_eq!(
+            pick_for_a_prompt(&sticky).as_deref(),
+            Some("a"),
+            "a deeper queue does not reopen the match"
+        );
+        let excluded = filter(
+            queued(&[("a", 1.0, AdmissionState::Excluded), ("b", 0.0, OPEN)]),
+            settings,
+        );
+        assert_eq!(
+            pick_for_a_prompt(&excluded).as_deref(),
+            Some("b"),
+            "affinity cannot restore an excluded site"
+        );
     }
 
     #[test]
@@ -2819,12 +3038,110 @@ pub(crate) mod tests {
         ]);
         let taken = shares(&snapshot, 3_000, &KeepAll);
         assert_eq!(taken.get("d"), None, "rho 1 has no room");
-        let (a, c) = (taken["a"], taken["c"]);
-        assert!(a > c && c > 0, "the lighter site takes more: a {a}, c {c}");
-        assert_eq!(
-            taken.get("b"),
-            None,
-            "two distinct picks never choose the heaviest of three"
+        let (a, b, c) = (taken["a"], taken["b"], taken["c"]);
+        assert!(a > c && c > b, "the lighter site takes more: a {a}, c {c}, b {b}");
+        assert!(b > 0, "the heaviest with room takes the least, not nothing: {b}");
+    }
+
+    /// Idle sites of equal capacity, each given the saturation it reads.
+    fn reading(rhos: &[(&str, f64)]) -> RouteSnapshot {
+        let idle: Vec<_> = rhos.iter().map(|(site, _)| (*site, Some(0.0), Some(10.0))).collect();
+        let mut snapshot = loaded(&idle);
+        for candidate in &mut snapshot.candidates {
+            candidate.rho = rhos
+                .iter()
+                .find(|(site, _)| *site == candidate.site.as_ref())
+                .map(|(_, rho)| *rho);
+        }
+        snapshot
+    }
+
+    #[test]
+    fn a_leftover_saturation_does_not_starve_a_site_among_idle_ones() {
+        for rhos in [
+            [("a", 0.0), ("b", 1e-12), ("c", 0.0)],
+            [("a", 1e-47), ("b", 6e-11), ("c", 8e-11)],
+        ] {
+            let taken = shares(&reading(&rhos), 3_000, &KeepAll);
+            for (site, _) in rhos {
+                assert!(
+                    (800..=1_200).contains(taken.get(site).unwrap_or(&0)),
+                    "{site} takes about a third of {rhos:?}: {taken:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_pick_gains_only_by_the_headroom_it_has_over_the_first() {
+        // Of six equally likely ordered pairs, `a` keeps the two it leads and takes half of the
+        // two where it follows a site with half its headroom: a half in all, not two thirds.
+        let taken = shares(&reading(&[("a", 0.0), ("b", 0.5), ("c", 0.5)]), 3_000, &KeepAll);
+        assert!((1_350..=1_650).contains(&taken["a"]), "a takes about a half: {taken:?}");
+        for site in ["b", "c"] {
+            assert!(
+                (600..=900).contains(&taken[site]),
+                "{site} keeps about a quarter: {taken:?}"
+            );
+        }
+        let near = shares(&reading(&[("a", 0.90), ("b", 0.93), ("c", 0.96)]), 3_000, &KeepAll);
+        assert!(
+            near["a"] > near["b"] && near["b"] > near["c"] && near["c"] > 0,
+            "near the ceiling the lighter takes more and none is shut out: {near:?}"
+        );
+    }
+
+    #[test]
+    fn a_site_that_drained_takes_its_share_again_while_its_estimate_decays() {
+        let store = grid_signals::LoadStore::new(Duration::from_secs(60));
+        let mut candidates = Vec::new();
+        for site in ["a", "b", "c"] {
+            let cluster = format!("pool-{site}");
+            publish_running(&store, site, &cluster, 10.0, 1_000);
+            candidates.extend(one("llama", site, &cluster, AdmissionState::NewAndExisting));
+        }
+        let availability = AvailabilitySettings {
+            ceiling_floor: 1.0,
+            ..AvailabilitySettings::default()
+        };
+        let mut learned = Learned::default();
+        let mut inputs = Inputs {
+            signals: &store,
+            now_ms: 1_000,
+            window_ms: 500,
+            horizon_ms: 500,
+            availability: &availability,
+            learned: &mut learned,
+        };
+        let mut snapshot = RouteSnapshot::from_store(candidates.clone(), Arc::from("hub"), &mut inputs);
+        // Every site teaches the same ceiling. `a` and `c` then idle, while `b` stays full and
+        // drains only for the last twelve samples.
+        for step in 1..=45_i64 {
+            let at = 1_000 + step * 1_000;
+            for site in ["a", "b", "c"] {
+                let held = if site == "b" && step <= 33 { 10.0 } else { 0.0 };
+                publish_running(&store, site, &format!("pool-{site}"), held, at);
+            }
+            inputs.now_ms = at;
+            snapshot = RouteSnapshot::from_store(candidates.clone(), Arc::from("hub"), &mut inputs);
+        }
+        let rho = |site: &str| {
+            snapshot
+                .candidates
+                .iter()
+                .find(|c| c.site.as_ref() == site)
+                .and_then(|c| c.rho)
+        };
+        assert!(rho("a") < Some(1e-6), "the peers read idle: {:?}", rho("a"));
+        assert!(
+            rho("b") > Some(0.01) && rho("b") < Some(0.1),
+            "b still remembers a little of its load: {:?}",
+            rho("b")
+        );
+        let taken = shares(&snapshot, 3_000, &KeepAll);
+        assert!(
+            (800..=1_200).contains(taken.get("b").unwrap_or(&0)),
+            "the drained site is back to about a third: {taken:?}"
         );
     }
 
@@ -2918,6 +3235,161 @@ pub(crate) mod tests {
         let taken = shares(&snapshot, 300, &Only { all: true });
         assert_eq!(taken.get("c"), None, "a full site is never added back");
         assert!(taken.contains_key("a") && taken.contains_key("b"), "{taken:?}");
+    }
+
+    #[test]
+    fn a_room_site_after_the_initial_window_is_selected() {
+        let snapshot = selection_window_snapshot(65, &[64]);
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_production_ranked_snapshot_keeps_a_later_room_site_eligible() {
+        let snapshot = full_sites_before_room_snapshot();
+        assert_eq!(snapshot.candidates.len(), 65);
+        for (index, candidate) in snapshot.candidates.iter().enumerate() {
+            assert_eq!(candidate.site.as_ref(), format!("site-{index}"));
+        }
+        assert!(snapshot.candidates[..64].iter().all(|candidate| {
+            candidate.full == Some(true)
+                && candidate.backlog == Some(true)
+                && candidate.rho.is_some_and(|rho| rho >= 1.0)
+        }));
+        assert!(snapshot.candidates[64].full != Some(true));
+        assert!(
+            snapshot.candidates[64].rho.is_some_and(|rho| rho < 1.0),
+            "last candidate should have room: {:?}",
+            snapshot.candidates[64]
+        );
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn room_candidates_at_the_window_boundaries_are_not_hidden() {
+        for (count, room_position) in [(64, 63), (65, 64), (130, 0), (130, 63), (130, 64), (130, 129)] {
+            let snapshot = selection_window_snapshot(count, &[room_position]);
+            assert_eq!(
+                selected_site(&snapshot, 0, |_| true),
+                format!("site-{room_position}"),
+                "count={count}, room_position={room_position}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_site_excluded_by_admission_or_region_does_not_join_the_window() {
+        let mut existing_only = selection_window_snapshot(65, &[64]);
+        existing_only.candidates[64].admission_state = AdmissionState::ExistingOnly;
+        let after_admission = selected_site(&existing_only, 0, |_| true);
+        assert_ne!(
+            after_admission, "site-64",
+            "ExistingOnly providers cannot enter the new-work room set"
+        );
+
+        let mut region_excluded = selection_window_snapshot(65, &[64]);
+        region_excluded.candidates[64].sovereignty_zone = Some(Arc::from("outside"));
+        let after_region = selected_site(&region_excluded, 0, |candidate| {
+            candidate.sovereignty_zone.as_deref() != Some("outside")
+        });
+        assert_ne!(after_region, "site-64", "regional policy is applied before the window");
+    }
+
+    #[test]
+    fn a_later_selection_group_does_not_displace_a_room_candidate_in_the_preferred_group() {
+        let mut snapshot = selection_window_snapshot(66, &[64, 65]);
+        snapshot.candidates[65].selection_group = 1;
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_late_open_overflow_site_is_considered_after_the_room_tier_is_empty() {
+        let mut snapshot = selection_window_snapshot(65, &[]);
+        snapshot.candidates[64].full = Some(false);
+        let selected = selected_site(&snapshot, 0, |_| true);
+        assert_eq!(selected, "site-64");
+    }
+
+    #[test]
+    fn a_late_backlogged_site_with_room_precedes_full_sites() {
+        let mut snapshot = selection_window_snapshot(65, &[]);
+        snapshot.candidates[64].full = Some(false);
+        snapshot.candidates[64].rho = Some(0.5);
+        assert_eq!(snapshot.candidates[64].backlog, Some(true));
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_late_publishing_site_keeps_the_last_resort_from_nonpublishing_sites() {
+        let mut snapshot = selection_window_snapshot(65, &[]);
+        for candidate in snapshot.candidates.iter_mut().take(64) {
+            candidate.publishes_load = false;
+        }
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn a_room_site_in_a_later_group_cannot_bypass_the_selected_group() {
+        let mut snapshot = selection_window_snapshot(65, &[64]);
+        snapshot.candidates[64].selection_group = 1;
+        assert_ne!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn an_all_full_candidate_set_still_routes_through_its_existing_fallback() {
+        let snapshot = selection_window_snapshot(130, &[]);
+        let selected = selected_site(&snapshot, 0, |_| true);
+        let selected = snapshot
+            .candidates
+            .iter()
+            .find(|candidate| candidate.site.as_ref() == selected.as_str())
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            selected.full == Some(true),
+            "a full fallback remains eligible only as a last resort"
+        );
+        assert!(!has_room(selected), "the fallback candidate has no preferred room");
+    }
+
+    #[test]
+    fn silence_filtering_does_not_hide_a_later_live_site_with_room() {
+        let mut snapshot = selection_window_snapshot(65, &[64]);
+        for candidate in snapshot.candidates.iter_mut().take(64) {
+            candidate.silent = true;
+        }
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn health_filtering_does_not_hide_a_later_healthy_site_with_room() {
+        let snapshot = selection_window_snapshot(65, &[64]);
+        let down: BTreeSet<_> = snapshot
+            .candidates
+            .iter()
+            .take(64)
+            .map(|candidate| Arc::clone(&candidate.cluster))
+            .collect();
+        let snapshot = snapshot.demote(&down);
+        assert_eq!(selected_site(&snapshot, 0, |_| true), "site-64");
+    }
+
+    #[test]
+    fn affinity_cannot_restore_a_full_site_outside_the_room_set() {
+        let filter = filter(selection_window_snapshot(65, &[64]), steady());
+        let keys = PrefixKeys::from_keys((0..40).collect());
+        filter.affinity.index.confirm(&keys, &Arc::from("pool-0"));
+        let snapshot = filter.snapshot.load();
+        let pick = filter
+            .choose(
+                &snapshot,
+                "llama",
+                Scope {
+                    keys: Some(&keys),
+                    fence: None,
+                },
+                None,
+            )
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(pick.candidate.site.as_ref(), "site-64");
     }
 
     #[test]
@@ -3436,6 +3908,13 @@ pub(crate) mod tests {
         let mean = (0..10_000).map(|turn| unit(turn, SALTS.0)).sum::<f64>() / 10_000.0;
         assert!((0.48..=0.52).contains(&mean), "{mean}");
         assert!((0..10_000).all(|turn| (0.0..1.0).contains(&unit(turn, SALTS.1))));
+        let both = (0..10_000)
+            .filter(|turn| unit(*turn, SALTS.0) < 0.5 && unit(*turn, SALTS.2) < 0.5)
+            .count();
+        assert!(
+            (2_350..=2_650).contains(&both),
+            "a pick and its move are independent: {both}"
+        );
         assert_ne!(random_seed(), random_seed());
     }
 
@@ -4136,6 +4615,141 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn only_a_server_error_that_is_not_backpressure_speaks_against_a_site() {
+        for (status, failing) in [
+            (http::StatusCode::OK, false),
+            (http::StatusCode::TOO_MANY_REQUESTS, false),
+            (http::StatusCode::INTERNAL_SERVER_ERROR, true),
+            (http::StatusCode::BAD_GATEWAY, true),
+            (http::StatusCode::SERVICE_UNAVAILABLE, false),
+            (http::StatusCode::GATEWAY_TIMEOUT, false),
+        ] {
+            assert_eq!(site_failure(status), failing, "{status}");
+        }
+    }
+
+    /// Send one request through `filter` and answer it with `status`.
+    async fn answer(filter: &GridSiteRouteFilter, status: http::StatusCode) {
+        let request = llama_request("/v1/chat/completions");
+        let mut head = praxis_filter::Response {
+            headers: http::HeaderMap::new(),
+            status,
+        };
+        let mut ctx = context(&request);
+        drop(filter.on_request(&mut ctx).await.expect("routes"));
+        ctx.upstream_reached = true;
+        ctx.response_header = Some(&mut head);
+        drop(filter.on_response(&mut ctx).await.expect("settles"));
+    }
+
+    #[tokio::test]
+    async fn a_site_shedding_load_keeps_its_dial_and_one_answering_500_loses_it() {
+        let candidates = dialed("east", "east", Some("10.0.0.9:8443"));
+        let health = Arc::clone(candidates[0].dial.as_ref().expect("dialed").health());
+        let filter = dial_filter(candidates, "local", Some(&[]));
+        for status in [http::StatusCode::SERVICE_UNAVAILABLE, http::StatusCode::GATEWAY_TIMEOUT] {
+            for _ in 0..100 {
+                answer(&filter, status).await;
+            }
+            assert!(!health.down(), "a hundred answers of {status} say wait, not broken");
+        }
+        for _ in 0..50 {
+            answer(&filter, http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        }
+        assert!(health.down(), "a window of 500 takes it down");
+    }
+
+    #[tokio::test]
+    async fn only_a_provider_gateway_is_believed_about_what_its_site_serves() {
+        let candidates = dialed("east", "east", Some("10.0.0.9:8443"));
+        let health = Arc::clone(candidates[0].dial.as_ref().expect("dialed").health());
+        let filter = dial_filter(candidates, "local", Some(&[]));
+        let request = llama_request("/v1/chat/completions");
+        let mut head = praxis_filter::Response {
+            headers: http::HeaderMap::new(),
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
+        };
+        head.headers.insert(
+            crate::provider::REFUSAL_HEADER,
+            http::HeaderValue::from_static(crate::provider::UNSERVED_CANDIDATE),
+        );
+        let mut ctx = context(&request);
+        drop(filter.on_request(&mut ctx).await.expect("routes"));
+        ctx.upstream_reached = true;
+        ctx.response_header = Some(&mut head);
+        drop(filter.on_response(&mut ctx).await.expect("settles"));
+        assert!(
+            filter.health.held_at(crate::health::monotonic_ms()).is_empty(),
+            "a dial that is no provider hop sent the refusal reason: from it a 503 is backpressure"
+        );
+        assert!(!health.down());
+    }
+
+    #[tokio::test]
+    async fn a_provider_hop_through_a_declared_cluster_holds_its_refused_candidate() {
+        let candidates = one("llama", "east", "pool-a", OPEN);
+        let id = Arc::clone(&candidates[0].stable_id);
+        assert!(candidates[0].dial.is_none(), "no dial was built for this hop");
+        let mut snapshot = RouteSnapshot::from_static(candidates, Arc::from("local"));
+        snapshot.provider_hop_clusters = Arc::new(BTreeSet::from(["pool-a".to_owned()]));
+        let filter = filter(
+            snapshot,
+            AffinitySettings {
+                enabled: false,
+                ..AffinitySettings::default()
+            },
+        );
+        let request = llama_request("/v1/chat/completions");
+        let mut head = praxis_filter::Response {
+            headers: http::HeaderMap::new(),
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
+        };
+        head.headers.insert(
+            crate::provider::REFUSAL_HEADER,
+            http::HeaderValue::from_static(crate::provider::UNSERVED_CANDIDATE),
+        );
+        let mut ctx = context(&request);
+        drop(filter.on_request(&mut ctx).await.expect("routes"));
+        ctx.upstream_reached = true;
+        ctx.response_header = Some(&mut head);
+        drop(filter.on_response(&mut ctx).await.expect("settles"));
+        assert_eq!(
+            filter.health.held_at(crate::health::monotonic_ms()),
+            BTreeSet::from([(Arc::from("pool-a"), id)]),
+            "the site said it does not serve the candidate, whichever way the hop was built"
+        );
+    }
+
+    #[test]
+    fn while_a_dial_is_down_only_its_probe_moves_it() {
+        let candidates = dialed("east", "east", Some("10.0.0.9:8443"));
+        let dial = Arc::clone(candidates[0].dial.as_ref().expect("dialed"));
+        let health = Arc::clone(dial.health());
+        health.record(false, 0);
+        health.record(false, 0);
+        for _ in 0..2 {
+            InFlight::over(&dial, false).settle(Some(http::StatusCode::OK), true);
+        }
+        assert!(
+            health.down(),
+            "answers to requests sent before it went down do not bring it back"
+        );
+        InFlight::over(&dial, true).settle(Some(http::StatusCode::SERVICE_UNAVAILABLE), true);
+        InFlight::over(&dial, true).settle(Some(http::StatusCode::GATEWAY_TIMEOUT), true);
+        assert!(health.down(), "a probe told to wait has not shown the site can serve");
+        assert_eq!(
+            health.admit_at(crate::health::COOLDOWN_MS),
+            Admission::Probe,
+            "and it hands the probe back without another cooldown"
+        );
+        health.release_probe();
+        for _ in 0..2 {
+            InFlight::over(&dial, true).settle(Some(http::StatusCode::OK), true);
+        }
+        assert!(!health.down(), "two good probes do");
+    }
+
     #[tokio::test]
     async fn a_busy_preferred_dial_does_not_retry_in_the_affinity_fallback() {
         let mut candidates = dialed("east", "east", Some("10.0.0.9:8443"));
@@ -4458,6 +5072,23 @@ pub(crate) mod tests {
     // ---------------------------------------------------------------------------
     // Test Utilities
     // ---------------------------------------------------------------------------
+
+    /// The filter a control step serves: reading its `snapshot`, recording dial outcomes in its
+    /// `health`, affinity at its defaults, and its turn counter starting at zero.
+    pub(crate) fn filter_over(
+        snapshot: Arc<ArcSwap<RouteSnapshot>>,
+        health: Arc<ClusterHealth>,
+    ) -> GridSiteRouteFilter {
+        GridSiteRouteFilter {
+            snapshot,
+            health,
+            clusters: None,
+            model_header: http::header::HeaderName::from_static("x-model"),
+            sovereignty: None,
+            affinity: Arc::default(),
+            turn: AtomicUsize::new(0),
+        }
+    }
 
     /// The request id source every test context shares.
     static IDS: LazyLock<praxis_core::id::IdGenerator> = LazyLock::new(|| praxis_core::id::IdGenerator::with_seed(0));

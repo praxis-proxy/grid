@@ -27,6 +27,7 @@ spec:
         imagePullPolicy: IfNotPresent
         gatewayImageRepo: "ghcr.io/praxis-proxy/ai"
         gatewayImageTag: "0.7.0"
+        sessionAffinityStoreLine: ""
         operatorImageRepo: "ghcr.io/praxis-proxy/grid-operator"
         operatorImageTag: "v0.1.4"
 
@@ -43,6 +44,7 @@ spec:
         imagePullPolicy: IfNotPresent
         gatewayImageRepo: "ghcr.io/praxis-proxy/ai"
         gatewayImageTag: "0.7.0"
+        sessionAffinityStoreLine: ""
         operatorImageRepo: "ghcr.io/praxis-proxy/grid-operator"
         operatorImageTag: "v0.1.4"
 
@@ -59,6 +61,7 @@ spec:
         imagePullPolicy: IfNotPresent
         gatewayImageRepo: "ghcr.io/praxis-proxy/ai"
         gatewayImageTag: "0.7.0"
+        sessionAffinityStoreLine: ""
         operatorImageRepo: "ghcr.io/praxis-proxy/grid-operator"
         operatorImageTag: "v0.1.4"
 

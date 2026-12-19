@@ -226,9 +226,12 @@ async fn read_ca_for_verify(
 ///
 /// Private key bytes are passed to [`metrics_scraper::build_tls_client_config`]
 /// and are never written to logs, events, status fields, or Prometheus labels.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async future with kube API types and PEM buffers; sequential Secret reads for CA, client cert, and client key"
+#[cfg_attr(
+    not(feature = "fips"),
+    expect(
+        clippy::large_stack_frames,
+        reason = "the default TLS build holds Kubernetes Secret reads and PEM buffers in this future"
+    )
 )]
 pub(crate) async fn resolve_tls_config(
     tls_config: Option<&EndpointTlsConfig>,
@@ -305,10 +308,6 @@ pub(crate) async fn resolve_tls_config(
 /// authorization denied).  These are transient; the controller should requeue.
 ///
 /// [`OperatorError`]: crate::error::OperatorError
-#[expect(
-    clippy::large_stack_frames,
-    reason = "sequential Secret reads for CA, client cert, and client key with match arms"
-)]
 pub(crate) async fn verify_tls_accessible(
     client: &kube::Client,
     tls_config: Option<&EndpointTlsConfig>,

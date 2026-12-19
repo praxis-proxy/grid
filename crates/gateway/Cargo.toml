@@ -10,7 +10,7 @@ codegen-units = 16
 debug = 0
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -24,7 +24,7 @@ praxis-tls = { version = "0.8.0", package = "praxis-proxy-tls", default-features
 httpdate = "1.0.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_yaml = { version = "0.10.7", package = "yaml_serde" }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 reqwest = { version = "0.13.4", default-features = false, features = [
   "json",
   "rustls-no-provider",
@@ -323,7 +323,7 @@ name = "gateway"
 description = "Praxis-based grid data-plane gateway"
 # Hermeto 0.62.0 cannot resolve an inherited version for the workspace root package.
 # Keep this in sync with workspace.package.version above until that is supported.
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

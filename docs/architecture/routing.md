@@ -949,6 +949,13 @@ service integration is owned by
 optional provider-local integration and is not part of the AGN overlay
 contract.
 
+The project-owned `grid_provider` filter keeps its base request-header isolation
+by default. A provider can opt in to forwarding the accepted llm-d contract
+headers through `praxisConfig.render.provider.forwardLlmdContractHeaders`; Grid
+neither generates nor normalizes those values. Whatever trusted filter stamps
+them must replace caller-supplied copies before the request enters the Grid
+provider hop.
+
 ## Metrics and CRDT inputs
 
 Local provider metrics enter routing through `InferenceProvider.spec.metricsConfig`.
@@ -1033,6 +1040,40 @@ The field is optional. When absent (default), plaintext scrape failures
 produce neutral scoring immediately; TLS-configured failures fail closed once
 there is no usable last-known-good sample.
 
+### Silent sites
+
+For ordinary model-based selection, the gateway excludes a silent candidate
+while a non-silent eligible candidate remains in the selected regional group.
+This is the current availability decision: missing load readings cannot prove
+that a site has capacity or that its request path still works. Request successes
+do not replace load samples or clear silence, and this selection path does not
+send exploratory requests to a silent site. A healthy backend can therefore
+lose its share when only its signal path fails. Restore that signal path to
+restore its normal participation.
+
+A previously measured site becomes silent after its last sample is older than
+the configured load freshness window. In an operator-relayed setup, the clock
+advances with completed peer-poll rounds; a stalled relay or poller preserves
+the last verdict rather than declaring every peer silent. A silent candidate
+returns after two distinct new samples, with no full freshness window between
+them. Existing admission, readiness, health and regional constraints still apply.
+When all otherwise eligible candidates are silent, selection uses the existing
+fallback and each pick counts as a fallback; this does not bypass those constraints
+or guarantee an equal share to every candidate.
+
+Never receiving telemetry is a separate case. A candidate expected to publish
+load becomes silent after a full window of reported operator rounds without a
+sample. Without such round evidence it remains unmeasured, and a cold start
+with no load readings can still distribute requests by configured capacity.
+A candidate declared with `publishes_load: false` is not marked silent solely
+for publishing nothing. It remains subject to the usual unmeasured/fallback
+selection rules when other candidates have usable readings.
+
+Alert on `grid_route_site_silent`. A steady rate of
+`grid_route_site_silent_transitions_total` is a flapping link, and a growing
+`grid_route_site_round_age_seconds` is a stalled poller. See
+[Metrics](../reference/metrics.md).
+
 ### KV-cache affinity
 
 The operator's scoring does not route by KV-cache affinity. The
@@ -1071,7 +1112,7 @@ which can leave the gateway serving an older route after the operator has
 published a new preference. It also adds validation, atomic writes,
 last-known-good retention, delivery health, and revision metrics at the handoff
 boundary. See [Architecture Overview](overview.md#configmap-handoff) and the
-[Praxis gateway chart](../../charts/praxis-gateway/README.md#routing-overlay-delivery).
+[Praxis gateway chart](https://github.com/praxis-proxy/grid/blob/main/charts/praxis-gateway/README.md#routing-overlay-delivery).
 
 Direct ConfigMap projection remains available when
 `overlay.sidecar.enabled=false`, but its delivery latency is controlled by the
@@ -1079,7 +1120,7 @@ kubelet and it does not provide the sidecar's validation or delivery status.
 
 Consumers without overlay-file reload must apply changes through supported
 `praxis.yaml` file watching or a deployment rollout. See
-[Consumer Config](consumer-config.md#reload-and-rollout).
+[Consumer Config](../reference/consumer-config.md#reload-and-rollout).
 
 ## Relevant files
 

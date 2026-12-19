@@ -166,22 +166,29 @@ impl FenceCause {
     }
 }
 
-/// One site's counters: routed, then fallback.
+/// One site's counters: routed, then fallback.  `None` when the pair is past the series cap.
 #[derive(Debug)]
-pub struct SiteDecisions([Counter; 2]);
+pub struct SiteDecisions(Option<[Counter; 2]>);
 
 impl SiteDecisions {
     /// Register the counters for `site` and the `cluster` serving it, names from the serving config.
     pub(crate) fn new(site: &Arc<str>, cluster: &Arc<str>) -> Self {
-        Self(
+        Self(Some(
             [Outcome::Routed, Outcome::Fallback]
                 .map(|outcome| metrics::counter!(METRIC, "site" => Arc::clone(site), "cluster" => Arc::clone(cluster), "reason" => outcome.as_str())),
-        )
+        ))
+    }
+
+    /// A noop decision counter for a pair past the series cap; [`Self::record`] is a no-op.
+    pub(crate) fn noop() -> Self {
+        Self(None)
     }
 
     /// Count one request sent to this site, as a fallback when no healthy or live site was left.
     pub(crate) fn record(&self, fallback: bool) {
-        if let Some(counter) = self.0.get(usize::from(fallback)) {
+        if let Some(counters) = &self.0
+            && let Some(counter) = counters.get(usize::from(fallback))
+        {
             counter.increment(1);
         }
     }

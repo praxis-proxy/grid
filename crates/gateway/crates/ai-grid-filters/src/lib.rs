@@ -56,7 +56,7 @@ pub use signals::{Over, SiteReading, SiteSignals};
 pub use snapshot::RouteSnapshot;
 
 /// Grid counters the gateway emits, with the help text a scrape shows.
-const COUNTER_HELP: [(&str, &str); 13] = [
+const COUNTER_HELP: [(&str, &str); 16] = [
     (
         "grid_route_decisions_total",
         "Requests the gateway decided, by outcome. A refusal records an empty site and cluster.",
@@ -79,6 +79,10 @@ const COUNTER_HELP: [(&str, &str); 13] = [
     ),
     ("grid_serving_config_reload_total", "Serving-config reloads by result."),
     (
+        "grid_route_series_withheld_total",
+        "Site pairs and candidate models first seen past the series cap; counted once per key, not once per snapshot. The tracking set is bounded at 2048 keys each; once full, new withheld keys are not counted, so the counter may undercount under extreme churn. The gauge remains accurate. An increase means a new key joined the withheld set.",
+    ),
+    (
         "grid_route_site_silent_transitions_total",
         "Sites entering or leaving silence, by the state entered. A steady rate is a flapping link.",
     ),
@@ -93,7 +97,15 @@ const COUNTER_HELP: [(&str, &str); 13] = [
     ),
     (
         "grid_dial_failures_total",
-        "Dialed requests that got no response, or a gateway error no grid gateway attributed, by cluster.",
+        "Dialed requests that got no response head within the connect budget, by cluster.",
+    ),
+    (
+        "grid_dial_refusals_total",
+        "Requests a provider gateway refused because its site does not serve the candidate, by cluster. One orders that candidate last for 10 seconds and leaves the dial up.",
+    ),
+    (
+        "grid_dial_server_errors_total",
+        "Dialed requests the site answered with a server error other than 503 or 504, by cluster.",
     ),
     (
         "grid_provider_requests_total",
@@ -106,7 +118,7 @@ const COUNTER_HELP: [(&str, &str); 13] = [
 ];
 
 /// Grid gauges the gateway emits.
-const GAUGE_HELP: [(&str, &str); 29] = [
+const GAUGE_HELP: [(&str, &str); 30] = [
     (
         "grid_serving_unbound_provider_hops",
         "Provider hops the applied serving config declares that no startup-verified backend binds. Their candidates take no traffic until a serving config names the SNI that backend verified at startup, or, for a backend not verified at startup, until the gateway restarts.",
@@ -198,6 +210,10 @@ const GAUGE_HELP: [(&str, &str); 29] = [
     (
         "grid_route_site_score_unavailable",
         "1 when an otherwise routable load-publishing site has no queue score, by bounded reason: absent, stale, or unreadable. 0 otherwise.",
+    ),
+    (
+        "grid_route_series_withheld",
+        "Site pairs and candidate models past the series cap in the current snapshot; they still route. Non-zero means dashboards miss them until the gateway restarts.",
     ),
     (
         "grid_route_candidate_info",

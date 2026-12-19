@@ -176,6 +176,15 @@ Validate image digest format when provided.
 {{- end }}
 
 {{/*
+"true" when a render consumer verifies callers against a caller CA.
+*/}}
+{{- define "praxis-gateway.callerCAEnabled" -}}
+{{- $render := .Values.praxisConfig.render | default dict -}}
+{{- $auth := $render.auth | default dict -}}
+{{- if and (eq .Values.praxisConfig.source "render") (ne ($render.role | default "consumer") "provider") (eq ($auth.mode | default "") "client-certificate") -}}true{{- end -}}
+{{- end }}
+
+{{/*
 Validate praxisConfig: the source, and that each source gets only the settings it reads.
 */}}
 {{- define "praxis-gateway.validateConfig" -}}
@@ -209,7 +218,7 @@ Validate praxisConfig: the source, and that each source gets only the settings i
 {{- fail (printf "praxisConfig.render.%s is set but praxisConfig.source is %s, which ignores it: set praxisConfig.source to render, or unset it" $key $source) }}
 {{- end }}
 {{- end }}
-{{- if or $render.backends $auth.mode $telemetry.enabled $provider $gridServing.enabled $gridServing.backendCAs $peerTrust.certDigests $auth.validateUrl $validateCA.configMapName $validateCA.secretName $bodyLimits.maxRequestBytes $bodyLimits.maxResponseBytes $bodyLimits.maxBufferBytes $runtime.upstreamKeepalivePoolSize }}
+{{- if or $render.backends $auth.mode $telemetry.enabled $provider $gridServing.enabled $gridServing.backendCAs $peerTrust.certDigests $auth.validateUrl $validateCA.configMapName $validateCA.secretName (($auth.clientCertificate | default dict).caSecretName) $bodyLimits.maxRequestBytes $bodyLimits.maxResponseBytes $bodyLimits.maxBufferBytes $runtime.upstreamKeepalivePoolSize }}
 {{- fail (printf "praxisConfig.render settings are set but praxisConfig.source is %s, which ignores them: set praxisConfig.source to render, or unset them" $source) }}
 {{- end }}
 {{- end }}
@@ -238,11 +247,14 @@ Validate praxisConfig: the source, and that each source gets only the settings i
 {{- end }}
 {{- include "praxis-gateway.validateBackendCAs" . }}
 {{- if and (not $auth.mode) (not $provider) }}
-{{- fail "praxisConfig.render.auth.mode is required when praxisConfig.source is render: api-key (needs an image with praxis-policy 0.4 or later) or none (only behind an authenticating front)" }}
+{{- fail "praxisConfig.render.auth.mode is required when praxisConfig.source is render: api-key (needs an image with praxis-policy 0.4 or later), client-certificate, or none (only behind an authenticating front)" }}
 {{- end }}
 {{- if $provider }}
 {{- if eq ($auth.mode | default "none") "api-key" }}
 {{- fail "praxisConfig.render.auth.mode api-key is only supported for consumers; providers authenticate peers by grid identity" }}
+{{- end }}
+{{- if eq ($auth.mode | default "none") "client-certificate" }}
+{{- fail "praxisConfig.render.auth.mode client-certificate is only supported for consumers; providers admit peers with praxisConfig.render.peerTrust" }}
 {{- end }}
 {{- if ne .Values.image.flavor "grid-gateway" }}
 {{- fail "praxisConfig.render.role provider needs image.flavor grid-gateway" }}
@@ -286,6 +298,24 @@ Validate praxisConfig: the source, and that each source gets only the settings i
 {{- end }}
 {{- if and $validateCA.configMapName $validateCA.secretName }}
 {{- fail "praxisConfig.render.auth.validateCA: set configMapName or secretName, not both" }}
+{{- end }}
+{{- $callerCert := $auth.clientCertificate | default dict }}
+{{- if and $callerCert.caSecretName (ne ($auth.mode | default "") "client-certificate") }}
+{{- fail "praxisConfig.render.auth.clientCertificate.caSecretName requires auth.mode client-certificate" }}
+{{- end }}
+{{- if eq ($auth.mode | default "") "client-certificate" }}
+{{- if not $callerCert.caSecretName }}
+{{- fail "praxisConfig.render.auth.mode client-certificate needs auth.clientCertificate.caSecretName, the CA that signs callers" }}
+{{- end }}
+{{- if has $callerCert.caSecretName (compact (list $.Values.gridIdentity.tlsSecretName $.Values.gridIdentity.caSecretName)) }}
+{{- fail "praxisConfig.render.auth.clientCertificate.caSecretName names the Grid CA Secret: the Grid CA identifies sites to each other, so callers need a CA of their own" }}
+{{- end }}
+{{- if not $.Values.listenerTls.secretName }}
+{{- fail "praxisConfig.render.auth.mode client-certificate needs listenerTls.secretName: the listener must terminate TLS to ask for a client certificate" }}
+{{- end }}
+{{- if ne $.Values.image.flavor "grid-gateway" }}
+{{- fail "praxisConfig.render.auth.mode client-certificate needs image.flavor grid-gateway" }}
+{{- end }}
 {{- end }}
 {{- if and (ne ($auth.mode | default "") "api-key") (or $auth.validateUrl $validateCA.configMapName $validateCA.secretName) }}
 {{- fail "praxisConfig.render.auth.validateUrl and validateCA require auth.mode api-key" }}

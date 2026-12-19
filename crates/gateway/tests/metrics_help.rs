@@ -7,7 +7,7 @@
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
     /// Names `describe_metrics` documents, which a scrape must explain.
-    const DOCUMENTED: [&str; 42] = [
+    const DOCUMENTED: [&str; 46] = [
         "grid_route_decisions_total",
         "grid_route_fenced_total",
         "grid_route_selections_total",
@@ -22,7 +22,11 @@ mod tests {
         "grid_serving_dial_shadowed_clusters",
         "grid_dial_down",
         "grid_dial_failures_total",
+        "grid_dial_refusals_total",
+        "grid_dial_server_errors_total",
         "grid_route_site_silent_transitions_total",
+        "grid_route_series_withheld_total",
+        "grid_route_series_withheld",
         "grid_route_site_rho",
         "grid_route_site_rho_reported",
         "grid_route_site_rho_counted",
@@ -88,6 +92,8 @@ mod tests {
             .increment(1);
         metrics::counter!("grid_serving_config_reload_total", "result" => "ok").increment(1);
         metrics::counter!("grid_route_site_silent_transitions_total", "to" => "silent").increment(1);
+        metrics::counter!("grid_route_series_withheld_total").increment(1);
+        metrics::gauge!("grid_route_series_withheld").set(1.0);
         for name in SITE_GAUGES {
             metrics::gauge!(name, "site" => "east").set(1.0);
         }
@@ -116,6 +122,8 @@ mod tests {
         }
         metrics::gauge!("grid_dial_down", "cluster" => "east").set(0.0);
         metrics::counter!("grid_dial_failures_total", "cluster" => "east").increment(1);
+        metrics::counter!("grid_dial_refusals_total", "cluster" => "east").increment(1);
+        metrics::counter!("grid_dial_server_errors_total", "cluster" => "east").increment(1);
         metrics::counter!("grid_provider_requests_total", "result" => "served").increment(1);
         metrics::counter!("grid_provider_config_reload_total", "result" => "applied").increment(1);
 

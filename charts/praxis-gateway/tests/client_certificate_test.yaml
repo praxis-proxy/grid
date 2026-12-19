@@ -1,0 +1,165 @@
+suite: consumer client certificate
+templates:
+  - templates/gateway-config.yaml
+  - templates/deployment.yaml
+  - templates/route.yaml
+release:
+  name: gw
+  namespace: grid
+set:
+  image.flavor: grid-gateway
+  praxisConfig.source: render
+  grid.siteName: site-a
+  gridIdentity.tlsSecretName: grid-site-identity
+  gridIdentity.caSecretName: grid-ca
+  listenerTls.secretName: consumer-listener
+  praxisConfig.render.model: m
+  praxisConfig.render.auth.mode: client-certificate
+  praxisConfig.render.auth.clientCertificate.caSecretName: frontdoor-ca
+  praxisConfig.render.backends:
+    - cluster: a
+      endpoints: ["10.0.0.1:8000"]
+      transport: { mode: plaintext }
+  service.type: LoadBalancer
+tests:
+  - it: requires a client certificate from the caller CA on the consumer listener
+    template: templates/gateway-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["praxis.yaml"]
+          pattern: 'cert_path: "/etc/praxis/listener-tls/tls.crt"\s+key_path: "/etc/praxis/listener-tls/tls.key"\s+# [^\n]+\n\s+client_ca:\s+ca_path: "/etc/praxis/client-ca/ca.crt"\s+client_cert_mode: require\n'
+      - notMatchRegex:
+          path: data["praxis.yaml"]
+          pattern: 'client_ca:\s+ca_path: "/etc/praxis/tls/'
+      - notMatchRegex:
+          path: data["praxis.yaml"]
+          pattern: 'filter: policy'
+
+  - it: a LoadBalancer Service needs no unauthenticated exposure opt-in
+    template: templates/deployment.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: mounts only the caller CA key from its Secret
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: client-ca
+            secret:
+              secretName: frontdoor-ca
+              items:
+                - key: ca.crt
+                  path: ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: client-ca
+            mountPath: /etc/praxis/client-ca
+            readOnly: true
+
+  - it: needs the caller CA
+    template: templates/deployment.yaml
+    set:
+      praxisConfig.render.auth.clientCertificate.caSecretName: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: client-certificate needs auth.clientCertificate.caSecretName
+
+  - it: refuses the Grid CA as the caller CA
+    template: templates/deployment.yaml
+    set:
+      praxisConfig.render.auth.clientCertificate.caSecretName: grid-ca
+    asserts:
+      - failedTemplate:
+          errorPattern: caSecretName names the Grid CA Secret
+
+  - it: refuses the Grid identity Secret as the caller CA
+    template: templates/deployment.yaml
+    set:
+      praxisConfig.render.auth.clientCertificate.caSecretName: grid-site-identity
+    asserts:
+      - failedTemplate:
+          errorPattern: caSecretName names the Grid CA Secret
+
+  - it: a listener without client-certificate mode asks for no client certificate
+    template: templates/gateway-config.yaml
+    set:
+      praxisConfig.render.auth.mode: none
+      praxisConfig.render.auth.clientCertificate.caSecretName: ""
+      service.type: ClusterIP
+    asserts:
+      - notMatchRegex:
+          path: data["praxis.yaml"]
+          pattern: 'client_ca|client_cert_mode'
+
+  - it: rejects a caller CA under another auth mode
+    template: templates/deployment.yaml
+    set:
+      praxisConfig.render.auth.mode: none
+      service.type: ClusterIP
+    asserts:
+      - failedTemplate:
+          errorPattern: clientCertificate.caSecretName requires auth.mode client-certificate
+
+  - it: needs listener TLS
+    template: templates/deployment.yaml
+    set:
+      listenerTls.secretName: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: client-certificate needs listenerTls.secretName
+
+  - it: needs the grid-gateway image
+    template: templates/deployment.yaml
+    set:
+      image.flavor: ai
+    asserts:
+      - failedTemplate:
+          errorPattern: client-certificate needs image.flavor grid-gateway
+
+  - it: is refused on a provider
+    template: templates/deployment.yaml
+    set:
+      praxisConfig.render.role: provider
+      listenerTls.secretName: ""
+      praxisConfig.render.peerTrust.mode: spiffe
+      praxisConfig.render.peerTrust.spiffeIds: ["spiffe://grid.internal/site/site-b"]
+    asserts:
+      - failedTemplate:
+          errorPattern: client-certificate is only supported for consumers
+
+  - it: refuses a caller CA that a byo source would ignore
+    template: templates/deployment.yaml
+    set:
+      praxisConfig.source: byo
+      praxisConfig.render.auth.mode: ""
+      praxisConfig.render.model: ""
+      praxisConfig.render.backends: []
+      service.type: ClusterIP
+    asserts:
+      - failedTemplate:
+          errorPattern: praxisConfig.render settings are set but praxisConfig.source is byo
+
+  - it: refuses a reencrypt Route, which drops the caller certificate
+    template: templates/route.yaml
+    set:
+      route.enabled: true
+      route.host: hub.frontdoor.internal
+      route.tls.termination: reencrypt
+      route.tls.destinationCACertificate: ca
+    asserts:
+      - failedTemplate:
+          errorPattern: reencrypt drops the caller certificate auth.mode client-certificate requires
+
+  - it: keeps a passthrough Route
+    template: templates/route.yaml
+    set:
+      route.enabled: true
+      route.host: hub.frontdoor.internal
+      route.tls.termination: passthrough
+    asserts:
+      - equal:
+          path: spec.tls.termination
+          value: passthrough

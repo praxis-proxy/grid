@@ -327,6 +327,18 @@ impl PortForwardGuard {
         Self::start_inner(context, namespace, &resource, &mapping, Stdio::inherit())
     }
 
+    /// Start a port-forward with diagnostics to an explicitly typed Kubernetes resource.
+    pub(crate) fn start_resource_with_diagnostics(
+        context: &str,
+        namespace: &str,
+        resource: &str,
+        local_port: u16,
+        target_port: u16,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mapping = format!("{local_port}:{target_port}");
+        Self::start_inner(context, namespace, resource, &mapping, Stdio::inherit())
+    }
+
     /// Spawn a port-forward with the requested stderr handling.
     fn start_inner(
         context: &str,

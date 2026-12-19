@@ -63,11 +63,17 @@ Configuration snippets show the routing settings to add to an existing
 deployment. Provider snippets are partial resources: retain the required
 `backendKind`, `providerKind`, and `endpoint`, along with the capability,
 site, trust, and authentication settings for your deployment. See the
-[CRD Reference](architecture/crds.md) for complete resource examples.
+[CRD Reference](reference/crds.md) for complete resource examples.
 
 If `selectionPolicy` is omitted, Praxis uses deterministic selection. Set it
 explicitly when you want traffic sharing; `noMetrics` alone does not enable
 round robin or weighted selection.
+
+This `selectionPolicy` table describes the consumer `intelligent_route` path.
+The embedded Grid Gateway's `grid_site_route` is a separate selector and does
+not implement these GridNetwork modes. It does use the candidate `weight` the
+operator renders from `capacityWeight` in its no-pressure fallback; see
+[Cross-site site selection](site-selection.md) for that contract.
 The `grid-site` Helm chart explicitly sets `roundRobin` for a new network
 unless configured otherwise; it preserves an existing network's selection
 policy on upgrade. Check the rendered resource when comparing Helm and direct
@@ -169,7 +175,7 @@ Its labels are fixed policy categories only; it never includes region names,
 provider names, request IDs, or arbitrary policy values. Structured logs carry
 candidate/site details for diagnosis without adding Prometheus cardinality.
 
-The [regional policy example](../examples/gateway/regional-policy.yaml) shows
+The [regional policy example](https://github.com/praxis-proxy/grid/blob/main/examples/gateway/regional-policy.yaml) shows
 the `GridNetwork` fragment together with the `GridSite` metadata it relies on.
 
 ---
@@ -520,7 +526,7 @@ The demo explicitly distinguishes two statuses:
 - **Metric-driven dynamic weighting:** experimental.
 
 For the field definition and overlay contract, see the
-[CRD Reference](architecture/crds.md) and
+[CRD Reference](reference/crds.md) and
 [Routing Architecture and Overlay Contract](architecture/routing.md).
 
 ---
@@ -724,8 +730,9 @@ The gateway learns a soft capacity bound from the most in-flight a site has held
 waiting and a hard bound from the least it held at a demonstrated limit. A request count is read
 against the lesser bound, never below the floor. Saturation is the nearer of that counted limit
 and the site's reported KV-cache fullness (mean plus spread across pods), smoothed per new sample.
-Among sites with room, three or more use two choices by capacity taking the lower saturation;
-two use a weighted pick.
+Among sites with room, three or more use two choices by capacity: the first pick stands, and the
+request moves to the second only in proportion to the extra headroom the second has, so equal
+sites split by capacity and no site with room is shut out; two use a weighted pick.
 With shedding on, a model whose every site has been at its ceiling with work waiting for
 `full_after_ms` answers 429 with Retry-After until one site has room. Every input is a raw series the
 site's operator relays from its EPP: running and waiting per endpoint, ready endpoints, KV-cache
@@ -751,8 +758,9 @@ praxis config, rendered from the chart's `praxisConfig.render.gridServing.siteRo
 The exploration floor limits relative draw weights, not final traffic shares.
 At the default 0.25, effective capacities of 10,000 and 10 become 10,000 and
 2,500, giving the smaller site 20% in a direct capacity draw. With three or
-more sites, the router samples two by these weights and selects the one with
-lower pressure; a sampling floor does not guarantee a final request share.
+more sites, the router samples two by these weights and moves to the second
+only in proportion to the extra headroom it has; a sampling floor does not
+guarantee a final request share.
 Admission and health checks still determine which sites can participate.
 
 Tune one metric against one truth: `grid_route_site_ceiling_soft` should track the largest
@@ -827,7 +835,7 @@ appropriate ingress affinity when cross-request provider stickiness is required.
 
 **Praxis AI reference:**
 
-- [intelligent_route filter](https://github.com/praxis-proxy/ai/blob/main/docs/filters/intelligent_route.md)
+- [intelligent_route filter](https://github.com/praxis-proxy/ai/blob/main/docs/filters/routing/intelligent_route.md)
 
 ---
 
@@ -1133,7 +1141,7 @@ spec:
 
 Best demonstration:
 
-- [Grid static weighted provider qualification](../tests/e2e/topologies/grid-static-weighted/README.md)
+- [Grid static weighted provider qualification](https://github.com/praxis-proxy/grid/blob/main/tests/e2e/topologies/grid-static-weighted/README.md)
   (stable, in-repository)
 - [Grid dynamic weighted routing](https://github.com/praxis-proxy/experimental/tree/main/demos/grid-weighted-dynamic-routing)
   (experimental pressure-derived weights)
@@ -1372,11 +1380,11 @@ AGN:
 - [AGN documentation index](README.md)
 - [Routing Architecture and Overlay Contract](architecture/routing.md)
 - [Provider Scoring](architecture/scoring.md)
-- [CRD Reference](architecture/crds.md)
+- [CRD Reference](reference/crds.md)
 
 Praxis AI:
 
-- [`intelligent_route` filter](https://github.com/praxis-proxy/ai/blob/main/docs/filters/intelligent_route.md)
+- [`intelligent_route` filter](https://github.com/praxis-proxy/ai/blob/main/docs/filters/routing/intelligent_route.md)
 
 Runnable demos:
 

@@ -35,6 +35,7 @@ filter_chains:
           debounce_ms: 500
         session_affinity:
           enabled: true
+          SESSION_AFFINITY_STORE_PLACEHOLDER
           header: X-Session-Id
           ttl_secs: 3600
       - filter: load_balancer

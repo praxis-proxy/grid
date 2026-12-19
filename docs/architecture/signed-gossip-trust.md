@@ -136,12 +136,12 @@ it does not add network identities to the capability or tenant-spend formats.
 Signed gossip establishes which site sent a state update. It does not make the
 site routable. The operator still applies `GridSite` lifecycle, TLS trust,
 freshness, placement, and access-policy checks before provider state enters a
-gateway overlay. See [GridSite lifecycle and routing eligibility](crds.md#gridsite)
+gateway overlay. See [GridSite lifecycle and routing eligibility](../reference/crds.md#gridsite)
 for those checks.
 
 ## Implementation references
 
-- [Controller identity and peer-certificate validation](../../crates/operator/src/controller/grid_network.rs)
-- [Runtime trust snapshot and broadcast signing](../../crates/operator/src/swim_runtime.rs)
-- [SWIM signature verification and trust gate](../../crates/swim/src/state_broadcast.rs)
-- [Scoped peer pins and origin-state eviction](../../crates/swim/src/node.rs)
+- [Controller identity and peer-certificate validation](https://github.com/praxis-proxy/grid/blob/main/crates/operator/src/controller/grid_network.rs)
+- [Runtime trust snapshot and broadcast signing](https://github.com/praxis-proxy/grid/blob/main/crates/operator/src/swim_runtime.rs)
+- [SWIM signature verification and trust gate](https://github.com/praxis-proxy/grid/blob/main/crates/swim/src/state_broadcast.rs)
+- [Scoped peer pins and origin-state eviction](https://github.com/praxis-proxy/grid/blob/main/crates/swim/src/node.rs)

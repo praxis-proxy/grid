@@ -56,8 +56,35 @@ jobs:
 
           TARBALL="unicode-safety-check-x86_64-unknown-linux-gnu.tar.gz"
           BASE_URL="https://github.com/dcondrey/unicode-safety-check/releases/download/v${SCANNER_VERSION}"
-          curl -fsSL "${BASE_URL}/${TARBALL}" -o "/tmp/${TARBALL}"
-          curl -fsSL "${BASE_URL}/SHA256SUMS" -o /tmp/SHA256SUMS
+          # Keep the scanner bootstrap in the workflow so it does not run a checkout script.
+          download() (
+            local url=$1 destination=$2 temp status result attempt
+            temp=$(mktemp "${destination}.part.XXXXXX")
+            trap 'rm -f -- "$temp"' EXIT
+
+            for attempt in 1 2 3; do
+              if status=$(curl --disable --fail --silent --show-error --location \
+                --connect-timeout 10 --max-time 60 --output "$temp" --write-out '%{http_code}' "$url"); then
+                mv -f -- "$temp" "$destination"
+                exit 0
+              else
+                result=$?
+              fi
+              printf 'Download attempt %s/3 for %s failed (HTTP %s, curl exit %s)\n' \
+                "$attempt" "$url" "$status" "$result" >&2
+              if (( attempt == 3 )); then
+                exit "$result"
+              fi
+              case "$result:$status" in
+                22:408|22:429|22:5[0-9][0-9]|22:618|5:*|6:*|7:*|18:*|28:*|52:*|55:*|56:*)
+                  sleep "$attempt"
+                  ;;
+                *) exit "$result" ;;
+              esac
+            done
+          )
+          download "${BASE_URL}/${TARBALL}" "/tmp/${TARBALL}"
+          download "${BASE_URL}/SHA256SUMS" /tmp/SHA256SUMS
           EXPECTED_SHA="$(grep "${TARBALL}" /tmp/SHA256SUMS | awk '{print $1}')"
           ACTUAL_SHA="$(sha256sum "/tmp/${TARBALL}" | awk '{print $1}')"
           if [ -z "${EXPECTED_SHA}" ] || [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then

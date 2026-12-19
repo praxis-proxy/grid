@@ -127,8 +127,8 @@ Set `praxisConfig.telemetry` to add process-level OTLP settings and the
 config root and never enter the routing overlay. The consumer ConfigMap does
 not contain collector headers; configure `OTEL_EXPORTER_OTLP_HEADERS` on the
 gateway Deployment with a Secret-backed environment reference. See
-[OpenTelemetry for Grid gateways](opentelemetry.md) for examples and the
-Praxis 0.7.1 trace-linkage limitation.
+[OpenTelemetry for Grid gateways](../operations/opentelemetry.md) for examples
+and the Praxis 0.7.1 trace-linkage limitation.
 
 This generated config covers the direct API-provider path where the consumer
 gateway is also the final-hop gateway for the provider API call. A credential
@@ -187,7 +187,7 @@ the credential filter is already running and the matching Secret is mounted
 under `{credentialMountPath}/{namespace}/{name}`. If that Secret projection
 is not mounted, the request fails closed until the consumer installs it.
 
-See [`docs/architecture/crds.md`](crds.md#gatewayrefpraxisconfig) for the full
+See [`docs/reference/crds.md`](crds.md#gatewayrefpraxisconfig) for the full
 field reference.
 
 ## Grid-managed live-routing consumers
@@ -199,7 +199,7 @@ an empty list in arbitrary startup YAML:
 |---|---|---|---|
 | Praxis `intelligent_route` with `overlay_file` | Grid's versioned `routing-overlay.json` ConfigMap | A valid versioned envelope whose `overlay.candidates` is `[]` | Praxis validates and atomically serves the new snapshot; malformed replacements retain last-known-good. |
 | Generated `GatewayRef.praxisConfig` | The same scoped versioned overlay; generated `praxis.yaml` supplies filter and endpoint plumbing | The same empty envelope | Candidate-only updates hot reload. Credential-bearing revisions are held until `enableProjectedCredentials` has been rolled out and `supportsProjectedCredentials: true` attests the filter and Secret mounts are active. Listener, endpoint/TLS, and filter-pipeline changes still require the consumer owner to reload or roll out its Praxis configuration. |
-| Embedded `grid-gateway` `grid_site_route` filter | The operator-published `grid-serving-<network>-<gateway>` ConfigMap | A valid serving config with `candidates: []` | The running gateway watches the projected serving file and atomically replaces its candidate snapshot and provider-hop allowlist. Discovered candidates carry `expires_at` as RFC 3339 UTC; the gateway normalizes that deadline and checks it during route selection even if config delivery stops. Malformed updates retain the previous snapshot. Provider-hop trust is declared separately with `GatewayRef.providerHopEndpoints`. |
+| Embedded `grid-gateway` `grid_site_route` filter | The operator-published `grid-serving-<network>-<gateway>` ConfigMap | A valid serving config with `candidates: []` | The running gateway watches the projected serving file and atomically replaces its candidate snapshot and provider-hop allowlist. Discovered candidates carry the inventory deadline as `expires_at_ms`; the gateway checks it during route selection and pinned requests even if config delivery stops. Malformed updates retain the previous snapshot. Provider-hop trust is declared separately with `GatewayRef.providerHopEndpoints`. |
 
 Grid publishes authoritative empty revisions without a capability flag. Every
 consumer of a gateway's overlay must therefore run an image with empty-snapshot
@@ -207,19 +207,30 @@ support before this Grid version is deployed. The paired AI change and a
 compatible image release are prerequisites for the next Grid release.
 
 For discovered models, set `GatewayRef.modelDiscoveryContractVersion: v1`
-only after the running Praxis image implements the model-discovery contract. Without that
-declaration, Grid withholds discovered candidates from that gateway. The `v1`
-model-discovery contract carries `expires_at` as RFC 3339 UTC and expires the route
-when gateway UTC reaches the deadline minus 30 seconds, covering up to 30
-seconds of clock lag.
+only after the running Praxis image implements the model-discovery contract.
+Without that declaration, Grid withholds discovered candidates from that
+gateway. The `v1` model-discovery contract carries `expires_at` as RFC 3339 UTC
+and expires the route when gateway UTC reaches the deadline minus 30 seconds,
+covering up to 30 seconds of clock lag.
 
 The project-owned `grid-gateway` implements this contract for `grid_site_route`.
-Its serving config preserves `expires_at` as RFC 3339 UTC. For compatibility,
-the parser also accepts the legacy `expires_at_ms` field; when both are present,
-they must identify the same deadline. Request selection checks the normalized
-`expires_at` deadline even when the gateway retains an older snapshot or follows
-a stored-state pin.
-This does not declare support for the separately released Praxis AI `intelligent_route` filter.
+Its serving config carries the deadline as `expires_at_ms`, Unix milliseconds,
+converted from the overlay's RFC 3339 `expires_at`; a static candidate carries
+no deadline. An `expires_at` that does not parse, or whose deadline falls
+outside the Unix-millisecond range, drops that candidate from the serving config
+instead of publishing it without a deadline. A malformed serving file leaves
+the gateway on its previous snapshot. Request selection and pinned requests
+check the deadline even when the gateway retains an older snapshot or follows a
+stored-state pin.
+
+This does not declare support for the separately released Praxis AI
+`intelligent_route` filter, which must add the same deadline check to its
+overlay candidates. Grid cannot verify that support when it publishes: the gate
+is the operator's `modelDiscoveryContractVersion: v1` declaration, so a gateway
+whose image ignores the deadline while declaring `v1` still receives discovered
+candidates, and only the operator's expiry requeue then withdraws them. Declare
+the contract only after the running image enforces the deadline; until then,
+Grid withholds discovered candidates from that gateway.
 
 The embedded gateway's filter chain and upstream cluster definitions remain in
 its startup Praxis configuration, but its changing candidate list is not a
@@ -430,9 +441,9 @@ gateway grants it: with `mountReconciliation.enabled`, the praxis-gateway
 chart renders a Role in the gateway namespace allowing `get` and `patch` on
 that one Deployment, bound to the operator ServiceAccount. A Deployment the
 chart did not install needs the equivalent Role by hand; see
-[Deployment access](operations.md#deployment-access), which also covers the
-upgrade order from v0.2.0 and what the grant still allows. Without it the
-mount status reports `DeploymentForbidden` and nothing is patched. With a
+[Deployment access](../operations/operations.md#deployment-access), which also
+covers the upgrade order from v0.2.0 and what the grant still allows. Without it
+the mount status reports `DeploymentForbidden` and nothing is patched. With a
 nonempty candidate overlay and the feature disabled, the operator publishes
 the requirements document but does not read or patch gateway Deployments.
 
@@ -496,7 +507,8 @@ The operator could not apply the `ConfigMap`.  Common causes:
 
 - Missing RBAC: the operator's `ServiceAccount` lacks `configmaps` `create`
   and `patch` in the gateway namespace.  See the
-  [RBAC permissions](operations.md#rbac-permissions) in the operations guide.
+  [RBAC permissions](../operations/operations.md#rbac-permissions) in the
+  operations guide.
 - The namespace does not exist.  Create it before enabling `praxisConfig`.
 - Kubernetes API server is temporarily unavailable.  The reconcile will retry on
   the next requeue (default 5 minutes) or when the `GridNetwork` or any watched
@@ -592,8 +604,8 @@ rather than a `subPath`, enable overlay-file mode, and configure the expected
 overlay scope. A `ConfigMap` update is not serving evidence until Praxis AI
 reports that it accepted the distributed revision.
 
-See [External Client Ingress](external-ingress.md) for the full edge
-deployment architecture.
+See [External Client Ingress](../architecture/external-ingress.md) for the full
+edge deployment architecture.
 
 ## Reload and rollout
 
@@ -627,7 +639,7 @@ five seconds when `GRID_SERVING_CONFIG` is set. Invalid serving-data updates
 keep the last accepted settings and topology. Changes to mounted identity files
 can still restart signals pollers using those accepted settings. The watcher
 does not update listener settings or add load-balancer clusters to `praxis.yaml`.
-See the [gateway chart serving guide](../../charts/praxis-gateway/README.md#cross-site-routing-in-agn).
+See the [gateway chart serving guide](https://github.com/praxis-proxy/grid/blob/main/charts/praxis-gateway/README.md#cross-site-routing-in-agn).
 
 The same `ConfigMap` carries `dial.json` beside the serving config: one entry
 per cluster that derivation admits for this gateway, with its address, transport

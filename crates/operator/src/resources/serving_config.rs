@@ -37,14 +37,13 @@ pub(crate) const MIN_WRITE_INTERVAL: Duration = Duration::from_secs(30);
 /// Store retention per series, seconds.
 const WINDOW_SECS: u64 = 60;
 
-/// How often the gateway polls its local operator, milliseconds.
-///
-/// In-cluster and unicast, so it is paced by how current the router needs its load to be
-/// rather than by what it costs.
-const GATEWAY_POLL_MS: u64 = 1_000;
+/// How often the gateway polls its local operator, milliseconds: `grid-client`'s own
+/// poller default, so the rendered config and the gateway agree.
+const GATEWAY_POLL_MS: u64 = grid_client::GATEWAY_POLL_INTERVAL_MS;
 
-/// Gateway connect and request timeout to its local operator, milliseconds.
-const GATEWAY_TIMEOUT_MS: u64 = 2_000;
+/// Gateway connect and request timeout to its local operator, milliseconds, from the
+/// same place.
+const GATEWAY_TIMEOUT_MS: u64 = grid_client::GATEWAY_POLL_TIMEOUT_MS;
 
 /// Margin past the producers: `Date` is truncated to the second, which under-reads age,
 /// and the gateway's fetch runs on past the `Date` it reads.
@@ -1136,6 +1135,26 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_discovered_deadline_drops_the_candidate() {
+        for deadline in ["", "2030-13-01T00:00:00Z", "tomorrow"] {
+            let mut discovered = cand("llama", "site-b", "pool-b", None);
+            discovered.expires_at = Some(deadline.to_owned());
+            let rendered = render(
+                &overlay(vec![discovered, cand("static", "site-a", "pool-a", None)]),
+                &INPUTS,
+            );
+            assert!(
+                rendered.candidates.iter().all(|candidate| candidate.name != "llama"),
+                "{deadline:?} must not publish a candidate without a deadline"
+            );
+            assert!(
+                rendered.candidates.iter().any(|candidate| candidate.name == "static"),
+                "an invalid deadline on one candidate must not drop the others"
+            );
+        }
+    }
+
+    #[test]
     fn past_the_cap_candidates_taking_new_requests_are_kept_first() {
         let excluded: Vec<_> = (0..MAX_CANDIDATES)
             .map(|i| cand("llama", "site-a", &format!("down-{i:04}"), Some("none")))
@@ -1341,7 +1360,15 @@ mod tests {
         );
         let peer = config.peers.first().expect("peer");
         assert_eq!(peer.server_name, format!("site-a.{}", certs::SPIFFE_TRUST_DOMAIN));
-        assert_eq!(peer.interval_ms, GATEWAY_POLL_MS);
+        assert_eq!(
+            (peer.interval_ms, peer.connect_timeout_ms, peer.request_timeout_ms),
+            (
+                grid_client::GATEWAY_POLL_INTERVAL_MS,
+                grid_client::GATEWAY_POLL_TIMEOUT_MS,
+                grid_client::GATEWAY_POLL_TIMEOUT_MS
+            ),
+            "the rendered poll matches the gateway poller's own defaults"
+        );
         let without = ServingInputs {
             local_signals_addr: None,
             ..INPUTS

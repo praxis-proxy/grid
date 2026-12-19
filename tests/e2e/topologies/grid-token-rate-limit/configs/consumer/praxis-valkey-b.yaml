@@ -56,6 +56,7 @@ filter_chains:
           debounce_ms: 500
         session_affinity:
           enabled: true
+          store: local
           header: X-Session-Id
           ttl_secs: 3600
       - filter: token_count
@@ -69,7 +70,7 @@ filter_chains:
               client_cert:
                 cert_path: /etc/praxis/tls/tls.crt
                 key_path: /etc/praxis/tls/tls.key
-              sni: provider-a.grid.internal
+              sni: west.grid.internal
               verify: true
             endpoints:
               - "{{ captures.west.provider-gateway-ip }}:8443"
@@ -80,7 +81,7 @@ filter_chains:
               client_cert:
                 cert_path: /etc/praxis/tls/tls.crt
                 key_path: /etc/praxis/tls/tls.key
-              sni: provider-b.grid.internal
+              sni: central.grid.internal
               verify: true
             endpoints:
               - "{{ captures.central.provider-gateway-ip }}:8443"
@@ -91,7 +92,7 @@ filter_chains:
               client_cert:
                 cert_path: /etc/praxis/tls/tls.crt
                 key_path: /etc/praxis/tls/tls.key
-              sni: provider-c.grid.internal
+              sni: east.grid.internal
               verify: true
             endpoints:
               - "{{ captures.east.provider-gateway-ip }}:8443"
