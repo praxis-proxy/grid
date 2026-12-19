@@ -17,7 +17,9 @@ pub struct Info {
     pub git_version: &'static str,
     /// Full commit the build came from, or `unknown`.
     pub git_commit: &'static str,
-    /// `clean`, `dirty`, or `unknown`.
+    /// `clean`, `dirty`, or `unknown`. Local Git builds include staged,
+    /// unstaged and non-ignored untracked files unless the build supplies
+    /// `GRID_GIT_TREE_STATE` explicitly.
     pub git_tree_state: &'static str,
     /// Build date as `YYYYMMDD`, or `unknown`.
     pub build_date: &'static str,
@@ -28,6 +30,12 @@ pub struct Info {
 }
 
 /// Facts for the running binary.
+///
+/// ```
+/// let build = version::get();
+/// assert_eq!(build.is_clean(), build.git_tree_state == "clean");
+/// assert_eq!(build.to_string(), version::VERSION);
+/// ```
 #[must_use]
 pub const fn get() -> Info {
     Info {

@@ -1,6 +1,6 @@
 //! Kind cluster lifecycle management.
 
-use std::{fmt::Write as _, process::Command};
+use std::{collections::BTreeSet, fmt::Write as _, process::Command};
 
 #[cfg(test)]
 use crate::env::config::ClusterRole;
@@ -82,7 +82,7 @@ pub(crate) const MOCK_MCP_PORT: u16 = 8080;
 pub(crate) fn create_cluster(name: &str, def: &ClusterDef) -> Result<(), Box<dyn std::error::Error>> {
     let full = cluster_name(name);
 
-    if cluster_exists(&full) {
+    if cluster_exists(&full)? {
         eprintln!("  cluster {full} already exists, skipping create");
     } else {
         eprintln!("  creating cluster {full}...");
@@ -109,7 +109,7 @@ pub(crate) fn create_cluster(name: &str, def: &ClusterDef) -> Result<(), Box<dyn
 pub(crate) fn delete_cluster(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let full = cluster_name(name);
 
-    if !cluster_exists(&full) {
+    if !cluster_exists(&full)? {
         eprintln!("  cluster {full} does not exist, skipping");
         return Ok(());
     }
@@ -120,14 +120,8 @@ pub(crate) fn delete_cluster(name: &str) -> Result<(), Box<dyn std::error::Error
 }
 
 /// Check whether a kind cluster is running.
-pub(crate) fn is_cluster_running(name: &str) -> bool {
+pub(crate) fn is_cluster_running(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
     cluster_exists(&cluster_name(name))
-}
-
-/// Check whether a provider backend deployment has available replicas.
-pub(crate) fn is_provider_backend_ready(name: &str, def: &ClusterDef) -> bool {
-    let deploy = provider_backend_deployment_name(def);
-    is_deployment_ready(name, &deploy)
 }
 
 /// Check whether a per-model inference-sim deployment has available replicas.
@@ -137,7 +131,7 @@ pub(crate) fn is_model_deployment_ready(name: &str, model: &str) -> bool {
 }
 
 /// Check whether a named deployment has available replicas.
-fn is_deployment_ready(name: &str, deploy: &str) -> bool {
+pub(crate) fn is_deployment_ready(name: &str, deploy: &str) -> bool {
     let ctx = kubectl_context(name);
     Command::new("kubectl")
         .args([
@@ -153,24 +147,20 @@ fn is_deployment_ready(name: &str, deploy: &str) -> bool {
         ])
         .output()
         .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|s| {
-            let trimmed = s.trim();
-            !trimmed.is_empty() && trimmed != "0"
-        })
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|stdout| stdout.trim().parse::<u32>().ok())
+        .is_some_and(|replicas| replicas > 0)
 }
 
-/// Build the deployment name used to report provider backend readiness.
-///
-/// `InferenceSim` clusters use the first configured model's deployment name;
-/// `MockOpenai` clusters use the single shared backend deployment.
-pub(crate) fn provider_backend_deployment_name(def: &ClusterDef) -> String {
+/// The unique deployments created for a cluster with configured models.
+pub(crate) fn backend_deployments(def: &ClusterDef) -> BTreeSet<String> {
+    if !def.role.is_provider() || def.models.is_empty() {
+        return BTreeSet::new();
+    }
     match def.backend {
-        ProviderBackend::InferenceSim => def
-            .models
-            .first()
-            .map_or_else(|| deployment_name("no-model"), |model| deployment_name(model)),
-        ProviderBackend::MockOpenai => MOCK_OPENAI_SVC.to_owned(),
+        ProviderBackend::InferenceSim => def.models.iter().map(|model| deployment_name(model)).collect(),
+        ProviderBackend::MockOpenai => BTreeSet::from([MOCK_OPENAI_SVC.to_owned()]),
     }
 }
 
@@ -336,13 +326,17 @@ fn cluster_name(name: &str) -> String {
 }
 
 /// Check whether a kind cluster exists by name.
-fn cluster_exists(full_name: &str) -> bool {
-    Command::new("kind")
+fn cluster_exists(full_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let output = Command::new("kind")
         .args(["get", "clusters"])
         .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|out| out.lines().any(|l| l.trim() == full_name))
+        .map_err(|error| format!("kind get clusters failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("kind get clusters failed with {}", output.status).into());
+    }
+    Ok(std::str::from_utf8(&output.stdout)?
+        .lines()
+        .any(|line| line.trim() == full_name))
 }
 
 /// Deploy the standalone mock API-provider into a cluster and wait for readiness.
@@ -973,30 +967,27 @@ mod tests {
     }
 
     #[test]
-    fn provider_backend_deployment_name_uses_inference_sim_first_model() {
+    fn all_distinct_model_deployments_are_checked() {
         let def = ClusterDef {
             models: vec!["model-a".to_owned(), "model-b".to_owned()],
             role: ClusterRole::Provider,
             backend: ProviderBackend::InferenceSim,
         };
         assert_eq!(
-            provider_backend_deployment_name(&def),
-            deployment_name("model-a"),
-            "inference-sim readiness should use the first model deployment"
+            backend_deployments(&def),
+            BTreeSet::from([deployment_name("model-a"), deployment_name("model-b")])
         );
     }
 
     #[test]
-    fn provider_backend_deployment_name_uses_mock_openai_service() {
-        let def = ClusterDef {
+    fn shared_backend_requires_at_least_one_model() {
+        let mut def = ClusterDef {
             models: vec!["model-a".to_owned()],
             role: ClusterRole::Provider,
             backend: ProviderBackend::MockOpenai,
         };
-        assert_eq!(
-            provider_backend_deployment_name(&def),
-            MOCK_OPENAI_SVC,
-            "mock-openai readiness should use the shared backend deployment"
-        );
+        assert_eq!(backend_deployments(&def), BTreeSet::from([MOCK_OPENAI_SVC.to_owned()]));
+        def.models.clear();
+        assert!(backend_deployments(&def).is_empty());
     }
 }
