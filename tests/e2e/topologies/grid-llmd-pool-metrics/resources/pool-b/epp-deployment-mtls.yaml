@@ -67,7 +67,7 @@ spec:
               cpu: 500m
               memory: 256Mi
         - name: metrics-tls-proxy
-          image: "docker.io/library/nginx:1.27.4-alpine"
+          image: "docker.io/library/nginx:1.31.11-alpine"
           imagePullPolicy: "IfNotPresent"
           ports:
             - name: metrics-tls
