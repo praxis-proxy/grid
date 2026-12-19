@@ -9647,8 +9647,8 @@ fn lifecycle_cleanup(
                 "consumer-gateway.grid-system.svc.cluster.local:8080/v1/chat/completions",
             ],
         )?;
-        if !output.status.success() {
-            return Err("primary model unroutable after lifecycle cleanup".into());
+        if !output.status.success() || !primary_response_is_trusted(&output.stdout) {
+            return Err("primary model unroutable or unattributed after lifecycle cleanup".into());
         }
         Ok(())
     })();
@@ -11307,6 +11307,8 @@ mod tests {
     #[test]
     fn primary_attribution_requires_all_trusted_headers() {
         let valid = b"HTTP/1.1 200 OK\r\nx-grid-combined-provider-gateway: west\r\nx-ai-demo-provider-gateway: west\r\nx-ai-inference-provider: vcr-backend\r\n";
+        let unavailable = b"HTTP/1.1 503 Unavailable\r\nx-grid-combined-provider-gateway: west\r\nx-ai-demo-provider-gateway: west\r\nx-ai-inference-provider: vcr-backend\r\n";
+        assert!(!primary_response_is_trusted(unavailable));
         let missing =
             b"HTTP/1.1 200 OK\r\nx-grid-combined-provider-gateway: west\r\nx-ai-inference-provider: vcr-backend\r\n";
         assert!(
