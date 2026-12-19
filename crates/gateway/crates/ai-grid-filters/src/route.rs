@@ -27,8 +27,8 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, TerminalResponse,
-    parse_filter_config,
+    BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, FilterMetadata, HttpFilter, HttpFilterContext,
+    Rejection, TerminalResponse, parse_filter_config,
 };
 use serde::Deserialize;
 
@@ -206,7 +206,9 @@ fn write_credentials(ctx: &mut HttpFilterContext<'_>, candidate: &RouteCandidate
         &credential.secret_ref.key,
     ];
     for (key, value) in CREDENTIAL_METADATA.into_iter().zip(values) {
-        ctx.filter_metadata.insert(key.to_owned(), value.clone());
+        ctx.filter_metadata
+            .insert(key.to_owned(), value.clone())
+            .unwrap_or_else(FilterMetadata::log_loss);
     }
 }
 
@@ -951,7 +953,7 @@ impl HttpFilter for GridSiteRouteFilter {
 
     fn request_body_access(&self) -> BodyAccess {
         // Write, to strip the site tag from a stored-state id.
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -964,7 +966,7 @@ impl HttpFilter for GridSiteRouteFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(BodyRequirement::Optional)
     }
 
     async fn on_request_body(
@@ -4208,7 +4210,7 @@ pub(crate) mod tests {
         assert!(
             CREDENTIAL_METADATA
                 .iter()
-                .all(|key| !ctx.filter_metadata.contains_key(*key)),
+                .all(|key| !ctx.filter_metadata.contains_key(key)),
             "this site's credential is never selected for another site"
         );
         assert_eq!(ctx.rewritten_path.as_deref(), Some("/v1/chat/completions?trace=1"));
@@ -5111,7 +5113,7 @@ pub(crate) mod tests {
             extra_request_headers: Vec::new(),
             request_headers_to_remove: Vec::new(),
             request_headers_to_set: Vec::new(),
-            filter_metadata: std::collections::HashMap::new(),
+            filter_metadata: FilterMetadata::default(),
             grpc_completion: None,
             prior_pre_read_mutations: Vec::new(),
             pre_read_mutations: Vec::new(),
@@ -5138,8 +5140,9 @@ pub(crate) mod tests {
             attempted_endpoints: Vec::new(),
             retry_policy: None,
             route_retry_policy: None,
-            cluster_retry_state: None,
-            cluster_retry_state_released: false,
+            request_header_mutations: Vec::new(),
+            response_delivery_complete: None,
+            cluster_admission: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             time_source: &praxis_core::time::SystemTimeSource,
