@@ -36,7 +36,7 @@ use std::{
 
 use crdt::GridStateSnapshot;
 use futures::{Stream, future::BoxFuture, stream};
-use swim::{MemberEvent, NodeId, SwimNode, runtime::TimerEvent};
+use swim::{MemberEvent, NodeId, SwimNode, node::StatePublisher, runtime::TimerEvent};
 use tokio::{
     net::UdpSocket,
     sync::{
@@ -463,19 +463,6 @@ fn publish_members(
     });
 }
 
-/// Publish the merged grid state, cloning and waking readers only when it changed.
-fn publish_state(state_tx: &watch::Sender<GridStateSnapshot>, node: &SwimNode) {
-    node.with_state(|state| {
-        state_tx.send_if_modified(|current| {
-            let changed = current != state;
-            if changed {
-                current.clone_from(state);
-            }
-            changed
-        })
-    });
-}
-
 /// Publish complete, verified, unexpired model inventories from the SWIM node.
 fn publish_model_inventories(inventories_tx: &watch::Sender<Vec<swim::ModelInventory>>, node: &SwimNode) {
     let now_ms = wall_clock_millis();
@@ -495,7 +482,7 @@ fn publish_model_inventories(inventories_tx: &watch::Sender<Vec<swim::ModelInven
 ///
 /// A retained origin keeps its providers, signals address and revision guards and loses its
 /// gateway address and certificate, so it is still polled and nothing older replays.
-fn evict_origins(origins: &[String], departed: Departed, node: &SwimNode, state_tx: &watch::Sender<GridStateSnapshot>) {
+fn evict_origins(origins: &[String], departed: Departed, node: &SwimNode, publisher: &mut StatePublisher) {
     if origins.is_empty() {
         return;
     }
@@ -505,7 +492,7 @@ fn evict_origins(origins: &[String], departed: Departed, node: &SwimNode, state_
             Departed::Evict => node.evict_origin(origin),
         }
     }
-    publish_state(state_tx, node);
+    publisher.publish();
 }
 
 /// Return true when any tracked member needs age recomputation in snapshots.
@@ -887,7 +874,7 @@ async fn publish_pending_withdrawals(
     timer_tx: &mpsc::Sender<TimerEvent>,
     tracked: &mut HashMap<String, TrackedMember>,
     snapshot_tx: &watch::Sender<MembershipSnapshot>,
-    state_tx: &watch::Sender<GridStateSnapshot>,
+    publisher: &mut StatePublisher,
     key: &KeyState,
     trust: &GridTrust,
 ) {
@@ -912,7 +899,7 @@ async fn publish_pending_withdrawals(
                 continue;
             },
         }
-        publish_state(state_tx, node);
+        publisher.publish();
         retained.remove(&Some(grid_id.clone()));
         if let Some(waiters) = pending.remove(&grid_id) {
             for waiter in waiters {
@@ -1742,6 +1729,7 @@ async fn run_loop(
         config.revision_lease.last_node_generation,
     );
     let mut node = SwimNode::with_origin_capacity(identity, MAX_TRACKED_MEMBERS);
+    let mut publisher = StatePublisher::new(&node, state_tx);
     node.hold_state_admission();
     let mut tracked: HashMap<String, TrackedMember> = HashMap::new();
     let mut buf = vec![0_u8; 65_536];
@@ -1799,7 +1787,7 @@ async fn run_loop(
         tokio::select! {
             Some(update) = channels.trust_update_rx.recv() => {
                 trust.apply(&node, &site_name, update);
-                publish_state(&state_tx, &node);
+                publisher.publish();
             }
             result = socket.recv_from(&mut buf) => {
                 match result {
@@ -1833,10 +1821,7 @@ async fn run_loop(
                             &key,
                         )
                         .await;
-                        // Publish updated CRDT state after every incoming UDP packet.
-                        // Broadcasts are received inside handle_data, so the snapshot
-                        // may have advanced.
-                        publish_state(&state_tx, &node);
+                        publisher.publish();
                         publish_model_inventories(&model_inventories_tx, &node);
                         // Gateway-address-only broadcasts update the node's gateway-address
                         // map but may not emit a membership event.  Republish the
@@ -1871,7 +1856,7 @@ async fn run_loop(
                                 &key,
                             )
                             .await;
-                            publish_state(&state_tx, &node);
+                            publisher.publish();
                             next_gateway_republish_at = now + Duration::from_secs(1);
                         }
                     }
@@ -1921,7 +1906,7 @@ async fn run_loop(
                 // A trust update queued before this broadcast must sign it.
                 while let Ok(update) = channels.trust_update_rx.try_recv() {
                     trust.apply(&node, &site_name, update);
-                    publish_state(&state_tx, &node);
+                    publisher.publish();
                 }
                 bc = match trust.sign(bc) {
                     Ok(broadcast) => broadcast,
@@ -1947,7 +1932,7 @@ async fn run_loop(
                     )
                     .await;
                 }
-                publish_state(&state_tx, &node);
+                publisher.publish();
                 publish_model_inventories(&model_inventories_tx, &node);
             }
             Some(frame) = channels.inventory_broadcast_rx.recv() => {
@@ -1999,7 +1984,7 @@ async fn run_loop(
                     &channels.timer_tx,
                     &mut tracked,
                     &channels.snapshot_tx,
-                    &state_tx,
+                    &mut publisher,
                     &key,
                     &trust,
                 )
@@ -2037,7 +2022,7 @@ async fn run_loop(
                     &channels.timer_tx,
                     &mut tracked,
                     &channels.snapshot_tx,
-                    &state_tx,
+                    &mut publisher,
                     &key,
                     &trust,
                 )
@@ -2106,7 +2091,7 @@ async fn run_loop(
                 let live: Vec<&NodeId> = node.live_identities().collect();
                 let gone = restore_from_foca(evicted, &mut tracked, &live, now);
                 let adopted = adopt_live_identities(&mut tracked, &live, now);
-                evict_origins(&gone, config.departed, &node, &state_tx);
+                evict_origins(&gone, config.departed, &node, &mut publisher);
                 // Republish while age changes or after eviction so readers see
                 // a coherent bounded membership view.
                 if has_aging_members(&tracked) || changed || adopted {
@@ -2141,7 +2126,7 @@ async fn run_loop(
                         &key,
                     )
                     .await;
-                    publish_state(&state_tx, &node);
+                    publisher.publish();
                     if previous.as_deref() == Some(addr) {
                         // Discovery re-announces an unchanged address for late joiners; only a change is news.
                         tracing::debug!(addr = %addr, "gateway address re-announced");
@@ -3129,7 +3114,8 @@ mod tests {
         assert!(!snapshot_rx.has_changed().expect("open"), "the same view stays quiet");
 
         state_rx.mark_unchanged();
-        publish_state(&state_tx, &node);
+        let mut publisher = StatePublisher::new(&node, state_tx);
+        publisher.publish();
         assert!(!state_rx.has_changed().expect("open"), "the same state stays quiet");
     }
 
@@ -3884,7 +3870,8 @@ mod tests {
         broadcast.snapshot.increment_tenant_spend("tenant-a", 100);
         node.publish_state_broadcast(&broadcast)?;
         let (state_tx, mut state_rx) = watch::channel(GridStateSnapshot::new("site-local".to_owned()));
-        publish_state(&state_tx, &node);
+        let mut publisher = StatePublisher::new(&node, state_tx);
+        publisher.publish();
         assert!(
             state_rx
                 .borrow_and_update()
@@ -3893,7 +3880,7 @@ mod tests {
             "the initial publication must contain provider-a"
         );
 
-        evict_origins(&["site-a".to_owned()], Departed::Evict, &node, &state_tx);
+        evict_origins(&["site-a".to_owned()], Departed::Evict, &node, &mut publisher);
 
         assert!(
             state_rx.has_changed()?,
@@ -4387,28 +4374,29 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A node holding site-a's providers, and the state it publishes.
-    fn holding_site_a() -> (SwimNode, watch::Sender<GridStateSnapshot>) {
+    fn holding_site_a() -> (SwimNode, StatePublisher, watch::Receiver<GridStateSnapshot>) {
         let addr = "127.0.0.1:7946".parse().unwrap_or_else(|_| std::process::abort());
         let mut node = SwimNode::new(NodeId::with_generation("site-local".to_owned(), addr, 1));
         node.publish_state_broadcast(&provider_broadcast(0.1))
             .unwrap_or_else(|_| std::process::abort());
-        let (state_tx, _) = watch::channel(GridStateSnapshot::new("site-local".to_owned()));
-        publish_state(&state_tx, &node);
-        (node, state_tx)
+        let (state_tx, state_rx) = watch::channel(GridStateSnapshot::new("site-local".to_owned()));
+        let mut publisher = StatePublisher::new(&node, state_tx);
+        publisher.publish();
+        (node, publisher, state_rx)
     }
 
     #[test]
     fn a_retained_departed_origin_keeps_its_providers() {
-        let (node, state_tx) = holding_site_a();
-        evict_origins(&["site-a".to_owned()], Departed::RetainProviders, &node, &state_tx);
-        assert!(state_tx.borrow().provider("net", "site-a", "provider-a").is_some());
+        let (node, mut publisher, state_rx) = holding_site_a();
+        evict_origins(&["site-a".to_owned()], Departed::RetainProviders, &node, &mut publisher);
+        assert!(state_rx.borrow().provider("net", "site-a", "provider-a").is_some());
     }
 
     #[test]
     fn an_evicted_departed_origin_loses_its_providers() {
-        let (node, state_tx) = holding_site_a();
-        evict_origins(&["site-a".to_owned()], Departed::Evict, &node, &state_tx);
-        assert!(state_tx.borrow().providers.is_empty());
+        let (node, mut publisher, state_rx) = holding_site_a();
+        evict_origins(&["site-a".to_owned()], Departed::Evict, &node, &mut publisher);
+        assert!(state_rx.borrow().providers.is_empty());
     }
 
     #[test]
