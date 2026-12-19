@@ -8,6 +8,8 @@ unparseable = "unparseable"
 endpont = "endpont"
 
 [default.extend-identifiers]
+# Maintainer's first name in MAINTAINERS.md.
+Noy = "Noy"
 # B merged with A in CRDT laws, and a backend node in a topology diagram.
 ba = "ba"
 ba_provider = "ba_provider"
