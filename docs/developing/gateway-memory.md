@@ -173,7 +173,7 @@ docker image inspect "$MUSL_BASE_TAG" \
 test "$(docker image inspect --format '{{index .Config.Labels "org.grid.qualification.source-sha256"}}' "$MUSL_IMAGE")" = \
   "$SOURCE_FINGERPRINT" || exit 1
 
-for BASE_IMAGE in rust:1.96-bookworm debian:bookworm-slim rust:1.96-alpine alpine:3.23; do
+for BASE_IMAGE in rust:1.100.1-bookworm debian:bookworm-slim rust:1.100.1-alpine alpine:3.23; do
   BASE_NAME="$(printf '%s' "$BASE_IMAGE" | tr ':/' '--')"
   docker buildx imagetools inspect "docker.io/library/$BASE_IMAGE" \
     > "$EVIDENCE_ROOT/base-${BASE_NAME}.txt"

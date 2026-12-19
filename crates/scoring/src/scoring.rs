@@ -308,7 +308,6 @@ fn prefix_cache_score(metrics: Option<&BackendMetrics>) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::float_cmp, reason = "exact literal round-trips in scoring tests")]
 mod tests {
     use super::*;
 

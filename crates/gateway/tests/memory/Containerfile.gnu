@@ -2,7 +2,7 @@
 
 # Test-only glibc image for the opt-in stream-memory qualification. The
 # production Containerfile remains the musl build used for the comparison.
-FROM rust:1.96-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake libssl-dev pkg-config \

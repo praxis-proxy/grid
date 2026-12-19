@@ -600,7 +600,6 @@ test_kv_cache{model="llama"} 0.3
     // -----------------------------------------------------------------------
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact neutral defaults are deterministic constants")]
     fn missing_fields_use_neutral_defaults() {
         let partial = PartialMetrics::default();
         let metrics = partial.into_backend_metrics();
@@ -625,7 +624,6 @@ test_kv_cache{model="llama"} 0.3
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "clamp boundaries are exact IEEE 754 values")]
     fn out_of_range_signals_are_clamped_on_conversion() {
         let partial = PartialMetrics {
             error_rate: Some(1.2),
@@ -712,7 +710,6 @@ test_kv_cache{model="llama"} 0.3
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "parsed float literals round-trip exactly")]
     fn full_round_trip_all_signals() {
         let text = "test_queue_depth 0.3\ntest_kv_cache 0.6\ntest_prefix_cache 0.9\n\
                     test_latency_p99_ms 250.0\ntest_error_rate 0.02\ntest_healthy 1\n";
