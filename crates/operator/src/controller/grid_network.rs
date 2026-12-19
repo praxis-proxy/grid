@@ -3795,13 +3795,26 @@ async fn reconcile_routing_overlay_inner(
                     error = %error,
                     "routing overlay distribution failed; retaining any previously distributed revision"
                 );
+                let (reason, message) = match error {
+                    OperatorError::Json(err) => ("RoutingMapSerializationFailed", err.to_string()),
+                    OperatorError::Kube(_)
+                    | OperatorError::Certificate(_)
+                    | OperatorError::NotFound(_)
+                    | OperatorError::OverlayRender(_)
+                    | OperatorError::ConsumerConfigRender(_)
+                    | OperatorError::MountReconciliation(_)
+                    | OperatorError::SwimKeyConfig(_)
+                    | OperatorError::InvalidResource(_) => {
+                        ("RoutingMapApplyFailed", "overlay ConfigMap apply failed".to_owned())
+                    },
+                };
                 overlay_statuses.push(retained_overlay_status(
                     network,
                     gw_ref,
                     observed_generation,
                     Some(&render),
-                    "RoutingMapApplyFailed",
-                    "overlay ConfigMap apply failed",
+                    reason,
+                    &message,
                 ));
                 continue;
             },
@@ -6226,10 +6239,18 @@ fn routing_overlay_from_configmap(configmap: &ConfigMap) -> Option<routing_overl
 
 /// Validate the semantic envelope and its gateway scope.
 fn overlay_envelope_payload_matches(existing: &ConfigMap, desired: &ConfigMap, revision: &str) -> bool {
-    let (Some(existing_envelope), Some(desired_envelope)) = (
-        overlay_envelope_from_configmap(existing),
-        overlay_envelope_from_configmap(desired),
-    ) else {
+    let Some(mut raw) = existing
+        .data
+        .as_ref()
+        .and_then(|data| data.get(overlay_envelope::ENVELOPE_KEY))
+        .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
+    else {
+        return false;
+    };
+    let Ok(existing_envelope) = <overlay_envelope::OverlayEnvelope as serde::Deserialize>::deserialize(&raw) else {
+        return false;
+    };
+    let Some(desired_envelope) = overlay_envelope_from_configmap(desired) else {
         return false;
     };
 
@@ -6243,8 +6264,10 @@ fn overlay_envelope_payload_matches(existing: &ConfigMap, desired: &ConfigMap, r
         && existing_envelope.scope.gateway == desired_envelope.scope.gateway
         && existing_envelope.scope.namespace == desired_envelope.scope.namespace
         && existing_envelope.scope.local_site == desired_envelope.scope.local_site
-        && overlay_envelope::compute_semantic_digest(&existing_envelope.overlay)
-            .ok()
+        && raw
+            .get_mut("overlay")
+            .map(Value::take)
+            .and_then(overlay_envelope::stored_digest)
             .as_deref()
             == Some(revision)
 }
@@ -12645,6 +12668,30 @@ mod tests {
         let mut envelope = serde_json::from_str(payload).unwrap_or_else(|_| std::process::abort());
         mutate(&mut envelope);
         *payload = serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| std::process::abort());
+    }
+
+    #[test]
+    fn unknown_candidate_fields_require_repair_with_the_original_digest() {
+        let fixture = include_str!("../../../../tests/fixtures/overlay-contract/v1/valid-minimal.json");
+        let env: overlay_envelope::OverlayEnvelope =
+            serde_json::from_str(fixture).unwrap_or_else(|_| std::process::abort());
+        let desired = routing_overlay::build_overlay_configmap(&env.overlay, Some(&env), "test-net", "gw", "ns")
+            .unwrap_or_else(|_| std::process::abort());
+        assert!(overlay_configmap_matches(&desired, &desired, &env.revision.value));
+        let mut stored = desired.clone();
+        let text = stored
+            .data
+            .as_mut()
+            .unwrap_or_else(|| std::process::abort())
+            .get_mut(overlay_envelope::ENVELOPE_KEY)
+            .unwrap_or_else(|| std::process::abort());
+        let mut raw: Value = serde_json::from_str(text).unwrap_or_else(|_| std::process::abort());
+        raw.pointer_mut("/overlay/candidates/0")
+            .and_then(Value::as_object_mut)
+            .unwrap_or_else(|| std::process::abort())
+            .insert("future_field".to_owned(), serde_json::json!({"mode": "x"}));
+        *text = serde_json::to_string(&raw).unwrap_or_else(|_| std::process::abort());
+        assert!(!overlay_configmap_matches(&stored, &desired, &env.revision.value));
     }
 
     #[test]
