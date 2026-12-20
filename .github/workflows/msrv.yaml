@@ -29,7 +29,7 @@ jobs:
 
   msrv:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -44,7 +44,19 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: |
+            . -> target
+            crates/gateway -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check workspace compiles on MSRV
-        run: cargo +1.96.0 check --workspace
+        run: cargo +1.96.0 check --locked --workspace
+
+      # The Gateway has its own workspace and lockfile.
+      - name: Check Gateway and Policy profiles on MSRV
+        working-directory: crates/gateway
+        run: |
+          cargo +1.96.0 check --locked --workspace
+          for features in fips fips,policy-jwt-fips policy-jwt-fips; do
+            cargo +1.96.0 check --locked --workspace --no-default-features --features "$features"
+          done
