@@ -327,7 +327,12 @@ fn inputs(metrics: &SiteMetrics, consecutive_failures: u32, at: OffsetDateTime, 
             .metric_freshness
             .get(key)
             .and_then(|evidence| evidence.sample_at)
-            .and_then(|sample_at| u64::try_from((at - sample_at).whole_seconds()).ok())
+            .and_then(|sample_at| {
+                let elapsed = at
+                    .unix_timestamp_nanos()
+                    .saturating_sub(sample_at.unix_timestamp_nanos());
+                u64::try_from(elapsed.div_euclid(1_000_000_000)).ok()
+            })
             .is_some_and(|age| age > stale_after);
         if stale { None } else { value }
     };

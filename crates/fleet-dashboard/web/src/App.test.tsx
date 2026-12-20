@@ -73,8 +73,9 @@ describe('App', () => {
 
   it('shows data sources, passes placed sites to the map and lists every site in the roster', async () => {
     render(<App />)
-    expect(await screen.findByText('Inventory · epp-clusters')).toBeInTheDocument()
-    expect(screen.getByText('Metrics · site Prometheus')).toBeInTheDocument()
+    const sources = await screen.findByRole('group', { name: 'Dashboard data sources' })
+    expect(sources).toHaveTextContent('Inventory · epp-clusters')
+    expect(sources).toHaveTextContent('Metrics · site Prometheus')
     expect(screen.queryByText('aigrid-ds-hub')).not.toBeInTheDocument()
     const lab = await screen.findByRole('option', { name: /Lab rack/ })
     expect(lab).toHaveTextContent('no position')
@@ -224,8 +225,8 @@ describe('App', () => {
 
   it('fills the summary tiles from the snapshot', async () => {
     render(<App />)
-    await screen.findByText('Inventory · epp-clusters')
-    expect(within(screen.getByRole('group', { name: 'GPUs' })).getByText('64')).toBeInTheDocument()
+    const gpus = await screen.findByRole('group', { name: 'GPUs' })
+    expect(within(gpus).getByText('64')).toBeInTheDocument()
     expect(within(screen.getByRole('group', { name: 'Utilization' })).getByText('67%')).toBeInTheDocument()
     expect(within(screen.getByRole('group', { name: 'Sites' })).getByText('1 placed · 1 unplaced')).toBeInTheDocument()
   })

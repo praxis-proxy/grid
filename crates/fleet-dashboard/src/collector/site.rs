@@ -191,7 +191,8 @@ impl SitePoller<'_> {
         at: OffsetDateTime,
     ) -> Option<Result<Option<OffsetDateTime>, MetricsError>> {
         let mut query = self.queries.query(key);
-        if query.sample_time_promql.is_empty() {
+        // Demo values are synthetic and have no Prometheus sample timestamp.
+        if matches!(self.source, Source::Demo) || query.sample_time_promql.is_empty() {
             return None;
         }
         query.promql = std::mem::take(&mut query.sample_time_promql);
@@ -408,7 +409,8 @@ mod tests {
         metrics::{
             PerSiteSource, Sample, Source,
             testing::{
-                EMPTY, FakePrometheus, TOKEN, fake_for, healthy_answers, install_provider, one, refused_base, secrets,
+                EMPTY, FakePrometheus, SAMPLE_TIME, TOKEN, fake_for, healthy_answers, install_provider, one,
+                refused_base, secrets,
             },
         },
         model::{ModelCount, TenantShare},
@@ -464,7 +466,7 @@ mod tests {
         let mut answers = healthy_answers();
         answers.insert("queueDepth", (200, one(0.0)));
         answers.insert("readyEndpoints", (200, EMPTY.to_owned()));
-        let current = 1_757_160_000.0;
+        let current = f64::from(SAMPLE_TIME);
         let oldest = current - 120.0;
         let base = fake_for(&queries, &answers)
             .answer(
@@ -715,7 +717,7 @@ mod tests {
     }
 
     fn now() -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(1_757_160_000).unwrap()
+        OffsetDateTime::from_unix_timestamp(i64::from(SAMPLE_TIME)).unwrap()
     }
 
     async fn collect(queries: &QuerySet, base: &str) -> SiteMetrics {

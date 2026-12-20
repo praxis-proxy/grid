@@ -16,7 +16,7 @@ describe('MapLegend', () => {
     expect(legend).not.toHaveTextContent('topology')
     expect(legend.querySelectorAll('circle').length).toBeGreaterThanOrEqual(3)
     expect(legend.querySelector('line')).toBeNull()
-    expect(legend.querySelector('polygon')).toBeNull()
+    expect(screen.getByRole('img', { name: 'unknown' }).querySelector('polygon')).not.toBeNull()
   })
 
   it('keeps site glyph guidance compact on mobile', () => {
