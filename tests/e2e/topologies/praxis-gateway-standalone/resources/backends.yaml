@@ -35,7 +35,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: httpd
-          image: docker.io/library/busybox:1.37
+          image: docker.io/library/busybox:1.38
           command: ["httpd", "-f", "-v", "-p", "8080", "-h", "/www"]
           ports:
             - name: http
@@ -107,7 +107,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: httpd
-          image: docker.io/library/busybox:1.37
+          image: docker.io/library/busybox:1.38
           command: ["httpd", "-f", "-v", "-p", "8080", "-h", "/www"]
           ports:
             - name: http

@@ -26,7 +26,7 @@ spec:
     {{- include "grid-enrollment.testPodSecurityContext" . | nindent 4 }}
   containers:
     - name: readiness-check
-      image: busybox:1.37
+      image: busybox:1.38
       securityContext:
         {{- toYaml .Values.enrollment.securityContext | nindent 8 }}
       command:
