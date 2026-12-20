@@ -189,7 +189,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: curl
-      image: curlimages/curl:8.12.1
+      image: curlimages/curl:8.24.0
       command: [sh, -c, "sleep 2147483647"]
       env:
         - name: SCRAPER_TOKEN

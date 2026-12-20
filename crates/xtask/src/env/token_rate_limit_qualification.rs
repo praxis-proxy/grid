@@ -55,7 +55,7 @@ const QUOTA_KEY_PREFIX: &str = "praxis:grid-token-rate-limit";
 /// Valkey deployment name (west only).
 const VALKEY_DEPLOY: &str = "valkey";
 /// Pinned curl image for in-cluster probes.
-const CURL_IMAGE: &str = "curlimages/curl:8.12.1";
+const CURL_IMAGE: &str = "curlimages/curl:8.24.0";
 /// Rule capacity in tokens for the shared Alice budget.
 const CAPACITY_TOKENS: u32 = 60;
 /// Reserved tokens per admitted request.
