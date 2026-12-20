@@ -60,3 +60,13 @@ jobs:
           for features in fips fips,policy-jwt-fips policy-jwt-fips; do
             cargo +1.96.0 check --locked --workspace --no-default-features --features "$features"
           done
+
+      # Check each root profile separately so default features cannot mask gaps.
+      - name: Check root FIPS profiles on MSRV
+        run: |
+          cargo +1.96.0 check --locked -p grid-fips --features runtime
+          cargo +1.96.0 check --locked -p grid-openssl-fips --features runtime
+          for package in certs enrollment swim operator grid-overlay-sync; do
+            cargo +1.96.0 check --locked -p "$package" --no-default-features --features fips
+          done
+          cargo +1.96.0 check --locked -p enrollment --no-default-features --features fips,sar,bootstrap
