@@ -50,6 +50,7 @@ const unplaced = makeSite({
 
 describe('App', () => {
   beforeEach(() => {
+    stubMatchMedia(false)
     FakeEventSource.reset()
     vi.stubGlobal('EventSource', FakeEventSource)
     stubFetchRoutes({
@@ -186,10 +187,10 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', { name: 'marker aigrid-ds-spoke1' }))
     expect(screen.getByRole('option', { name: /Ohio/ })).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByRole('heading', { name: 'Ohio' })).toBeInTheDocument()
-    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('280px minmax(0,1fr) 340px')
+    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('280px minmax(0px, 1fr) 340px')
     fireEvent.click(screen.getByRole('button', { name: 'Close panel' }))
     expect(screen.getByRole('option', { name: /Ohio/ })).toHaveAttribute('aria-selected', 'false')
-    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('280px minmax(0,1fr)')
+    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('280px minmax(0px, 1fr)')
     fireEvent.click(screen.getByRole('option', { name: /Ohio/ }))
     expect(screen.getByTestId('fleet-map')).toHaveAttribute('data-selected', 'aigrid-ds-spoke1')
   })
@@ -198,7 +199,7 @@ describe('App', () => {
     render(<App />)
     await screen.findByRole('option', { name: /Ohio/ })
     fireEvent.click(screen.getByRole('button', { name: 'Collapse roster' }))
-    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('56px minmax(0,1fr)')
+    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('56px minmax(0px, 1fr)')
     expect(screen.getByRole('button', { name: 'Ohio' })).toBeInTheDocument()
   })
 
@@ -207,7 +208,7 @@ describe('App', () => {
     render(<App />)
     // Wait for the snapshot so no overlay covers the roster.
     await screen.findByRole('button', { name: 'Ohio' })
-    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('56px minmax(0,1fr)')
+    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('56px minmax(0px, 1fr)')
     expect(screen.getByRole('button', { name: 'Expand roster' })).toBeDisabled()
   })
 
@@ -218,7 +219,7 @@ describe('App', () => {
     const toggle = screen.getByRole('button', { name: 'Collapse roster' })
     expect(toggle).not.toBeDisabled()
     fireEvent.click(toggle)
-    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('56px minmax(0,1fr)')
+    expect(screen.getByRole('main').style.gridTemplateColumns).toBe('56px minmax(0px, 1fr)')
   })
 
   it('fills the summary tiles from the snapshot', async () => {

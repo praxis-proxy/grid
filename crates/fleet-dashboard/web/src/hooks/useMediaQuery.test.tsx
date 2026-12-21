@@ -6,6 +6,7 @@ describe('useMediaQuery', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   it('is false when matchMedia is unavailable', () => {
+    vi.stubGlobal('matchMedia', undefined)
     const { result } = renderHook(() => useMediaQuery(NARROW_SCREEN_QUERY))
     expect(result.current).toBe(false)
   })
