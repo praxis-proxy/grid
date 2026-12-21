@@ -158,7 +158,7 @@ pub(crate) async fn collect_provider_signals(
                     }
                 },
                 Err(class) => {
-                    crate::metrics::record_provider_scrape(crate::readiness::provider_of(&key), class.as_str());
+                    crate::metrics::record_provider_scrape(crate::readiness::provider_of(&key), class.into());
                     readiness.record_failure(&key, class, Instant::now());
                 },
             }
@@ -215,7 +215,10 @@ fn record_scrape(
         })
         .collect();
     if !crate::signals::peer_signal_values_in_range(&raw_observations) {
-        crate::metrics::record_provider_scrape(crate::readiness::provider_of(key), "parse");
+        crate::metrics::record_provider_scrape(
+            crate::readiness::provider_of(key),
+            crate::readiness::ScrapeClass::Parse.into(),
+        );
         readiness.record_failure(key, crate::readiness::ScrapeClass::Parse, Instant::now());
         return true;
     }
@@ -234,7 +237,10 @@ fn record_scrape(
         .chain(latency)
         .collect();
     if !crate::signals::peer_signal_values_in_range(&observations) {
-        crate::metrics::record_provider_scrape(crate::readiness::provider_of(key), "parse");
+        crate::metrics::record_provider_scrape(
+            crate::readiness::provider_of(key),
+            crate::readiness::ScrapeClass::Parse.into(),
+        );
         readiness.record_failure(key, crate::readiness::ScrapeClass::Parse, Instant::now());
         return true;
     }
@@ -299,11 +305,11 @@ fn units_reporting(parsed: &[crate::signals::Observation], pool: Option<&str>) -
 /// `no_series`, returned as the message naming what was missing.
 fn count_scrape(provider: &str, plan: &SignalScrapePlan<'_>, pool: Option<&str>, ready: Option<f64>) -> Option<String> {
     if ready.is_some() {
-        crate::metrics::record_provider_scrape(provider, "success");
+        crate::metrics::record_provider_scrape(provider, crate::metrics::ProviderScrapeResult::Success);
         crate::metrics::set_provider_last_scrape_success(provider, std::time::SystemTime::now());
         return None;
     }
-    crate::metrics::record_provider_scrape(provider, "no_series");
+    crate::metrics::record_provider_scrape(provider, crate::metrics::ProviderScrapeResult::NoSeries);
     let series = plan.ready_names().join(" or ");
     Some(match pool {
         Some(pool) => format!("metrics reachable, but no {series} series for poolName {pool}"),

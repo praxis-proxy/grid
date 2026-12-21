@@ -120,11 +120,11 @@ pub async fn reconcile(site: Arc<GridSite>, ctx: Arc<SiteContext>) -> Result<Act
         let start = std::time::Instant::now();
         let result = evaluate_gateway(&probe_site, client.as_ref(), &network).await;
         let tls_mode = if is_plaintext_transport(&probe_site) {
-            "Plaintext"
+            crate::metrics::ProbeTlsMode::Plaintext
         } else {
-            "Mutual"
+            crate::metrics::ProbeTlsMode::Mutual
         };
-        crate::metrics::record_probe(result.as_reason(), tls_mode, start.elapsed());
+        crate::metrics::record_probe(&result, tls_mode, start.elapsed());
         Some(result)
     } else {
         None
@@ -591,18 +591,6 @@ fn resolve_pins(site: &GridSite) -> Result<Vec<CanonicalFingerprint>, GatewayPro
     }
 }
 
-/// Bounded label for a [`GridSitePhase`] value in metrics.
-pub(crate) fn phase_label(phase: &GridSitePhase) -> &'static str {
-    match phase {
-        GridSitePhase::Pending => "Pending",
-        GridSitePhase::Discovered => "Discovered",
-        GridSitePhase::Connecting => "Connecting",
-        GridSitePhase::Active => "Active",
-        GridSitePhase::Unreachable => "Unreachable",
-        GridSitePhase::Left => "Left",
-    }
-}
-
 /// Whether the site's egress transport is plaintext (no TLS).
 fn is_plaintext_transport(site: &GridSite) -> bool {
     site.spec
@@ -743,8 +731,7 @@ async fn update_status(
             tracing::warn!(error = %e, "failed to publish GridSite event");
         }
 
-        let from_label = current_phase.map_or("None", phase_label);
-        crate::metrics::record_phase_transition(from_label, phase_label(phase), reason);
+        crate::metrics::record_phase_transition(current_phase, phase, reason);
     }
 
     Ok(())

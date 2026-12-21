@@ -5,9 +5,23 @@
 
 use std::{sync::LazyLock, time::Duration};
 
+use grid_client::RequestOutcome;
 use prometheus::{
     Encoder as _, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry, TextEncoder, proto::MetricFamily,
+};
+
+use crate::{
+    crd::{grid_network::RegionalPolicyMode, grid_site::GridSitePhase, inference_provider::ProviderPhase},
+    readiness::ScrapeClass,
+    resources::{
+        gateway_probe::GatewayProbeOutcome,
+        mcp_probe::{McpProbeOutcome, mcp_probe_outcome_label},
+        regional_policy::RegionalPolicyDecision,
+    },
+    served_models::ModelDiscoveryFailureReason,
+    signals::PeerSignalRefusal,
+    unelected::WaitingReason,
 };
 
 // ---------------------------------------------------------------------------
@@ -68,6 +82,78 @@ impl SignalsShedLimit {
             Self::Source => "source",
             Self::Peer => "peer",
             Self::Silent => "silent",
+        }
+    }
+}
+
+/// Closed TLS-mode label set for `grid_gateway_probe_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeTlsMode {
+    /// Mutual TLS using the Grid identity.
+    Mutual,
+    /// Plaintext transport.
+    Plaintext,
+    /// Legacy test/configuration spelling for mutual TLS.
+    Mtls,
+}
+
+impl ProbeTlsMode {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mutual => "Mutual",
+            Self::Plaintext => "Plaintext",
+            Self::Mtls => "mtls",
+        }
+    }
+}
+
+/// Closed result set for `grid_provider_scrapes_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderScrapeResult {
+    /// The scrape produced the expected ready-endpoint series.
+    Success,
+    /// The scrape answered but lacked the expected series.
+    NoSeries,
+    /// The scrape failed with this bounded class.
+    Failure(ScrapeClass),
+}
+
+impl ProviderScrapeResult {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::NoSeries => "no_series",
+            Self::Failure(class) => class.as_str(),
+        }
+    }
+}
+
+impl From<ScrapeClass> for ProviderScrapeResult {
+    fn from(class: ScrapeClass) -> Self {
+        Self::Failure(class)
+    }
+}
+
+/// Closed store set for relay truncation metrics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayStore {
+    /// This site's own signal store.
+    Site,
+    /// Signals collected from peers.
+    Peers,
+}
+
+impl RelayStore {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Site => "site",
+            Self::Peers => "peers",
         }
     }
 }
@@ -639,9 +725,13 @@ pub(crate) fn record_gateway_feedback(event: GatewayFeedbackEvent) {
 /// Callers must pass only the stable labels exposed by
 /// `resources::regional_policy`; this API intentionally receives no inventory
 /// identifiers or policy values.
-pub(crate) fn record_regional_policy_candidate(mode: &str, outcome: &str, reason: &str) {
+pub(crate) fn record_regional_policy_candidate(mode: RegionalPolicyMode, decision: RegionalPolicyDecision) {
+    let (outcome, reason) = match decision {
+        RegionalPolicyDecision::Permitted { group } => ("permitted", group.as_label()),
+        RegionalPolicyDecision::Excluded { reason } => ("excluded", reason.as_metric_label()),
+    };
     REGIONAL_POLICY_CANDIDATES
-        .with_label_values(&[mode, outcome, reason])
+        .with_label_values(&[mode.as_metric_label(), outcome, reason])
         .inc();
 }
 
@@ -676,7 +766,8 @@ static SIGNALS_RELAY_PROVIDER_BATCHES_OMITTED: LazyLock<IntCounterVec> = LazyLoc
 });
 
 /// Count what `rendered` left out of the relay for `store` (`site` or `peers`).
-pub fn record_relay_truncated(store: &str, rendered: &crate::signals::Rendered) {
+pub fn record_relay_truncated(store: RelayStore, rendered: &crate::signals::Rendered) {
+    let store = store.as_str();
     if rendered.targets_dropped > 0 {
         SIGNALS_RELAY_TRUNCATED
             .with_label_values(&[store, "target"])
@@ -1051,13 +1142,15 @@ static MODEL_DISCOVERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 // ---------------------------------------------------------------------------
 
 /// Record a completed gateway probe.
-pub(crate) fn record_probe(outcome: &str, tls_mode: &str, duration: Duration) {
-    PROBE_TOTAL.with_label_values(&[outcome, tls_mode]).inc();
+pub(crate) fn record_probe(outcome: &GatewayProbeOutcome, tls_mode: ProbeTlsMode, duration: Duration) {
+    PROBE_TOTAL
+        .with_label_values(&[outcome.as_reason(), tls_mode.as_str()])
+        .inc();
     PROBE_DURATION.observe(duration.as_secs_f64());
 }
 
 /// Set each site's phase series and remove the series of sites no longer present.
-pub(crate) fn set_site_phases<S: AsRef<str>>(phases: impl IntoIterator<Item = (S, &'static str)>) {
+pub(crate) fn set_site_phases<S: AsRef<str>>(phases: impl IntoIterator<Item = (S, GridSitePhase)>) {
     let mut tracked = SITE_PHASE_SITES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1067,7 +1160,7 @@ pub(crate) fn set_site_phases<S: AsRef<str>>(phases: impl IntoIterator<Item = (S
         for phase in SITE_PHASES {
             SITE_PHASE
                 .with_label_values(&[site, phase])
-                .set(i64::from(phase == current));
+                .set(i64::from(phase == current.as_metric_label()));
         }
         present.insert(site.to_owned());
     }
@@ -1085,7 +1178,7 @@ pub(crate) fn set_site_phases<S: AsRef<str>>(phases: impl IntoIterator<Item = (S
 
 /// Remove every site phase series, for when the sites cannot be listed.
 pub(crate) fn clear_site_phases() {
-    set_site_phases(std::iter::empty::<(&str, &'static str)>());
+    set_site_phases(std::iter::empty::<(&str, GridSitePhase)>());
 }
 
 /// Whether series refreshed at `refreshed` are too old to report at `now`.
@@ -1107,14 +1200,28 @@ fn expire_site_phases() {
 }
 
 /// Record a `GridSite` phase transition.
-pub(crate) fn record_phase_transition(from: &str, to: &str, reason: &str) {
-    PHASE_TRANSITIONS.with_label_values(&[from, to, reason]).inc();
+pub(crate) fn record_phase_transition(from: Option<&GridSitePhase>, to: &GridSitePhase, reason: &str) {
+    PHASE_TRANSITIONS
+        .with_label_values(&[
+            from.map_or("None", GridSitePhase::as_metric_label),
+            to.as_metric_label(),
+            reason,
+        ])
+        .inc();
 }
 
 /// Record an `AgentToolProvider` phase transition.
-pub(crate) fn record_agent_tool_provider_phase_transition(from: &str, to: &str, reason: &str) {
+pub(crate) fn record_agent_tool_provider_phase_transition(
+    from: Option<&ProviderPhase>,
+    to: &ProviderPhase,
+    reason: &str,
+) {
     AGENT_TOOL_PROVIDER_PHASE_TRANSITIONS
-        .with_label_values(&[from, to, reason])
+        .with_label_values(&[
+            from.map_or("None", ProviderPhase::as_metric_label),
+            to.as_metric_label(),
+            reason,
+        ])
         .inc();
 }
 
@@ -1154,8 +1261,10 @@ fn sweep_tools_cut(
 }
 
 /// Record a completed `AgentToolProvider` MCP `tools/list` probe attempt.
-pub(crate) fn record_mcp_probe(outcome: &str, duration: Duration) {
-    MCP_PROBE_TOTAL.with_label_values(&[outcome]).inc();
+pub(crate) fn record_mcp_probe(outcome: &McpProbeOutcome, duration: Duration) {
+    MCP_PROBE_TOTAL
+        .with_label_values(&[mcp_probe_outcome_label(outcome)])
+        .inc();
     MCP_PROBE_DURATION.observe(duration.as_secs_f64());
 }
 
@@ -1165,8 +1274,10 @@ pub(crate) fn record_model_discovery_success(provider: &str) {
 }
 
 /// Record a failed served-model discovery poll; `reason` must be bounded.
-pub(crate) fn record_model_discovery_failure(provider: &str, reason: &str) {
-    MODEL_DISCOVERY_TOTAL.with_label_values(&[provider, reason]).inc();
+pub(crate) fn record_model_discovery_failure(provider: &str, reason: ModelDiscoveryFailureReason) {
+    MODEL_DISCOVERY_TOTAL
+        .with_label_values(&[provider, reason.as_str()])
+        .inc();
 }
 
 /// Record a finished peer poll, retries included.
@@ -1174,7 +1285,14 @@ pub(crate) fn record_model_discovery_failure(provider: &str, reason: &str) {
 /// `outcome` is the outcome of the last attempt, so a poll that succeeded after
 /// two retries records one success here and two retries in
 /// [`record_peer_retry`]. Availability and cost are separate questions.
-pub(crate) fn record_peer_poll(peer: &str, outcome: &str, duration: Duration, bytes: usize, slow_after: Duration) {
+pub(crate) fn record_peer_poll(
+    peer: &str,
+    outcome: RequestOutcome,
+    duration: Duration,
+    bytes: usize,
+    slow_after: Duration,
+) {
+    let outcome = outcome.as_str();
     note_peer(peer, Some((PeerSeries::Poll, outcome)));
     PEER_POLL_TOTAL.with_label_values(&[peer, outcome]).inc();
     PEER_POLL_DURATION
@@ -1191,8 +1309,8 @@ pub(crate) fn record_peer_poll(peer: &str, outcome: &str, duration: Duration, by
 }
 
 /// Count one scrape of `provider` with `result`.
-pub(crate) fn record_provider_scrape(provider: &str, result: &str) {
-    PROVIDER_SCRAPES.with_label_values(&[provider, result]).inc();
+pub(crate) fn record_provider_scrape(provider: &str, result: ProviderScrapeResult) {
+    PROVIDER_SCRAPES.with_label_values(&[provider, result.as_str()]).inc();
 }
 
 /// Record that `provider` last scraped with its ready-endpoint series at `at`.
@@ -1225,15 +1343,17 @@ pub(crate) fn forget_provider_scrapes(provider: &str) {
 
 /// Count a peer observation this hub refused: `relayed_site`, `skew`, `name`, `provider`, `value`, or
 /// `provider_cap`.
-pub(crate) fn record_peer_signal_refused(peer: &str, reason: &str) {
+pub(crate) fn record_peer_signal_refused(peer: &str, reason: PeerSignalRefusal) {
+    let reason = reason.as_str();
     note_peer(peer, Some((PeerSeries::Refused, reason)));
     PEER_SIGNALS_REFUSED.with_label_values(&[peer, reason]).inc();
 }
 
 /// Record an attempt that failed and will be tried again.
-pub(crate) fn record_peer_retry(peer: &str, reason: &str) {
-    note_peer(peer, Some((PeerSeries::Retry, reason)));
-    PEER_POLL_RETRIES.with_label_values(&[peer, reason]).inc();
+pub(crate) fn record_peer_retry(peer: &str, outcome: RequestOutcome) {
+    let outcome = outcome.as_str();
+    note_peer(peer, Some((PeerSeries::Retry, outcome)));
+    PEER_POLL_RETRIES.with_label_values(&[peer, outcome]).inc();
 }
 
 /// Record whether this site can currently collect from a peer.
@@ -1262,10 +1382,10 @@ pub(crate) fn set_lease_held(held: bool) {
 }
 
 /// Report why this replica is not contending for the lease, or that it is.
-pub(crate) fn set_lease_waiting(reason: Option<&str>) {
-    for known in ["unelected_replica", "replicas_unreadable"] {
+pub(crate) fn set_lease_waiting(reason: Option<WaitingReason>) {
+    for known in [WaitingReason::UnelectedReplica, WaitingReason::ReplicasUnreadable] {
         LEASE_WAITING
-            .with_label_values(&[known])
+            .with_label_values(&[known.as_str()])
             .set(i64::from(reason == Some(known)));
     }
 }
@@ -1454,6 +1574,7 @@ pub fn encode_metrics() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resources::regional_policy::{RegionalPolicyExclusionReason, RegionalPolicyGroup};
 
     /// The scrape as text.
     fn scrape() -> String {
@@ -1462,9 +1583,15 @@ mod tests {
 
     /// Every peer series, set once for `peer`.
     fn record_every_peer_series(peer: &str) {
-        record_peer_poll(peer, "ok", Duration::from_millis(1), 10, Duration::from_secs(1));
-        record_peer_retry(peer, "timeout");
-        record_peer_signal_refused(peer, "skew");
+        record_peer_poll(
+            peer,
+            RequestOutcome::Ok,
+            Duration::from_millis(1),
+            10,
+            Duration::from_secs(1),
+        );
+        record_peer_retry(peer, RequestOutcome::Timeout);
+        record_peer_signal_refused(peer, PeerSignalRefusal::Skew);
         record_peer_catalog(peer, PeerCatalogOutcome::Replaced);
         set_peer_collection_up(peer, true, std::time::SystemTime::now());
         set_peer_signals_reachable(peer, true);
@@ -1489,6 +1616,27 @@ mod tests {
             (SiteIdentityRenewalResult::Expired.as_str(), "expired"),
             (SiteIdentityRenewalResult::Refused.as_str(), "refused"),
             (SiteIdentityRenewalResult::Failed.as_str(), "failed"),
+            (ProbeTlsMode::Mutual.as_str(), "Mutual"),
+            (ProbeTlsMode::Plaintext.as_str(), "Plaintext"),
+            (ProbeTlsMode::Mtls.as_str(), "mtls"),
+            (ProviderScrapeResult::Success.as_str(), "success"),
+            (ProviderScrapeResult::NoSeries.as_str(), "no_series"),
+            (ProviderScrapeResult::Failure(ScrapeClass::Tls).as_str(), "tls"),
+            (RelayStore::Site.as_str(), "site"),
+            (RelayStore::Peers.as_str(), "peers"),
+            (PeerSignalRefusal::ProviderCap.as_str(), "provider_cap"),
+            (PeerSignalRefusal::Name.as_str(), "name"),
+            (PeerSignalRefusal::Provider.as_str(), "provider"),
+            (PeerSignalRefusal::Value.as_str(), "value"),
+            (PeerSignalRefusal::RelayedSite.as_str(), "relayed_site"),
+            (PeerSignalRefusal::Skew.as_str(), "skew"),
+            (ModelDiscoveryFailureReason::HttpStatus.as_str(), "http_status"),
+            (
+                ModelDiscoveryFailureReason::InvalidResponse.as_str(),
+                "invalid_response",
+            ),
+            (WaitingReason::UnelectedReplica.as_str(), "unelected_replica"),
+            (WaitingReason::ReplicasUnreadable.as_str(), "replicas_unreadable"),
         ] {
             assert_eq!(actual, expected);
         }
@@ -1672,7 +1820,7 @@ mod tests {
         let bytes_before = bytes.get();
         let invalid_before = invalid.get();
         record_relay_truncated(
-            "peers",
+            RelayStore::Peers,
             &crate::signals::Rendered {
                 providers_omitted_by_rows: 2,
                 providers_omitted_by_bytes: 3,
@@ -1698,8 +1846,18 @@ mod tests {
         let permitted_before = permitted.get();
         let excluded_before = excluded.get();
 
-        record_regional_policy_candidate("affinity", "permitted", "preferred");
-        record_regional_policy_candidate("locked", "excluded", "region_not_allowed");
+        record_regional_policy_candidate(
+            RegionalPolicyMode::Affinity,
+            RegionalPolicyDecision::Permitted {
+                group: RegionalPolicyGroup::Preferred,
+            },
+        );
+        record_regional_policy_candidate(
+            RegionalPolicyMode::Locked,
+            RegionalPolicyDecision::Excluded {
+                reason: RegionalPolicyExclusionReason::RegionNotAllowed,
+            },
+        );
 
         assert_eq!(permitted.get(), permitted_before + 1);
         assert_eq!(excluded.get(), excluded_before + 1);
@@ -1731,7 +1889,11 @@ mod tests {
 
     #[test]
     fn record_probe_increments_counter() {
-        record_probe("Verified", "mtls", Duration::from_millis(42));
+        record_probe(
+            &GatewayProbeOutcome::Verified,
+            ProbeTlsMode::Mtls,
+            Duration::from_millis(42),
+        );
         let val = PROBE_TOTAL.with_label_values(&["Verified", "mtls"]).get();
         assert!(val >= 1, "probe counter should be >= 1, got {val}");
     }
@@ -1768,7 +1930,7 @@ mod tests {
     #[test]
     fn a_site_phase_is_one_state_set_that_follows_transitions_and_goes_with_its_site() {
         let (hub, east) = ("site-phase-test-hub", "site-phase-test-east");
-        set_site_phases([(hub, "Discovered"), (east, "Pending")]);
+        set_site_phases([(hub, GridSitePhase::Discovered), (east, GridSitePhase::Pending)]);
         let ones = |site| {
             site_phase_series(site)
                 .into_iter()
@@ -1779,19 +1941,19 @@ mod tests {
         assert_eq!(site_phase_series(hub).len(), SITE_PHASES.len(), "one series per phase");
         assert_eq!(ones(hub), ["Discovered"]);
 
-        set_site_phases([(hub, "Active"), (east, "Pending")]);
+        set_site_phases([(hub, GridSitePhase::Active), (east, GridSitePhase::Pending)]);
         assert_eq!(ones(hub), ["Active"], "the transition moves the 1");
 
-        set_site_phases([(hub, "Active")]);
+        set_site_phases([(hub, GridSitePhase::Active)]);
         assert!(site_phase_series(east).is_empty(), "a deleted site's series go with it");
         assert_eq!(ones(hub), ["Active"]);
-        set_site_phases(std::iter::empty::<(&str, &'static str)>());
+        set_site_phases(std::iter::empty::<(&str, GridSitePhase)>());
         assert!(site_phase_series(hub).is_empty());
     }
 
     #[test]
     fn record_phase_transition_increments_counter() {
-        record_phase_transition("Connecting", "Active", "TlsVerified");
+        record_phase_transition(Some(&GridSitePhase::Connecting), &GridSitePhase::Active, "TlsVerified");
         let val = PHASE_TRANSITIONS
             .with_label_values(&["Connecting", "Active", "TlsVerified"])
             .get();
@@ -1800,7 +1962,11 @@ mod tests {
 
     #[test]
     fn record_agent_tool_provider_phase_transition_increments_counter() {
-        record_agent_tool_provider_phase_transition("Pending", "Available", "SitesMatched");
+        record_agent_tool_provider_phase_transition(
+            Some(&ProviderPhase::Pending),
+            &ProviderPhase::Available,
+            "SitesMatched",
+        );
         let val = AGENT_TOOL_PROVIDER_PHASE_TRANSITIONS
             .with_label_values(&["Pending", "Available", "SitesMatched"])
             .get();
@@ -1812,21 +1978,25 @@ mod tests {
 
     #[test]
     fn probe_duration_records_observation() {
-        record_probe("ConnectTimeout", "mtls", Duration::from_millis(100));
+        record_probe(
+            &GatewayProbeOutcome::ConnectTimeout,
+            ProbeTlsMode::Mtls,
+            Duration::from_millis(100),
+        );
         let count = PROBE_DURATION.get_sample_count();
         assert!(count >= 1, "histogram should have at least 1 observation");
     }
 
     #[test]
     fn record_mcp_probe_increments_counter_by_outcome() {
-        record_mcp_probe("Success", Duration::from_millis(12));
+        record_mcp_probe(&McpProbeOutcome::Success(Vec::new()), Duration::from_millis(12));
         let val = MCP_PROBE_TOTAL.with_label_values(&["Success"]).get();
         assert!(val >= 1, "mcp probe counter should be >= 1, got {val}");
     }
 
     #[test]
     fn record_mcp_probe_records_duration_observation() {
-        record_mcp_probe("Unreachable", Duration::from_millis(250));
+        record_mcp_probe(&McpProbeOutcome::Unreachable, Duration::from_millis(250));
         let count = MCP_PROBE_DURATION.get_sample_count();
         assert!(
             count >= 1,
@@ -1836,7 +2006,7 @@ mod tests {
 
     #[test]
     fn encode_metrics_includes_mcp_probe_metrics() {
-        record_mcp_probe("AuthRejected", Duration::from_millis(5));
+        record_mcp_probe(&McpProbeOutcome::AuthRejected, Duration::from_millis(5));
         let buf = encode_metrics();
         let text = String::from_utf8(buf).unwrap_or_else(|_| std::process::abort());
         assert!(
@@ -1851,7 +2021,11 @@ mod tests {
 
     #[test]
     fn encode_metrics_produces_prometheus_text() {
-        record_probe("ConnectionFailed", "mtls", Duration::from_millis(1));
+        record_probe(
+            &GatewayProbeOutcome::ConnectionFailed,
+            ProbeTlsMode::Mtls,
+            Duration::from_millis(1),
+        );
         let buf = encode_metrics();
         let text = String::from_utf8(buf).unwrap_or_else(|_| std::process::abort());
         assert!(
@@ -1867,9 +2041,9 @@ mod tests {
     #[test]
     fn provider_scrapes_are_counted_by_result_and_forgotten_with_the_provider() {
         let provider = "scrape-count-test";
-        record_provider_scrape(provider, "success");
-        record_provider_scrape(provider, "no_series");
-        record_provider_scrape(provider, "no_series");
+        record_provider_scrape(provider, ProviderScrapeResult::Success);
+        record_provider_scrape(provider, ProviderScrapeResult::NoSeries);
+        record_provider_scrape(provider, ProviderScrapeResult::NoSeries);
         set_provider_last_scrape_success(provider, std::time::UNIX_EPOCH + Duration::from_secs(42));
         assert_eq!(PROVIDER_SCRAPES.with_label_values(&[provider, "success"]).get(), 1);
         assert_eq!(PROVIDER_SCRAPES.with_label_values(&[provider, "no_series"]).get(), 2);

@@ -3410,11 +3410,12 @@ fn publish_site_phases(sites: &[GridSite]) {
 
 /// Each site's name and the phase its printer column shows. No status yet is Pending,
 /// the phase a new `GridSite` starts in.
-fn site_phases(sites: &[GridSite]) -> impl Iterator<Item = (&str, &'static str)> {
+fn site_phases(sites: &[GridSite]) -> impl Iterator<Item = (&str, GridSitePhase)> {
     sites.iter().filter_map(|site| {
-        let phase = site.status.as_ref().map_or("Pending", |status| {
-            crate::controller::grid_site::phase_label(&status.phase)
-        });
+        let phase = site
+            .status
+            .as_ref()
+            .map_or(GridSitePhase::Pending, |status| status.phase.clone());
         Some((site.metadata.name.as_deref()?, phase))
     })
 }
@@ -11002,7 +11003,11 @@ mod tests {
         ];
         assert_eq!(
             site_phases(&sites).collect::<Vec<_>>(),
-            [("hub", "Active"), ("east", "Pending"), ("west", "Unreachable")]
+            [
+                ("hub", GridSitePhase::Active),
+                ("east", GridSitePhase::Pending),
+                ("west", GridSitePhase::Unreachable)
+            ]
         );
     }
 

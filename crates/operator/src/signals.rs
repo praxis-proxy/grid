@@ -1975,7 +1975,7 @@ impl PollPeers {
                         break;
                     }
                     if counted == Counted::Yes {
-                        crate::metrics::record_peer_retry(peer, outcome.as_str());
+                        crate::metrics::record_peer_retry(peer, outcome);
                     }
                     if !self.wait_before_retry(peer, attempt, started, budget).await {
                         return (RequestOutcome::Cancelled, None, status);
@@ -2228,13 +2228,7 @@ impl<'poll> PollGuard<'poll> {
             return;
         }
         self.recorded = true;
-        crate::metrics::record_peer_poll(
-            self.peer,
-            outcome.as_str(),
-            self.started.elapsed(),
-            bytes,
-            self.slow_after,
-        );
+        crate::metrics::record_peer_poll(self.peer, outcome, self.started.elapsed(), bytes, self.slow_after);
         // Reachability is claimed only when the poll concluded: a cancelled
         // poll learned nothing, and marking it down would fake an outage.
         if outcome != RequestOutcome::Cancelled {
@@ -2576,17 +2570,49 @@ fn valid_provider(provider: &str) -> bool {
 }
 
 /// Why a hub refuses `observation` from a peer, `None` when it accepts it.
-fn refusal(observation: &Observation) -> Option<&'static str> {
+/// Closed reason set for `grid_peer_signals_refused_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerSignalRefusal {
+    /// The peer exceeded its provider-slot cap.
+    ProviderCap,
+    /// The metric name is outside the relay allowlist.
+    Name,
+    /// The `grid_provider` label is missing or invalid.
+    Provider,
+    /// The sample value is outside the accepted range.
+    Value,
+    /// The sample names a different originating site.
+    RelayedSite,
+    /// The sample timestamp is outside the accepted clock-skew bounds.
+    Skew,
+}
+
+impl PeerSignalRefusal {
+    /// Prometheus label value.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderCap => "provider_cap",
+            Self::Name => "name",
+            Self::Provider => "provider",
+            Self::Value => "value",
+            Self::RelayedSite => "relayed_site",
+            Self::Skew => "skew",
+        }
+    }
+}
+
+/// Why a peer sample is refused, when it is.
+fn refusal(observation: &Observation) -> Option<PeerSignalRefusal> {
     if !PEER_SIGNAL_NAMES.contains(&observation.metric.as_str()) {
-        Some("name")
+        Some(PeerSignalRefusal::Name)
     } else if observation
         .labels
         .get(PROVIDER_LABEL)
         .is_none_or(|provider| !valid_provider(provider))
     {
-        Some("provider")
+        Some(PeerSignalRefusal::Provider)
     } else if !in_range(observation) {
-        Some("value")
+        Some(PeerSignalRefusal::Value)
     } else {
         None
     }
@@ -2660,7 +2686,7 @@ fn bound_peer(observations: Vec<Observation>, peer: &str, slots: &mut Slots) -> 
             .is_some_and(|provider| accepted.contains(provider))
     });
     for _ in kept.len()..before {
-        crate::metrics::record_peer_signal_refused(peer, "provider_cap");
+        crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::ProviderCap);
     }
     kept
 }
@@ -2671,12 +2697,12 @@ fn project_peer(observations: Vec<Observation>, peer: &str) -> Vec<Observation> 
     let mut projected = BTreeMap::<String, usize>::new();
     for observation in observations {
         match refusal(&observation) {
-            Some("name") => {
+            Some(PeerSignalRefusal::Name) => {
                 if let Some(provider) = observation.labels.get(PROVIDER_LABEL) {
                     let removed = projected.entry(provider.clone()).or_default();
                     *removed = removed.saturating_add(1);
                 }
-                crate::metrics::record_peer_signal_refused(peer, "name");
+                crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::Name);
             },
             Some(reason) => crate::metrics::record_peer_signal_refused(peer, reason),
             None => kept.push(observation),
@@ -2721,7 +2747,7 @@ fn stamp_origin(observations: Vec<Observation>, peer: &str) -> Vec<Observation> 
     for mut observation in observations {
         match observation.labels.get(SITE_LABEL) {
             Some(site) if site != peer => {
-                crate::metrics::record_peer_signal_refused(peer, "relayed_site");
+                crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::RelayedSite);
             },
             _ => {
                 observation.labels.insert(SITE_LABEL.to_owned(), peer.to_owned());
@@ -3101,7 +3127,7 @@ fn reexpress_peer_ages(
                 kept.push(metadata);
             }
             rejected = rejected.saturating_add(1);
-            crate::metrics::record_peer_signal_refused(peer, "skew");
+            crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::Skew);
             continue;
         }
         let age = match (date_ms, observation.timestamp_ms.take()) {
@@ -3117,7 +3143,7 @@ fn reexpress_peer_ages(
                 metadata.age = Duration::from_millis(86_400_001);
                 kept.push(metadata);
             }
-            crate::metrics::record_peer_signal_refused(peer, "skew");
+            crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::Skew);
             rejected = rejected.saturating_add(1);
         }
     }
@@ -6715,7 +6741,7 @@ q{pool=\"d\"} 0.35
         let invalid_spread = peer_sample("llm_d_epp_std_dev_kv_cache_utilization", "pool-b", 1.01);
         assert_eq!(
             refusal(&invalid_spread),
-            Some("value"),
+            Some(PeerSignalRefusal::Value),
             "the KV-cache spread is a normalized share and must stay within one"
         );
     }
@@ -6724,7 +6750,13 @@ q{pool=\"d\"} 0.35
     fn resolved_provider_kv_cache_signal_rejects_out_of_range_peer_values() {
         let name = crate::readiness::KV_CACHE_SIGNAL;
         assert_eq!(refusal(&peer_sample(name, "pool-b", 0.6)), None);
-        assert_eq!(refusal(&peer_sample(name, "pool-b", 1.01)), Some("value"));
-        assert_eq!(refusal(&peer_sample(name, "pool-b", -0.01)), Some("value"));
+        assert_eq!(
+            refusal(&peer_sample(name, "pool-b", 1.01)),
+            Some(PeerSignalRefusal::Value)
+        );
+        assert_eq!(
+            refusal(&peer_sample(name, "pool-b", -0.01)),
+            Some(PeerSignalRefusal::Value)
+        );
     }
 }

@@ -3338,8 +3338,8 @@ fn local_relay(
     let peers = published
         .peers
         .render_bounded(target, collect, remaining.saturating_sub(site.body.len()), now);
-    operator::metrics::record_relay_truncated("site", &site);
-    operator::metrics::record_relay_truncated("peers", &peers);
+    operator::metrics::record_relay_truncated(operator::metrics::RelayStore::Site, &site);
+    operator::metrics::record_relay_truncated(operator::metrics::RelayStore::Peers, &peers);
     operator::metrics::record_relay_poll_rounds_omitted(rounds.rows_omitted);
     published.relay_capacity.observe(&site, &peers, rounds.rows_omitted);
     let mut body = rounds.body;

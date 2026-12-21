@@ -1317,18 +1317,13 @@ fn apply_regional_policy(
             let metadata = resolve_regional_policy_site_metadata(&candidate.site, sites, network_name);
             evaluator.evaluate(metadata)
         });
+        crate::metrics::record_regional_policy_candidate(evaluator.mode(), decision);
         match decision {
             RegionalPolicyDecision::Permitted { group } => {
-                crate::metrics::record_regional_policy_candidate(evaluator.mode_label(), "permitted", group.as_label());
                 candidate.regional_policy_group = Some(group);
                 true
             },
             RegionalPolicyDecision::Excluded { reason } => {
-                crate::metrics::record_regional_policy_candidate(
-                    evaluator.mode_label(),
-                    "excluded",
-                    reason.as_metric_label(),
-                );
                 tracing::debug!(
                     network = network_name,
                     candidate_site = %candidate.site,
