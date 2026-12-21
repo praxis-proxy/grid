@@ -26,6 +26,20 @@ pub enum ProviderKind {
     Vertex,
 }
 
+impl std::str::FromStr for ProviderKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "anthropic" => Ok(Self::Anthropic),
+            "bedrock" => Ok(Self::Bedrock),
+            "open_ai" => Ok(Self::OpenAi),
+            "vertex" => Ok(Self::Vertex),
+            _ => Err(format!("unknown provider kind: {value}")),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Backend Kind
 // ---------------------------------------------------------------------------
@@ -47,6 +61,20 @@ pub enum BackendKind {
 
     /// Model server on a remote grid cluster.
     Remote,
+}
+
+impl std::str::FromStr for BackendKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "api_provider" => Ok(Self::ApiProvider),
+            "cloud_managed" => Ok(Self::CloudManaged),
+            "local" => Ok(Self::Local),
+            "remote" => Ok(Self::Remote),
+            _ => Err(format!("unknown backend kind: {value}")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -146,5 +174,36 @@ mod tests {
         let parsed: BackendConfig = serde_json::from_str(&json).unwrap_or_else(|_| std::process::abort());
         assert_eq!(parsed.name, "demo", "name mismatch after round-trip");
         assert_eq!(parsed.kind, BackendKind::Local, "kind mismatch after round-trip");
+    }
+
+    #[test]
+    fn kind_parsers_match_serde_names() {
+        for (raw, kind) in [
+            ("api_provider", BackendKind::ApiProvider),
+            ("cloud_managed", BackendKind::CloudManaged),
+            ("local", BackendKind::Local),
+            ("remote", BackendKind::Remote),
+        ] {
+            assert_eq!(raw.parse::<BackendKind>(), Ok(kind), "{raw}");
+            let json = serde_json::to_string(&kind).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(json, format!("\"{raw}\""), "{raw} serializes to its wire name");
+            let parsed: BackendKind = serde_json::from_str(&json).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(parsed, kind, "{raw} deserializes from its wire name");
+        }
+        assert!("local_model".parse::<BackendKind>().is_err(), "unknown backend kind");
+
+        for (raw, kind) in [
+            ("anthropic", ProviderKind::Anthropic),
+            ("bedrock", ProviderKind::Bedrock),
+            ("open_ai", ProviderKind::OpenAi),
+            ("vertex", ProviderKind::Vertex),
+        ] {
+            assert_eq!(raw.parse::<ProviderKind>(), Ok(kind), "{raw}");
+            let json = serde_json::to_string(&kind).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(json, format!("\"{raw}\""), "{raw} serializes to its wire name");
+            let parsed: ProviderKind = serde_json::from_str(&json).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(parsed, kind, "{raw} deserializes from its wire name");
+        }
+        assert!("self_hosted".parse::<ProviderKind>().is_err(), "unknown provider kind");
     }
 }
