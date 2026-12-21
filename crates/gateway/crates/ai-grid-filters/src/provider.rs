@@ -24,6 +24,7 @@ use crate::{
     control::{Binding, WatchCounts, files_digest, read_dial},
     descriptor::{AdmissionState, CandidateConfig, CapabilityKind},
     dial::{Dialed, Dials, validate_dials},
+    headers::{CANDIDATE_HEADER, PROVIDER_HOP_REQUEST_ID_HEADER, REFUSAL_HEADER},
     health::{Admission, DialHealth},
     route::{InFlight, strip_credential_query},
     serving::{DialConfig, DialSpec, DialTransport, DialVersion, GridServingConfig, mount_revision},
@@ -39,29 +40,22 @@ pub const PROVIDER_FILE: &str = "provider.json";
 /// Seconds a peer should wait before retrying a candidate this site does not serve now.
 const RETRY_AFTER_SECS: &str = "5";
 
-/// Response header naming why this gateway refused a request with 503, so a consumer can tell a
-/// provider this site does not serve from a site asking it to wait.
-pub(crate) const REFUSAL_HEADER: &str = "x-grid-refusal";
-
 /// The [`REFUSAL_HEADER`] value for a candidate this site does not serve.
 pub(crate) const UNSERVED_CANDIDATE: &str = "candidate";
 
-/// Request header naming the candidate a consumer picked.
-const CANDIDATE_HEADER: &str = "x-ai-routing-candidate";
-
 /// The only request headers a peer's request carries to a backend. A caller credential, the
 /// grid's hop context and anything else a peer sends stay at this gateway.
-const FORWARDED_HEADERS: [&str; 10] = [
-    "host",
-    "content-type",
-    "content-length",
-    "transfer-encoding",
-    "accept",
-    "accept-encoding",
-    "user-agent",
-    "x-ai-routing-request-id",
-    "traceparent",
-    "tracestate",
+const FORWARDED_HEADERS: [http::header::HeaderName; 10] = [
+    http::header::HOST,
+    http::header::CONTENT_TYPE,
+    http::header::CONTENT_LENGTH,
+    http::header::TRANSFER_ENCODING,
+    http::header::ACCEPT,
+    http::header::ACCEPT_ENCODING,
+    http::header::USER_AGENT,
+    http::header::HeaderName::from_static(PROVIDER_HOP_REQUEST_ID_HEADER),
+    http::header::HeaderName::from_static("traceparent"),
+    http::header::HeaderName::from_static("tracestate"),
 ];
 
 /// The llm-d contract headers an operator can opt a provider into forwarding. This list mirrors
@@ -656,8 +650,7 @@ fn forward_only_allowed(ctx: &mut HttpFilterContext<'_>, contract_headers: bool)
         .headers
         .keys()
         .filter(|name| {
-            !(FORWARDED_HEADERS.contains(&name.as_str())
-                || contract_headers && CONTRACT_HEADERS.contains(&name.as_str()))
+            !(FORWARDED_HEADERS.contains(name) || contract_headers && CONTRACT_HEADERS.contains(&name.as_str()))
         })
         .cloned()
         .collect();
@@ -1118,7 +1111,7 @@ mod tests {
         for name in request.headers.keys() {
             assert_eq!(
                 removed.contains(name.as_str()),
-                !FORWARDED_HEADERS.contains(&name.as_str()),
+                !FORWARDED_HEADERS.contains(name),
                 "{name}: only the allowed headers are forwarded"
             );
         }

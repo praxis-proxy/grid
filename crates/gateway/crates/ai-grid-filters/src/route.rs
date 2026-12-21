@@ -37,6 +37,10 @@ use crate::{
     decisions::{FenceCause, Refused, SiteDecisions},
     descriptor::{AdmissionState, CapabilityKind, RouteCandidate, validate_model_header},
     geo::{Fence, FenceConfig, FenceMode, Fencing, SovereigntyConfig, Zones},
+    headers::{
+        CANDIDATE_HEADER, OVERLAY_REVISION_HEADER, PROVIDER_HOP_REQUEST_ID_HEADER, REFUSAL_HEADER,
+        ROUTE_BACKEND_HEADER, ROUTE_SITE_HEADER,
+    },
     health::{Admission, ClusterHealth},
     pin::{self, Collection, Pushed, StatePath, TagKey, Tagger},
     prefix::{self, Affinity, AffinitySettings, Api, PrefixAffinity, PrefixKeys, QueueGate, Queued},
@@ -44,12 +48,6 @@ use crate::{
     snapshot::RouteSnapshot,
 };
 
-/// Internal request header carrying the selected candidate's stable ID.
-const SELECTED_CANDIDATE_HEADER: &str = "x-ai-routing-candidate";
-/// Internal request header carrying the provider-hop request correlation ID.
-const PROVIDER_HOP_REQUEST_ID_HEADER: &str = "x-ai-routing-request-id";
-/// Internal request header carrying the serving overlay revision.
-const OVERLAY_REVISION_HEADER: &str = "x-ai-routing-revision";
 /// The caller's credentials, which never leave this site: another site authorizes the hop by
 /// its mutual TLS peer and candidate, so a caller's token would only leak.
 const CALLER_CREDENTIAL_HEADERS: [http::header::HeaderName; 11] = [
@@ -83,11 +81,6 @@ const CALLER_CREDENTIAL_QUERY_PARAMS: [&str; 13] = [
     "x-amz-security-token",
     "x-amz-credential",
 ];
-/// Response header carrying the site selected by Grid.
-const ROUTE_SITE_HEADER: &str = "x-grid-site";
-/// Response header carrying the cluster selected by Grid.
-const ROUTE_BACKEND_HEADER: &str = "x-grid-backend";
-
 /// Whether the current serving revision permits a previous filter's choice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RouteDecision {
@@ -238,10 +231,8 @@ fn write_provider_context(
     let request_id = ctx.id_generator.generate(ctx.time_source);
     let request_id = http::HeaderValue::from_str(&request_id)
         .map_err(|error| -> FilterError { format!("grid: invalid provider-hop request ID: {error}").into() })?;
-    ctx.request_headers_to_set.push((
-        http::header::HeaderName::from_static(SELECTED_CANDIDATE_HEADER),
-        candidate_id,
-    ));
+    ctx.request_headers_to_set
+        .push((http::header::HeaderName::from_static(CANDIDATE_HEADER), candidate_id));
     ctx.request_headers_to_set.push((
         http::header::HeaderName::from_static(PROVIDER_HOP_REQUEST_ID_HEADER),
         request_id,
@@ -758,7 +749,7 @@ impl GridSiteRouteFilter {
             response.status == http::StatusCode::SERVICE_UNAVAILABLE
                 && response
                     .headers
-                    .get(crate::provider::REFUSAL_HEADER)
+                    .get(REFUSAL_HEADER)
                     .is_some_and(|reason| reason.as_bytes() == crate::provider::UNSERVED_CANDIDATE.as_bytes())
         });
         let Some(state) = ctx.get_filter_state_mut::<RouteState>() else {
@@ -1000,7 +991,7 @@ impl HttpFilter for GridSiteRouteFilter {
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         self.health.observe(ctx.health_registry);
         for name in [
-            SELECTED_CANDIDATE_HEADER,
+            CANDIDATE_HEADER,
             PROVIDER_HOP_REQUEST_ID_HEADER,
             OVERLAY_REVISION_HEADER,
         ] {
@@ -4671,7 +4662,7 @@ pub(crate) mod tests {
             status: http::StatusCode::SERVICE_UNAVAILABLE,
         };
         head.headers.insert(
-            crate::provider::REFUSAL_HEADER,
+            REFUSAL_HEADER,
             http::HeaderValue::from_static(crate::provider::UNSERVED_CANDIDATE),
         );
         let mut ctx = context(&request);
@@ -4706,7 +4697,7 @@ pub(crate) mod tests {
             status: http::StatusCode::SERVICE_UNAVAILABLE,
         };
         head.headers.insert(
-            crate::provider::REFUSAL_HEADER,
+            REFUSAL_HEADER,
             http::HeaderValue::from_static(crate::provider::UNSERVED_CANDIDATE),
         );
         let mut ctx = context(&request);

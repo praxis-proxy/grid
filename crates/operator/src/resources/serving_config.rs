@@ -15,7 +15,8 @@ use crate::{
         geography::AdmissionState,
         overlay_envelope::hex_encode,
         routing_overlay::{
-            ProjectedCredential, RoutingCandidate, RoutingOverlay, overlay_labels, scoped_configmap_name,
+            CANDIDATE_KIND, ProjectedCredential, RoutingCandidate, RoutingOverlay, overlay_labels,
+            scoped_configmap_name,
         },
         tls_backend::sha256,
     },
@@ -90,9 +91,6 @@ const MAX_CANDIDATES: usize = 1024;
 
 /// Gateway-side cap on identifier length.
 const MAX_NAME_LEN: usize = 256;
-
-/// The only kind `grid_site_route` matches.
-const INFERENCE_MODEL: &str = "inference_model";
 
 /// Serving config, field for field the gateway's `GridServingConfig`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -555,7 +553,7 @@ fn candidates(overlay: &RoutingOverlay, inputs: &ServingInputs<'_>) -> Vec<Servi
     kept.into_iter()
         .map(|((remote, site, name, cluster), folded)| ServingCandidate {
             stable_id: folded.stable_id,
-            kind: INFERENCE_MODEL,
+            kind: CANDIDATE_KIND,
             name: name.to_owned(),
             site: site.to_owned(),
             cluster: cluster.to_owned(),
@@ -588,7 +586,7 @@ fn publishes_load(inputs: &ServingInputs<'_>, remote: bool, site: &str, cluster:
 /// down model, answered with 503, from an unknown one. Its site must be a DNS-1123
 /// label, as enrolled site names are: the gateway carries it in headers and ids.
 fn routable(candidate: &RoutingCandidate) -> bool {
-    candidate.kind == INFERENCE_MODEL
+    candidate.kind == CANDIDATE_KIND
         && [&candidate.name, &candidate.site, &candidate.cluster]
             .into_iter()
             .all(|id| valid_id(id))

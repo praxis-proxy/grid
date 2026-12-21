@@ -34,20 +34,13 @@ use crate::{
         ClusterEndpointConfig, GatewayTelemetryConfig, SiteRouter, SovereigntyFence, TlsConfig, TransportMode,
     },
     resources::{
-        routing_overlay::{RoutingCandidate, RoutingOverlay},
+        routing_overlay::{CANDIDATE_KIND, RoutingCandidate, RoutingOverlay},
         serving_config::{DialSpec, DialTransport},
     },
 };
 
 /// Path at which a consumer gateway must mount the operator-published overlay.
 pub(crate) const CONSUMER_OVERLAY_FILE: &str = "/etc/praxis/routing/routing-overlay.json";
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/// Candidate kind supported by the generated model-routing pipeline.
-const INFERENCE_MODEL: &str = "inference_model";
 
 // ---------------------------------------------------------------------------
 // Error
@@ -368,7 +361,7 @@ pub(crate) fn generate_consumer_praxis_config_with_telemetry(
     let inference_candidates: Vec<&RoutingCandidate> = overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == INFERENCE_MODEL)
+        .filter(|candidate| candidate.kind == CANDIDATE_KIND)
         .collect();
     if inference_candidates.is_empty() {
         return Err(ConsumerConfigError::NoInferenceCandidates);
@@ -708,7 +701,7 @@ impl Pipeline<'_> {
         let candidates: Vec<_> = overlay
             .candidates
             .iter()
-            .filter(|candidate| candidate.kind == INFERENCE_MODEL)
+            .filter(|candidate| candidate.kind == CANDIDATE_KIND)
             .collect();
         let dialed: BTreeSet<&str> = self
             .cluster_endpoints
@@ -894,7 +887,7 @@ pub(crate) fn render_consumer_config_with_projected(
     let inference_candidates: Vec<&RoutingCandidate> = overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == INFERENCE_MODEL)
+        .filter(|candidate| candidate.kind == CANDIDATE_KIND)
         .collect();
     let config_yaml = generate_consumer_praxis_config_for_gateway_with_telemetry(
         overlay,

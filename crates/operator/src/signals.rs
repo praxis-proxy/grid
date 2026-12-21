@@ -15,6 +15,7 @@ use std::{
 };
 
 use futures::StreamExt as _;
+pub use grid_signals::exposition::{PROVIDER_LABEL, SITE_LABEL};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub use crate::crd::grid_network::PeerTrustMode;
@@ -35,12 +36,6 @@ pub const SIGNALS_PATH: &str = "/v1/site/signals";
 
 /// Response header naming the serving site's membership source, `Swim` or `Local`.
 pub const MEMBERSHIP_HEADER: &str = "x-grid-membership";
-
-/// Label naming the site a sample was observed at.
-pub const SITE_LABEL: &str = "grid_site";
-
-/// Label naming the provider a sample was observed from.
-pub const PROVIDER_LABEL: &str = "grid_provider";
 
 /// Whether a metric name is one component of a histogram or summary.
 fn is_aggregate_part(metric: &str) -> bool {
