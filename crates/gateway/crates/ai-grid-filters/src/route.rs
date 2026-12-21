@@ -231,12 +231,9 @@ fn write_provider_context(
     let request_id = ctx.id_generator.generate(ctx.time_source);
     let request_id = http::HeaderValue::from_str(&request_id)
         .map_err(|error| -> FilterError { format!("grid: invalid provider-hop request ID: {error}").into() })?;
+    ctx.request_headers_to_set.push((CANDIDATE_HEADER, candidate_id));
     ctx.request_headers_to_set
-        .push((http::header::HeaderName::from_static(CANDIDATE_HEADER), candidate_id));
-    ctx.request_headers_to_set.push((
-        http::header::HeaderName::from_static(PROVIDER_HOP_REQUEST_ID_HEADER),
-        request_id,
-    ));
+        .push((PROVIDER_HOP_REQUEST_ID_HEADER, request_id));
     Ok(())
 }
 
@@ -925,8 +922,8 @@ fn set_route_attribution_headers(headers: &mut http::HeaderMap, site: &str, clus
     let cluster = http::HeaderValue::from_str(cluster).map_err(|error| -> FilterError {
         format!("grid_site_route: invalid selected backend header: {error}").into()
     })?;
-    headers.insert(http::header::HeaderName::from_static(ROUTE_SITE_HEADER), site);
-    headers.insert(http::header::HeaderName::from_static(ROUTE_BACKEND_HEADER), cluster);
+    headers.insert(ROUTE_SITE_HEADER, site);
+    headers.insert(ROUTE_BACKEND_HEADER, cluster);
     Ok(())
 }
 
@@ -995,8 +992,7 @@ impl HttpFilter for GridSiteRouteFilter {
             PROVIDER_HOP_REQUEST_ID_HEADER,
             OVERLAY_REVISION_HEADER,
         ] {
-            ctx.request_headers_to_remove
-                .push(http::header::HeaderName::from_static(name));
+            ctx.request_headers_to_remove.push(name);
         }
         let snapshot = self.snapshot.load();
         let earlier_selected = ctx.cluster.is_some() || ctx.upstream.is_some();
@@ -3930,12 +3926,9 @@ pub(crate) mod tests {
     #[test]
     fn routed_response_overwrites_untrusted_attribution_with_the_selected_values() {
         let mut headers = http::HeaderMap::new();
+        headers.insert(ROUTE_SITE_HEADER, http::HeaderValue::from_static("untrusted-site"));
         headers.insert(
-            http::header::HeaderName::from_static(ROUTE_SITE_HEADER),
-            http::HeaderValue::from_static("untrusted-site"),
-        );
-        headers.insert(
-            http::header::HeaderName::from_static(ROUTE_BACKEND_HEADER),
+            ROUTE_BACKEND_HEADER,
             http::HeaderValue::from_static("untrusted-backend"),
         );
 

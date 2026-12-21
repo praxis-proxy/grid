@@ -242,8 +242,8 @@ pub(crate) struct ServingCandidate {
     /// Overlay-assigned stable identity used by authenticated provider hops.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stable_id: Option<String>,
-    /// Always `inference_model`.
-    pub(crate) kind: &'static str,
+    /// Always [`CandidateKind::InferenceModel`].
+    pub(crate) kind: CandidateKind,
     /// Model name.
     pub(crate) name: String,
     /// Owning site, also the peer whose signals order it.
@@ -552,7 +552,7 @@ fn candidates(overlay: &RoutingOverlay, inputs: &ServingInputs<'_>) -> Vec<Servi
     kept.into_iter()
         .map(|((remote, site, name, cluster), folded)| ServingCandidate {
             stable_id: folded.stable_id,
-            kind: CandidateKind::InferenceModel.as_str(),
+            kind: CandidateKind::InferenceModel,
             name: name.to_owned(),
             site: site.to_owned(),
             cluster: cluster.to_owned(),

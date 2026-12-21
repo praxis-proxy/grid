@@ -53,7 +53,7 @@ const FORWARDED_HEADERS: [http::header::HeaderName; 10] = [
     http::header::ACCEPT,
     http::header::ACCEPT_ENCODING,
     http::header::USER_AGENT,
-    http::header::HeaderName::from_static(PROVIDER_HOP_REQUEST_ID_HEADER),
+    PROVIDER_HOP_REQUEST_ID_HEADER,
     http::header::HeaderName::from_static("traceparent"),
     http::header::HeaderName::from_static("tracestate"),
 ];
@@ -984,10 +984,9 @@ mod tests {
     async fn a_backend_cannot_speak_this_gateways_refusal() -> Result<(), FilterError> {
         let filter = filter_over(&minimal());
         let mut request = request(http::Method::POST, "/v1/chat/completions");
-        request.headers.insert(
-            http::header::HeaderName::from_static(CANDIDATE_HEADER),
-            http::HeaderValue::from_static("ccac628c"),
-        );
+        request
+            .headers
+            .insert(CANDIDATE_HEADER, http::HeaderValue::from_static("ccac628c"));
         let mut head = praxis_filter::Response {
             headers: http::HeaderMap::new(),
             status: http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1015,10 +1014,9 @@ mod tests {
     async fn the_gateways_own_refusal_keeps_its_reason_through_the_response_hook() -> Result<(), FilterError> {
         let filter = filter_over(&minimal());
         let mut request = request(http::Method::POST, "/v1/chat/completions");
-        request.headers.insert(
-            http::header::HeaderName::from_static(CANDIDATE_HEADER),
-            http::HeaderValue::from_static("0badf00d"),
-        );
+        request
+            .headers
+            .insert(CANDIDATE_HEADER, http::HeaderValue::from_static("0badf00d"));
         let mut ctx = context(&request);
         ctx.peer_identity = Some(peer("site-b"));
         let FilterAction::TerminalResponse(response) = filter.on_request(&mut ctx).await? else {
@@ -1043,10 +1041,9 @@ mod tests {
     async fn a_backend_answering_server_errors_takes_its_dial_down() -> Result<(), FilterError> {
         let filter = filter_over(&minimal());
         let mut request = request(http::Method::POST, "/v1/chat/completions");
-        request.headers.insert(
-            http::header::HeaderName::from_static(CANDIDATE_HEADER),
-            http::HeaderValue::from_static("ccac628c"),
-        );
+        request
+            .headers
+            .insert(CANDIDATE_HEADER, http::HeaderValue::from_static("ccac628c"));
         let health = Arc::clone(filter.snapshot.load().by_id["ccac628c"].dialed.health());
         for sent in 1..=50 {
             assert!(!health.down(), "up before answer {sent}");
@@ -1083,7 +1080,7 @@ mod tests {
             ("x-api-key", "k"),
             ("x-amz-security-token", "t"),
             ("x-custom-credential", "c"),
-            (CANDIDATE_HEADER, "ccac628c"),
+            (CANDIDATE_HEADER.as_str(), "ccac628c"),
             ("x-ai-routing-revision", "7"),
             ("x-ai-routing-request-id", "req-1"),
             ("content-type", "application/json"),
@@ -1092,10 +1089,8 @@ mod tests {
             ("x-llm-d-inference-fairness-id", "spoofed"),
             ("x-gateway-inference-fairness-id", "spoofed"),
         ] {
-            request.headers.insert(
-                http::header::HeaderName::from_static(name),
-                http::HeaderValue::from_static(value),
-            );
+            let parsed: http::header::HeaderName = name.parse().unwrap_or_else(|_| std::process::abort());
+            request.headers.insert(parsed, http::HeaderValue::from_static(value));
         }
         let mut ctx = context(&request);
         ctx.peer_identity = Some(peer("site-b"));
@@ -1140,14 +1135,12 @@ mod tests {
             ("authorization", "Bearer caller"),
             ("cookie", "session=1"),
             ("x-model", "llama"),
-            (CANDIDATE_HEADER, "ccac628c"),
+            (CANDIDATE_HEADER.as_str(), "ccac628c"),
             ("x-ai-routing-revision", "7"),
             ("x-custom-peer-header", "value"),
         ] {
-            request.headers.insert(
-                http::header::HeaderName::from_static(name),
-                http::HeaderValue::from_static(value),
-            );
+            let parsed: http::header::HeaderName = name.parse().unwrap_or_else(|_| std::process::abort());
+            request.headers.insert(parsed, http::HeaderValue::from_static(value));
         }
         let mut ctx = context(&request);
         ctx.peer_identity = Some(peer("site-b"));
@@ -1184,7 +1177,7 @@ mod tests {
             removed.contains("authorization")
                 && removed.contains("cookie")
                 && removed.contains("x-model")
-                && removed.contains(CANDIDATE_HEADER)
+                && removed.contains(CANDIDATE_HEADER.as_str())
                 && removed.contains("x-ai-routing-revision")
                 && removed.contains("x-custom-peer-header"),
             "credentials, model identity, and Grid context remain stripped"

@@ -1473,6 +1473,28 @@ mod tests {
     }
 
     #[test]
+    fn closed_metric_labels_keep_their_wire_values() {
+        for (actual, expected) in [
+            (PeerCatalogOutcome::Staged.as_str(), "staged"),
+            (PeerCatalogOutcome::Replaced.as_str(), "replaced"),
+            (PeerCatalogOutcome::RankedPromoted.as_str(), "ranked_promoted"),
+            (PeerCatalogOutcome::Unchanged.as_str(), "unchanged"),
+            (PeerCatalogOutcome::Failed.as_str(), "failed"),
+            (SignalsShedLimit::Total.as_str(), "total"),
+            (SignalsShedLimit::Handshake.as_str(), "handshake"),
+            (SignalsShedLimit::Source.as_str(), "source"),
+            (SignalsShedLimit::Peer.as_str(), "peer"),
+            (SignalsShedLimit::Silent.as_str(), "silent"),
+            (SiteIdentityRenewalResult::Rotated.as_str(), "rotated"),
+            (SiteIdentityRenewalResult::Expired.as_str(), "expired"),
+            (SiteIdentityRenewalResult::Refused.as_str(), "refused"),
+            (SiteIdentityRenewalResult::Failed.as_str(), "failed"),
+        ] {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn tools_cut_series_goes_when_its_provider_leaves_the_list_or_fits_the_cap() {
         let gauge = IntGaugeVec::new(Opts::new("tools_cut_sweep_test", "test"), &["namespace", "provider"])
             .unwrap_or_else(|_| std::process::abort());
