@@ -251,8 +251,8 @@ fn record_scrape(
 
 /// EPP and legacy pool gauges accepted as normalized KV-cache utilization.
 const KV_CACHE_METRICS: [&str; 3] = [
-    "llm_d_epp_average_kv_cache_utilization",
-    "inference_pool_average_kv_cache_utilization",
+    grid_signals::llm_d::LLM_D_KV_CACHE,
+    grid_signals::llm_d::INFERENCE_POOL_KV_CACHE,
     "llm_d_router_epp_average_kv_cache_utilization",
 ];
 

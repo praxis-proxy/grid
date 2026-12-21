@@ -2304,25 +2304,25 @@ const PEER_SIGNAL_NAMES: [&str; 22] = [
     crate::latency::TTFT_P90_SIGNAL,
     crate::latency::TPOT_SIGNAL,
     crate::latency::ERROR_RATIO_SIGNAL,
-    "inference_pool_average_queue_size",
-    "llm_d_epp_average_queue_size",
-    "inference_pool_average_running_requests",
-    "llm_d_epp_average_running_requests",
-    "inference_pool_average_kv_cache_utilization",
-    "llm_d_epp_average_kv_cache_utilization",
+    grid_signals::llm_d::INFERENCE_POOL_QUEUE,
+    grid_signals::llm_d::LLM_D_QUEUE,
+    grid_signals::llm_d::INFERENCE_POOL_RUNNING,
+    grid_signals::llm_d::LLM_D_RUNNING,
+    grid_signals::llm_d::INFERENCE_POOL_KV_CACHE,
+    grid_signals::llm_d::LLM_D_KV_CACHE,
     // The deviation across a pool's units, which a gateway reads beside the mean. Without it
     // a remote site is routed from the mean alone and one hot unit stays hidden behind it.
-    "llm_d_epp_std_dev_kv_cache_utilization",
-    "llm_d_epp_ready_endpoints",
-    "inference_pool_ready_pods",
+    grid_signals::llm_d::LLM_D_KV_CACHE_SPREAD,
+    grid_signals::llm_d::LLM_D_READY_ENDPOINTS,
+    grid_signals::llm_d::INFERENCE_POOL_READY_PODS,
     // What a gateway reads as a backlog beside the averages, and the per-unit series whose
     // disappearance tells a drained pool from one whose gauges froze.
-    "llm_d_epp_flow_control_queue_size",
-    "inference_pool_per_pod_queue_size",
-    "llm_d_epp_per_endpoint_queue_size",
+    grid_signals::llm_d::LLM_D_FLOW_CONTROL_QUEUE,
+    grid_signals::llm_d::INFERENCE_POOL_PER_POD_QUEUE,
+    grid_signals::llm_d::LLM_D_PER_ENDPOINT_QUEUE,
     // The EPP's own detector reading, published only with flow control on, preferred by the
     // gateway over its own approximation. Not a share: it reads above one when oversubscribed.
-    "llm_d_epp_flow_control_pool_saturation",
+    grid_signals::llm_d::LLM_D_POOL_SATURATION,
 ];
 
 /// Most providers a hub keeps from one peer, so a peer cannot grow the hub's series without
@@ -2537,9 +2537,9 @@ const UNIT_SIGNALS: [&str; 6] = [
     crate::readiness::KV_CACHE_SIGNAL,
     // KV utilization is a fraction, and a provider publishing a percentage would otherwise
     // read as a hundred times saturated.
-    "llm_d_epp_average_kv_cache_utilization",
-    "inference_pool_average_kv_cache_utilization",
-    "llm_d_epp_std_dev_kv_cache_utilization",
+    grid_signals::llm_d::LLM_D_KV_CACHE,
+    grid_signals::llm_d::INFERENCE_POOL_KV_CACHE,
+    grid_signals::llm_d::LLM_D_KV_CACHE_SPREAD,
 ];
 
 /// Whether a hub accepts the value: finite, non-negative, and at most one for a share.
@@ -6687,21 +6687,13 @@ q{pool=\"d\"} 0.35
 
     /// Every cache reading the gateway can read crosses the relay, and is bounded as a share.
     ///
-    /// The two lists are easy to update apart: a name added to one and not the other either
-    /// never reaches a peer, or reaches it as a percentage that the gateway then refuses. Both
-    /// drop the reading silently, so the gateway routes a remote site from whatever is left.
+    /// The gateway and this relay use the same `grid_signals::llm_d` names, so the test checks
+    /// the shared contract rather than scraping the gateway source.
     #[test]
     fn every_cache_reading_the_gateway_takes_is_relayed_and_bounded() {
-        const GATEWAY: &str = include_str!("../../gateway/crates/ai-grid-filters/src/signals/llm_d.rs");
-
-        let names: Vec<&str> = GATEWAY
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .filter(|part| part.contains("kv_cache_utilization"))
-            .collect();
-        assert!(
-            names.len() >= 3,
-            "found only {names:?}, the scan is not reading the gateway's series"
-        );
+        let names = grid_signals::llm_d::KV_METRICS
+            .into_iter()
+            .chain([grid_signals::llm_d::LLM_D_KV_CACHE_SPREAD]);
         for name in names {
             assert!(
                 PEER_SIGNAL_NAMES.contains(&name),
@@ -6716,9 +6708,7 @@ q{pool=\"d\"} 0.35
 
     #[test]
     fn the_epp_pool_saturation_the_gateway_prefers_is_relayed_unbounded() {
-        const GATEWAY: &str = include_str!("../../gateway/crates/ai-grid-filters/src/signals/llm_d.rs");
-        let name = "llm_d_epp_flow_control_pool_saturation";
-        assert!(GATEWAY.contains(name), "the gateway no longer reads {name}");
+        let name = grid_signals::llm_d::LLM_D_POOL_SATURATION;
         assert!(
             PEER_SIGNAL_NAMES.contains(&name),
             "{name} is read by the gateway but never relayed"
