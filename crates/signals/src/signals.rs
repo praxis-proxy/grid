@@ -365,6 +365,8 @@ impl LoadStore {
     ///
     /// Direct responses withdraw absent providers only at the verified site.
     /// A missing provider loses learning eligibility but keeps its pressure.
+    /// Withdrawal skips a site if its newest valid revision metadata in the
+    /// response carries an order older than the one retained for that site.
     /// An unattributable parse failure also clears pressure for the affected site.
     ///
     /// ```
