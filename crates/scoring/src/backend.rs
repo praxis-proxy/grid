@@ -185,6 +185,10 @@ mod tests {
             ("remote", BackendKind::Remote),
         ] {
             assert_eq!(raw.parse::<BackendKind>(), Ok(kind), "{raw}");
+            let json = serde_json::to_string(&kind).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(json, format!("\"{raw}\""), "{raw} serializes to its wire name");
+            let parsed: BackendKind = serde_json::from_str(&json).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(parsed, kind, "{raw} deserializes from its wire name");
         }
         assert!("local_model".parse::<BackendKind>().is_err(), "unknown backend kind");
 
@@ -195,6 +199,10 @@ mod tests {
             ("vertex", ProviderKind::Vertex),
         ] {
             assert_eq!(raw.parse::<ProviderKind>(), Ok(kind), "{raw}");
+            let json = serde_json::to_string(&kind).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(json, format!("\"{raw}\""), "{raw} serializes to its wire name");
+            let parsed: ProviderKind = serde_json::from_str(&json).unwrap_or_else(|_| std::process::abort());
+            assert_eq!(parsed, kind, "{raw} deserializes from its wire name");
         }
         assert!("self_hosted".parse::<ProviderKind>().is_err(), "unknown provider kind");
     }
