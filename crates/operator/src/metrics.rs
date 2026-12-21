@@ -11,6 +11,94 @@ use prometheus::{
 };
 
 // ---------------------------------------------------------------------------
+// Metric label values
+// ---------------------------------------------------------------------------
+
+/// Closed outcome set for `grid_peer_catalog_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerCatalogOutcome {
+    /// A source-ranked catalog was staged pending its matching signal digest.
+    Staged,
+    /// A catalog replaced the previously held one.
+    Replaced,
+    /// A source-ranked catalog was promoted after matching signals arrived.
+    RankedPromoted,
+    /// The catalog was unchanged.
+    Unchanged,
+    /// Reading the peer's catalog failed.
+    Failed,
+}
+
+impl PeerCatalogOutcome {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Replaced => "replaced",
+            Self::RankedPromoted => "ranked_promoted",
+            Self::Unchanged => "unchanged",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Closed limit set for `grid_signals_connections_shed_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalsShedLimit {
+    /// The listener's total connection slots are full.
+    Total,
+    /// The listener's concurrent TLS handshake slots are full.
+    Handshake,
+    /// The per-source connection slots are full.
+    Source,
+    /// The peer's connection slots are full.
+    Peer,
+    /// The source sent no bytes before the silent-connection deadline.
+    Silent,
+}
+
+impl SignalsShedLimit {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Handshake => "handshake",
+            Self::Source => "source",
+            Self::Peer => "peer",
+            Self::Silent => "silent",
+        }
+    }
+}
+
+/// Closed result set for `grid_site_identity_rotations_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiteIdentityRenewalResult {
+    /// The identity was rotated.
+    Rotated,
+    /// The identity expired before it could be renewed.
+    Expired,
+    /// The signer refused the renewal.
+    Refused,
+    /// The renewal failed.
+    Failed,
+}
+
+impl SiteIdentityRenewalResult {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rotated => "rotated",
+            Self::Expired => "expired",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Metrics
 // ---------------------------------------------------------------------------
 
@@ -125,7 +213,7 @@ static REGIONAL_POLICY_CANDIDATES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .unwrap_or_else(|_| std::process::abort())
 });
 
-/// Peer catalog reads by peer and outcome: `staged`, `replaced`, `unchanged`, or `failed`.
+/// Peer catalog reads by peer and outcome: `staged`, `replaced`, `ranked_promoted`, `unchanged`, or `failed`.
 static PEER_CATALOG_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new("grid_peer_catalog_total", "Peer catalog reads by outcome"),
@@ -379,8 +467,9 @@ pub(crate) fn count_peer_model_catalog_rejection(
     reason
 }
 
-/// Count one read of `peer`'s catalog: `replaced` when a catalog landed, `failed` when not.
-pub fn record_peer_catalog(peer: &str, outcome: &str) {
+/// Count one read of `peer`'s catalog by its closed outcome.
+pub fn record_peer_catalog(peer: &str, outcome: PeerCatalogOutcome) {
+    let outcome = outcome.as_str();
     note_peer(peer, Some((PeerSeries::Catalog, outcome)));
     PEER_CATALOG_TOTAL.with_label_values(&[peer, outcome]).inc();
 }
@@ -1196,9 +1285,9 @@ pub(crate) fn record_swim_pending_drop() {
     SWIM_PENDING_DROPS.inc();
 }
 
-/// Count a signals connection shed by `limit`: `total`, `handshake`, `source` or `peer`.
-pub fn record_signals_shed(limit: &str) {
-    SIGNALS_SHED.with_label_values(&[limit]).inc();
+/// Count a signals connection shed by `limit`.
+pub fn record_signals_shed(limit: SignalsShedLimit) {
+    SIGNALS_SHED.with_label_values(&[limit.as_str()]).inc();
 }
 
 /// Set how many top-level sections of the operator config were ignored.
@@ -1227,9 +1316,9 @@ pub fn set_site_identity_expiry(not_after: i64) {
     SITE_IDENTITY_EXPIRY.set(not_after);
 }
 
-/// Count a renewal attempt: `renewed`, `refused`, `failed`, or `expired`.
-pub fn record_site_identity_renewal(result: &str) {
-    SITE_IDENTITY_RENEWALS.with_label_values(&[result]).inc();
+/// Count a renewal attempt by its closed result.
+pub fn record_site_identity_renewal(result: SiteIdentityRenewalResult) {
+    SITE_IDENTITY_RENEWALS.with_label_values(&[result.as_str()]).inc();
 }
 
 /// Provider series exported on `/metrics`, as each site's operator resolves them.
@@ -1376,7 +1465,7 @@ mod tests {
         record_peer_poll(peer, "ok", Duration::from_millis(1), 10, Duration::from_secs(1));
         record_peer_retry(peer, "timeout");
         record_peer_signal_refused(peer, "skew");
-        record_peer_catalog(peer, "replaced");
+        record_peer_catalog(peer, PeerCatalogOutcome::Replaced);
         set_peer_collection_up(peer, true, std::time::SystemTime::now());
         set_peer_signals_reachable(peer, true);
         set_peer_catalog_refused(peer, false);

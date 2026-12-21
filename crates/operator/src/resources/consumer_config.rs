@@ -34,7 +34,7 @@ use crate::{
         ClusterEndpointConfig, GatewayTelemetryConfig, SiteRouter, SovereigntyFence, TlsConfig, TransportMode,
     },
     resources::{
-        routing_overlay::{CANDIDATE_KIND, RoutingCandidate, RoutingOverlay},
+        routing_overlay::{CandidateKind, RoutingCandidate, RoutingOverlay},
         serving_config::{DialSpec, DialTransport},
     },
 };
@@ -361,7 +361,7 @@ pub(crate) fn generate_consumer_praxis_config_with_telemetry(
     let inference_candidates: Vec<&RoutingCandidate> = overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == CANDIDATE_KIND)
+        .filter(|candidate| candidate.kind == CandidateKind::InferenceModel)
         .collect();
     if inference_candidates.is_empty() {
         return Err(ConsumerConfigError::NoInferenceCandidates);
@@ -369,7 +369,7 @@ pub(crate) fn generate_consumer_praxis_config_with_telemetry(
     for candidate in &inference_candidates {
         if candidate.cluster.trim().is_empty() {
             return Err(ConsumerConfigError::BlankCluster {
-                kind: candidate.kind.clone(),
+                kind: candidate.kind.as_str().to_owned(),
                 name: candidate.name.clone(),
             });
         }
@@ -701,7 +701,7 @@ impl Pipeline<'_> {
         let candidates: Vec<_> = overlay
             .candidates
             .iter()
-            .filter(|candidate| candidate.kind == CANDIDATE_KIND)
+            .filter(|candidate| candidate.kind == CandidateKind::InferenceModel)
             .collect();
         let dialed: BTreeSet<&str> = self
             .cluster_endpoints
@@ -887,7 +887,7 @@ pub(crate) fn render_consumer_config_with_projected(
     let inference_candidates: Vec<&RoutingCandidate> = overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == CANDIDATE_KIND)
+        .filter(|candidate| candidate.kind == CandidateKind::InferenceModel)
         .collect();
     let config_yaml = generate_consumer_praxis_config_for_gateway_with_telemetry(
         overlay,
@@ -1294,7 +1294,7 @@ fn render_candidate(c: &RoutingCandidate, include_credential: bool) -> String {
     let mut lines = vec![
         format!(
             "         - kind: {}",
-            yaml_scalar(&c.kind).unwrap_or_else(|_| "\"\"".to_owned())
+            yaml_scalar(c.kind.as_str()).unwrap_or_else(|_| "\"\"".to_owned())
         ),
         format!(
             "           name: {}",
@@ -2389,9 +2389,17 @@ mod tests {
     // Test utilities
     // -----------------------------------------------------------------------
 
+    fn candidate_kind(kind: &str) -> CandidateKind {
+        match kind {
+            "inference_model" => CandidateKind::InferenceModel,
+            "mcp_tool" => CandidateKind::McpTool,
+            _ => std::process::abort(),
+        }
+    }
+
     fn plain_candidate(kind: &str, name: &str, site: &str, cluster: &str, fresh: bool) -> RoutingCandidate {
         RoutingCandidate {
-            kind: kind.to_owned(),
+            kind: candidate_kind(kind),
             name: name.to_owned(),
             site: site.to_owned(),
             cluster: cluster.to_owned(),
@@ -2421,7 +2429,7 @@ mod tests {
         secret_key: &str,
     ) -> RoutingCandidate {
         RoutingCandidate {
-            kind: kind.to_owned(),
+            kind: candidate_kind(kind),
             name: name.to_owned(),
             site: site.to_owned(),
             cluster: cluster.to_owned(),

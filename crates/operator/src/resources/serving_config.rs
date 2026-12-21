@@ -15,8 +15,7 @@ use crate::{
         geography::AdmissionState,
         overlay_envelope::hex_encode,
         routing_overlay::{
-            CANDIDATE_KIND, ProjectedCredential, RoutingCandidate, RoutingOverlay, overlay_labels,
-            scoped_configmap_name,
+            CandidateKind, ProjectedCredential, RoutingCandidate, RoutingOverlay, overlay_labels, scoped_configmap_name,
         },
         tls_backend::sha256,
     },
@@ -553,7 +552,7 @@ fn candidates(overlay: &RoutingOverlay, inputs: &ServingInputs<'_>) -> Vec<Servi
     kept.into_iter()
         .map(|((remote, site, name, cluster), folded)| ServingCandidate {
             stable_id: folded.stable_id,
-            kind: CANDIDATE_KIND,
+            kind: CandidateKind::InferenceModel.as_str(),
             name: name.to_owned(),
             site: site.to_owned(),
             cluster: cluster.to_owned(),
@@ -586,7 +585,7 @@ fn publishes_load(inputs: &ServingInputs<'_>, remote: bool, site: &str, cluster:
 /// down model, answered with 503, from an unknown one. Its site must be a DNS-1123
 /// label, as enrolled site names are: the gateway carries it in headers and ids.
 fn routable(candidate: &RoutingCandidate) -> bool {
-    candidate.kind == CANDIDATE_KIND
+    candidate.kind == CandidateKind::InferenceModel
         && [&candidate.name, &candidate.site, &candidate.cluster]
             .into_iter()
             .all(|id| valid_id(id))
@@ -1087,7 +1086,7 @@ mod tests {
             assert!(render(&overlay(vec![bad]), &INPUTS).candidates.is_empty(), "{label}");
         }
         let mut mcp = cand("tool", "site-b", "pool-b", None);
-        mcp.kind = "mcp_tool".to_owned();
+        mcp.kind = CandidateKind::McpTool;
         assert!(render(&overlay(vec![mcp]), &INPUTS).candidates.is_empty(), "mcp_tool");
     }
 
