@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Maximum number of route candidates.
-const MAX_CANDIDATES: usize = 1024;
+pub(crate) const MAX_CANDIDATES: usize = 1024;
 
 /// Highest accepted operator-assigned selection group.
 ///
@@ -561,6 +561,23 @@ mod tests {
         assert_eq!(parsed.expires_at_ms, Some(100_000));
         assert!(!parsed.expired_at(69_999));
         assert!(parsed.expired_at(70_000));
+    }
+
+    #[test]
+    fn a_bad_serving_deadline_fails_closed_instead_of_loading_without_one() {
+        for deadline in [
+            "expires_at_ms: not-a-number",
+            "expires_at_ms: -1",
+            "expires_at: 2030-01-01T00:00:00Z",
+        ] {
+            let yaml = format!(
+                "admission: new_and_existing\ncluster: c\n{deadline}\nfresh: true\nkind: inference_model\nname: m\npublishes_load: true\nsite: s\nstable_id: null\n"
+            );
+            assert!(
+                serde_yaml::from_str::<CandidateConfig>(&yaml).is_err(),
+                "{deadline} must be refused, never loaded as a candidate without a deadline"
+            );
+        }
     }
 
     #[test]

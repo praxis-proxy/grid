@@ -10,10 +10,6 @@ spec:
   zone: west-1
   membership:
     mode: Swim
-    swim:
-      seeds:
-        - "{{ captures.central.swim-lb-ip }}:7946"
-        - "{{ captures.east.swim-lb-ip }}:7946"
   tls:
     caSecretRef: null
     siteSecretRef:

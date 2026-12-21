@@ -1526,7 +1526,7 @@ if [ "${KIND:-}" = "1" ] || [ "${1:-}" = "--kind" ]; then
   METRICS_PORT=$(kubectl --context "$KCTX" -n grid-system get svc "$METRICS_SVC" -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || echo "")
   if [ -n "$METRICS_PORT" ]; then
     METRICS_OUT=$(kubectl --context "$KCTX" -n grid-system run metrics-probe --rm -i --restart=Never \
-      --image=busybox:1.37 -- wget -qO- --timeout=5 "http://${METRICS_SVC}:${METRICS_PORT}/metrics" 2>/dev/null || true)
+      --image=busybox:1.38 -- wget -qO- --timeout=5 "http://${METRICS_SVC}:${METRICS_PORT}/metrics" 2>/dev/null || true)
     if echo "$METRICS_OUT" | matches '# HELP'; then
       pass "kind: operator /metrics endpoint"
     else
@@ -2165,31 +2165,31 @@ else
 fi
 
 # Documentation exists
-if [[ -f "docs/adding-provider.md" ]]; then
-  pass "docs/adding-provider.md exists"
-  if grep -q 'fullnameOverride' docs/adding-provider.md; then
+if [[ -f "docs/operations/adding-provider.md" ]]; then
+  pass "docs/operations/adding-provider.md exists"
+  if grep -q 'fullnameOverride' docs/operations/adding-provider.md; then
     pass "docs: recommends fullnameOverride"
   else
     fail "docs: missing fullnameOverride recommendation"
   fi
-  if grep -q 'External HTTPS' docs/adding-provider.md; then
+  if grep -q 'External HTTPS' docs/operations/adding-provider.md; then
     pass "docs: covers external HTTPS providers"
   else
     fail "docs: missing external HTTPS provider section"
   fi
-  if grep -q 'Removing a Provider' docs/adding-provider.md; then
+  if grep -q 'Removing a Provider' docs/operations/adding-provider.md; then
     pass "docs: covers provider removal"
   else
     fail "docs: missing provider removal section"
   fi
-  if grep -q 'ca.crt.*tls.crt.*tls.key\|tls.crt.*tls.key.*ca.crt' docs/adding-provider.md \
-     || matches 'TLS Secret Key Contract' docs/adding-provider.md; then
+  if grep -q 'ca.crt.*tls.crt.*tls.key\|tls.crt.*tls.key.*ca.crt' docs/operations/adding-provider.md \
+     || matches 'TLS Secret Key Contract' docs/operations/adding-provider.md; then
     pass "docs: covers TLS Secret key contract"
   else
     fail "docs: missing TLS Secret key contract"
   fi
 else
-  fail "docs/adding-provider.md does not exist"
+  fail "docs/operations/adding-provider.md does not exist"
 fi
 
 # Docs linked from index

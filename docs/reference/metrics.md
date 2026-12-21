@@ -34,7 +34,7 @@ and upgrade requirements.
 
 The operator exports each provider's resolved readings, not the raw engine
 series behind them. The series a gateway routes on travel over
-`/v1/site/signals`, described in [Signals](architecture/signals.md). A series
+`/v1/site/signals`, described in [Signals](../architecture/signals.md). A series
 the operator holds but does not name below never reaches `/metrics`.
 
 A metric with labels does not appear in a scrape until its first observation, so
@@ -69,7 +69,7 @@ from, and `grid_provider` the provider within it.
 ## Operator: polling peer sites
 
 One poll per peer per interval, so every series here is per peer. The poll path
-is described in [Polling Cross-Site Load Signals](architecture/polling-metrics.md).
+is described in [Polling Cross-Site Load Signals](../architecture/polling-metrics.md).
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -82,9 +82,28 @@ is described in [Polling Cross-Site Load Signals](architecture/polling-metrics.m
 | `grid_collection_up` | gauge | `peer` | Whether the last poll of this peer succeeded. One missed poll reads 0 here while the condition still holds. |
 | `grid_peer_signals_reachable` | gauge | `peer` | 1 while the peer's `SignalsReachable` condition is True. It holds through three unanswered rounds, as the condition does, so alert on this one to agree with the status. |
 | `grid_peer_last_success_timestamp_seconds` | gauge | `peer` | Unix time of the last successful poll of this peer. |
-| `grid_peer_catalog_total` | counter | `peer`, `outcome` | Reads of the peer's providers catalog: `replaced` when a catalog landed, `failed` when the read did not. |
+| `grid_peer_catalog_total` | counter | `peer`, `outcome` | Peer provider-catalog reads by outcome; see below. |
+| `grid_peer_model_catalog_rejected_total` | counter | `reason` | Peer provider records rejected for invalid model lists, by reason. |
 | `grid_peer_catalog_refused` | gauge | `peer` | 1 while the peer's last admission refused its catalog, which its `CatalogAccepted` condition reads False. |
 | `grid_peer_catalog_cut` | gauge | `peer` | 1 while part of the peer's catalog waits past this site's share of the overlay ceiling. |
+
+The `grid_peer_catalog_total` outcomes describe acceptance steps:
+
+- `replaced`: a staged catalog was promoted, or an unversioned legacy catalog
+  was accepted immediately. A scheduled legacy read can count here even when
+  its records have not changed.
+- `ranked_promoted`: a source-ranked catalog was promoted after its signals matched.
+  The same promotion also increments `replaced`.
+- `staged`: a catalog is waiting for a matching signals response. This can
+  include a versioned legacy catalog; it does not establish ranked admission.
+- `unchanged`: the contract, digest, and records match the accepted catalog.
+- `failed`: the read was refused or unavailable.
+
+`grid_peer_model_catalog_rejected_total` counts provider records rejected on
+catalog receipt for `blank`, `too_long`, `control_char`, `duplicate`, or
+`too_many` model names. Receiving the invalid record again counts another
+rejection; repeated routing admissions use the validated cache and do not count
+again. Its only label is the bounded reason; it has no model-name labels.
 
 Every series labelled `peer` is removed once the peer leaves the roster, so a renamed or
 deleted site does not keep stale series alive until restart.
@@ -107,7 +126,18 @@ relays every site's readings to its own gateway.
 | `grid_signals_ca_loaded_timestamp_seconds` | gauge | | Unix time the listener last loaded its CA bundle. It moves when the listener restarts on rotated material. |
 | `grid_signals_ca_expiry_timestamp_seconds` | gauge | | Unix time the earliest loaded CA anchor expires, 0 while none is loaded. |
 | `grid_signals_ca_anchors` | gauge | | Certificates in the loaded CA bundle. A rotation that adds the new anchor before dropping the old one reads 2 for its overlap. |
-| `grid_signals_relay_truncated_total` | counter | `store`, `cut` | Targets dropped and lines cut from the relay served to the local gateway. |
+| `grid_signals_relay_truncated_total` | counter | `store`, `cut` | Targets dropped and lines cut from the local-gateway relay. `store="rounds",cut="line"` counts omitted poll-round metadata rows. |
+| `grid_signals_relay_provider_batches_omitted_total` | counter | `store`, `reason` | Complete provider batches omitted from the local-gateway relay: `rows` and `bytes` are capacity bounds; `invalid` is an incomplete or invalid revision batch. |
+
+In poll mode, the active publisher's `GridNetwork` reports the latest local relay
+outcome in `SignalRelayCapacity`: `False/WithinBudget` means the latest response
+fit, `True/RelayCapacityExceeded` means poll-round rows or provider batches were
+omitted for capacity, and `Unknown/AwaitingFirstRelay` means no response has
+completed yet. The condition is written only when its state changes. Provider
+batch omission counters carry the reason and store (`site` or `peers`); poll-round
+row omissions use `grid_signals_relay_truncated_total{store="rounds",cut="line"}`.
+Invalid revision batches are counted separately and do not turn the capacity
+condition True.
 
 Alert before the listener sheds, not after; `grid_signals_connections_shed_total` says it
 already did. Both fire above four fifths of a cap for five minutes:
@@ -155,7 +185,7 @@ already did. Both fire above four fifths of a cap for five minutes:
 
 Certificate expiry is the one to alert on. Renewal starts when a third of the
 lifetime remains, so this falling toward now means renewal has been failing for
-a while. See [Site Identity](installation/enrollment.md).
+a while. See [Site Identity](../installation/enrollment.md).
 
 ## Gateway
 
@@ -187,8 +217,10 @@ state, so two replicas agree only in steady state.
 | `grid_route_site_round_age_seconds` | gauge | `site`, `cluster` | Seconds since the operator's last poll round that tried this peer; a peer's silence is judged at that round. `NaN` for this site or when the operator reports no rounds. A growing value with the poller running is a stalled poller, under which no peer goes silent. |
 | `grid_route_site_score` | gauge | `site`, `cluster` | Score the site ranks by in the current snapshot. |
 | `grid_route_site_score_unavailable` | gauge | `site`, `cluster`, `reason` | One-hot reason an otherwise routable load-publishing site has no queue score: `absent`, `stale`, or `unreadable`. The current reason is 1 and the others are 0. |
-| `grid_route_candidate_info` | gauge | `site`, `cluster`, `model` | 1 while the gateway lists the model as a candidate at the site's backend cluster, 0 once it no longer does. The 0 is a tombstone the exporter keeps until restart, so join with `== 1`. A cluster serving more than one model has one series per model, so the join is `<per-site series> * on (site, cluster) group_right() (grid_route_candidate_info == 1)`, one row per model. The praxis-gateway chart's ServiceMonitor renames `cluster` to `backend`, so a dashboard behind it joins on `site` and `backend`. The `model` label puts every peer's model catalog on /metrics, readable by anyone who can query the scraping Prometheus. |
-| `grid_route_shedding` | gauge | `model` | 1 while the gateway sheds this model, 0 otherwise. |
+| `grid_route_candidate_info` | gauge | `site`, `cluster`, `model` | 1 while the gateway lists the model as a candidate at the site's backend cluster, 0 once it no longer does. The 0 is a tombstone the exporter keeps until restart, so join with `== 1`; the triples are capped, see `grid_route_series_withheld`. A cluster serving more than one model has one series per model, so the join is `<per-site series> * on (site, cluster) group_right() (grid_route_candidate_info == 1)`, one row per model. The praxis-gateway chart's ServiceMonitor renames `cluster` to `backend`, so a dashboard behind it joins on `site` and `backend`. The `model` label puts every peer's model catalog on /metrics, readable by anyone who can query the scraping Prometheus. |
+| `grid_route_series_withheld` | gauge | | `(site, cluster)` pairs and `(site, cluster, model)` triples past the series cap in the current snapshot; they still route. The gateway hands out at most 2048 pairs and 2048 triples per process; past that a new one still routes but publishes nothing. `grid_route_shedding` series are not covered by this cap. Alert while non-zero: dashboards miss those candidates until the gateway restarts. |
+| `grid_route_series_withheld_total` | counter | | Distinct pairs and models first seen past the series cap; each key counted once, not once per snapshot. The tracking set is itself bounded at 2048 keys each; once full, new withheld keys are not counted, so the counter may undercount under extreme churn. The gauge remains accurate. Alert on increase to know when new keys join the withheld set. |
+| `grid_route_shedding` | gauge | `model` | 1 while the gateway sheds this model, 0 otherwise. The 0 is a tombstone the exporter keeps until restart. Series accumulate per distinct model name seen in shedding and are not subject to the `grid_route_series_withheld` cap, which covers only `(site, cluster)` pairs and `(site, cluster, model)` triples. |
 | `grid_route_prefix_affinity_total` | counter | `outcome` | Prefix-affinity decisions by outcome. |
 | `grid_route_prefix_index_entries` | gauge | `cluster` | Prefix keys this replica holds for the backend cluster. An expired key counts until a new key displaces it or its prompt is sent again. |
 | `grid_route_prefix_index_capacity` | gauge | `cluster` | Prefix keys this replica may hold for the backend cluster, `prefixAffinity.capacity`. 0 once the cluster leaves the serving config. Fill is entries over capacity. |
@@ -200,7 +232,7 @@ state, so two replicas agree only in steady state.
 | `grid_serving_dial_shadowed_clusters` | gauge | | Dials that replace a `load_balancer` cluster of the same name. |
 | `grid_dial_down` | gauge | `cluster` | 1 while a dial is down after 2 consecutive failures to connect or 40 server errors in 50 answers, until 2 consecutive successful probes. A probe answered 503 or 504 counts neither way. A down dial is ordered last for 10 s, then one request may try it again; it is never excluded. |
 | `grid_dial_failures_total` | counter | `cluster` | Dialed requests that got no response head within the connect budget. |
-| `grid_dial_refusals_total` | counter | `cluster` | Dialed requests a provider gateway refused because its site does not serve the provider, which it says in the `x-grid-refusal` response header. One orders that provider last for 10 s, then it returns to its normal place and requests try it again, so a site that still refuses fails the requests sent in about one round trip and one health tick every 10 s. The dial and its other providers are not affected, and the gateway logs a warning when a hold starts. A count that keeps rising means the site, or one replica of its gateway, never loads that provider. A held provider counts as unhealthy for shedding, like one on a down dial. |
+| `grid_dial_refusals_total` | counter | `cluster` | Requests a provider gateway refused because its site does not serve the candidate, a model or a tool, which it says in the `x-grid-refusal` response header. One orders that candidate last for 10 s, then it returns to its normal place and requests try it again, so a site that still refuses fails the requests sent in about one round trip and one health tick every 10 s. The dial and its other candidates are not affected, and the gateway logs a warning when a hold starts. A count that keeps rising means the site, or one replica of its gateway, never loads that candidate. A held candidate counts as unhealthy for shedding, like one on a down dial. |
 | `grid_dial_server_errors_total` | counter | `cluster` | Dialed requests the site answered with a 5xx status other than 503 or 504, which say wait. A consumer gateway and the provider gateway behind it each count the same answer. |
 | `grid_provider_requests_total` | counter | `result` | Peer requests a provider gateway served or refused: `served`, `forbidden`, `method`, `path`, `candidate`, or `malformed` (a missing, repeated, or badly formed `x-ai-routing-candidate`, answered 400). |
 | `grid_provider_config_reload_total` | counter | `result` | Provider-file reloads, `applied` or `rejected`. A rejected file keeps the last good one. |
@@ -221,7 +253,7 @@ topology. All three series read `NaN` after the pair leaves that topology.
 ## Gateway: polling the local operator
 
 Every site's load reaches the gateway through one poll of its local operator,
-described in [Site Selection](site-selection.md).
+described in [Site Selection](../site-selection.md).
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -234,7 +266,7 @@ described in [Site Selection](site-selection.md).
 ## Overlay-sync
 
 The sidecar that delivers the serving overlay to the gateway, described in
-[Routing](architecture/routing.md). One scrape per gateway pod.
+[Routing](../architecture/routing.md). One scrape per gateway pod.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|

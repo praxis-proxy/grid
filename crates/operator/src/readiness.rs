@@ -42,6 +42,9 @@ pub const READY_SIGNAL: &str = "grid_provider_ready";
 /// The resolved signal for requests a provider has running and queued.
 pub const IN_FLIGHT_SIGNAL: &str = "grid_provider_in_flight_requests";
 
+/// The resolved normalized KV-cache utilization for a provider.
+pub const KV_CACHE_SIGNAL: &str = "grid_provider_kv_cache_utilization";
+
 /// The endpoints behind the provider that answered with fresh metrics.
 ///
 /// Published so the in-flight count has a denominator at the reader: without it a

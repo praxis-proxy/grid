@@ -28,6 +28,20 @@ Queue-only and saturated selection retain sites tied on the least queue depth.
 Selection excludes unready sites. A site demoted by gateway health checks is a last
 resort if it remains admitted.
 
+When every eligible site lacks a fresh saturation (`rho`) reading, the filter
+draws by capacity. A known capacity is the learned capacity from queue-free
+samples; an unknown capacity uses the mean of the known capacities, or `1` if
+all are unknown. Each capacity is multiplied by the provider's candidate
+`weight`. The operator carries `InferenceProvider.spec.capacityWeight` into
+that field for `grid_site_route`, even when the network's `selectionPolicy` is
+not set to `weightedRandom`. That GridNetwork selection mode configures the
+separate `intelligent_route` path. Thus, with absent telemetry and the default
+equal candidate weights, multiple candidates receive equal expected shares;
+with relative weights such as `1:2:3`, the expected draws follow those weights.
+This is probabilistic selection, not round robin, and a bounded request sample
+does not promise an exact ratio. Missing telemetry is not treated as a measured
+zero.
+
 A site that has published and then sends nothing for the freshness window is silent.
 A peer is judged at the end of the operator's last poll round that tried it, and this
 site at the last read of its operator, so a stalled poller or relay pauses the judgement
@@ -111,8 +125,11 @@ cluster in `x-grid-site` and `x-grid-backend`.
 The one poll every site's load arrives through: `grid_signals_poll_total{result}` (ok,
 unreachable, unauthorized, too_large, no_date, bad_identity),
 `grid_signals_last_success_timestamp_seconds`, `grid_signals_response_bytes` against the
-gateway's 1 MiB read ceiling (the operator holds the relay under 768 KiB and counts what it
-left out in `grid_signals_relay_truncated_total{store,cut}`), and `grid_signals_ingest_dropped_total{reason}` (skew,
+gateway's 1 MiB read ceiling (the operator holds the relay under 768 KiB and counts omitted
+provider batches in `grid_signals_relay_provider_batches_omitted_total{store,reason}` and
+target/row summaries in `grid_signals_relay_truncated_total{store,cut}`, including omitted
+poll-round rows as `store="rounds",cut="line"`), and
+`grid_signals_ingest_dropped_total{reason}` (skew,
 site_mismatch, cap, parse) for rows the operator served that the gateway
 refused. `skew` is a row stamped more than a second past the operator's `Date`
 or more than a day before it. The gateway logs once when the poll starts
@@ -129,4 +146,4 @@ failing and once when it recovers.
 | A small or slow site takes little | Expected: picks follow measured ceilings, and pressure lowers a site's capacity-weighted share | Nothing |
 | 429 under light load | Shedding is on and `full_after_ms` or `queue_full` is too low for the engine's normal queue | Raise them, or turn shedding off |
 | A site answers errors fast and still takes traffic | Its dial goes down once 40 of 50 answers are server errors other than 503 or 504, then it is ordered last for 10 s and probed by one request at a time. Below that share, or when it answers only 503 or 504, a refusing site never fills and reads as the site with the most room. The dial is per provider, so models sharing a provider share its fate | Fix the site; `grid_dial_server_errors_total` and `grid_dial_down` name it |
-| A few requests get 503 right after a provider is created or removed | Its site's gateway has not loaded the provider yet, or has dropped it, while this gateway still lists it. The site says so in `x-grid-refusal`, and the first such answer orders that provider last for 10 s, then requests try it again. Other providers at the site keep their traffic | Nothing when it stops within seconds. If `grid_dial_refusals_total` keeps rising, the site, or one replica of its gateway, never loads the provider: check the warning in this gateway's log for the candidate, and the site's provider file. The requests that find out still fail, a short burst every 10 s while it lasts |
+| A few requests get 503 right after a provider is created or removed | Its site's gateway has not loaded the provider yet, or has dropped it, while this gateway still lists it. The site says so in `x-grid-refusal`, and the first such answer orders that candidate last for 10 s, then requests try it again. The site's other models and tools keep their traffic | Nothing when it stops within seconds. If `grid_dial_refusals_total` keeps rising, the site, or one replica of its gateway, never loads the provider: check the warning in this gateway's log for the candidate, and the site's provider file. The requests that find out still fail, a short burst every 10 s while it lasts |

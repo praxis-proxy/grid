@@ -16,7 +16,8 @@ build.
   [routing guide](routing.md).
 - AGN can select among configured, eligible inference providers across sites.
   The provider deployments, their credentials, and the networks connecting
-  sites must already exist. See [adding a provider](adding-provider.md).
+  sites must already exist. See
+  [adding a provider](operations/adding-provider.md).
 
 ## What The Deployment Owner Supplies
 
@@ -31,7 +32,7 @@ The [existing-cluster installation guide](installation/existing-clusters.md)
 shows one Helm-based setup. For gateways in a different cluster from the
 operator, the deployment owner must also deliver generated consumer
 configuration across that boundary; the operator does not write to a remote
-Kubernetes API server. See [cross-cluster limitations](architecture/operations.md#cross-cluster-limitations)
+Kubernetes API server. See [cross-cluster limitations](operations/operations.md#cross-cluster-limitations)
 and the [external ingress contract](architecture/external-ingress.md).
 
 ## Consumer And Provider Roles
@@ -56,10 +57,10 @@ releases:
 
 | Chart | Use | Boundary |
 | --- | --- | --- |
-| [`grid-operator`](../charts/grid-operator/README.md) | Deploys the Grid control-plane operator and, by default, its CRDs. With `grid.id`, it can also render the GridNetwork, this site's labelled GridSite, and InferenceProviders. Without `grid.id` or enrollment, the operator creates the GridNetwork and labelled GridSite once the site has an identity. | It reconciles Grid resources and references gateway Services; it does not create Praxis gateway Deployments. Set `crds.enabled: false` when a platform manages the CRDs. |
-| [`praxis-gateway`](../charts/praxis-gateway/README.md) | Deploys a Praxis gateway as its own Deployment and Service; usable standalone or as a Grid consumer/provider gateway. | Install separate releases with distinct configuration and Services for separate gateway roles. The chart does not require the operator or Grid CRDs for standalone use. |
-| [`grid-site` chart source](../charts/grid-site/Chart.yaml) | Alternative to the operator chart's `grid.*` values for rendering GridNetwork, GridSite, and InferenceProvider resources for a site. | The Grid CRDs must already be installed; this chart does not deploy the operator or gateway workloads. Use one rendering path for each set of resources. |
-| [`grid-enrollment`](../charts/grid-enrollment/README.md) | Optionally deploys the enrollment service and its supporting resources. | Enrollment is a site-identity bootstrap path; it does not provision clusters, models, or gateways. |
+| [`grid-operator`](https://github.com/praxis-proxy/grid/blob/main/charts/grid-operator/README.md) | Deploys the Grid control-plane operator and, by default, its CRDs. With `grid.id`, it can also render the GridNetwork, this site's labelled GridSite, and InferenceProviders. Without `grid.id` or enrollment, the operator creates the GridNetwork and labelled GridSite once the site has an identity. | It reconciles Grid resources and references gateway Services; it does not create Praxis gateway Deployments. Set `crds.enabled: false` when a platform manages the CRDs. |
+| [`praxis-gateway`](https://github.com/praxis-proxy/grid/blob/main/charts/praxis-gateway/README.md) | Deploys a Praxis gateway as its own Deployment and Service; usable standalone or as a Grid consumer/provider gateway. | Install separate releases with distinct configuration and Services for separate gateway roles. The chart does not require the operator or Grid CRDs for standalone use. |
+| [`grid-site` chart source](https://github.com/praxis-proxy/grid/blob/main/charts/grid-site/Chart.yaml) | Alternative to the operator chart's `grid.*` values for rendering GridNetwork, GridSite, and InferenceProvider resources for a site. | The Grid CRDs must already be installed; this chart does not deploy the operator or gateway workloads. Use one rendering path for each set of resources. |
+| [`grid-enrollment`](https://github.com/praxis-proxy/grid/blob/main/charts/grid-enrollment/README.md) | Optionally deploys the enrollment service and its supporting resources. | Enrollment is a site-identity bootstrap path; it does not provision clusters, models, or gateways. |
 
 Check each chart's version and upgrade guidance before rollout. The operator
 chart does not promise a general migration path; its CRD API-group migration
@@ -76,5 +77,5 @@ AGN is not a tenant portal, model catalog or deployment service, customer
 identity provider, billing pipeline, or tenant observability UI. Those may
 integrate with AGN and Praxis, but they are separate platform responsibilities.
 AGN's routing and operational signals do not by themselves constitute an
-authoritative usage-metering or billing record. See [operations](architecture/operations.md)
+authoritative usage-metering or billing record. See [operations](operations/operations.md)
 for the signals AGN does expose.

@@ -1,6 +1,6 @@
 # Gateway examples
 
-Two files the grid gateway reads, with a different author each.
+These examples cover policy, gateway configuration and Helm overrides.
 
 ## regional-policy.yaml
 
@@ -73,6 +73,16 @@ cache,
 `grid_route_selections_total{path}` mostly `two_choices`, and with shedding on
 `grid_route_shedding{model}` against the 429 rate. `docs/routing.md` section 7b has the
 procedure and what to move at each step.
+
+## prefix-capacity.yaml
+
+This optional Helm values file raises the prefix index limit to 65,536
+entries per backend cluster on a gateway already using Grid serving. Pass
+`-f examples/gateway/prefix-capacity.yaml` after the usual values files.
+Budget 8 MiB per cluster per gateway replica. Check the [guide] to sizing
+for rotating prompts before enabling it.
+
+[guide]: ../../docs/architecture/prefix-affinity.md#sizing-for-rotating-prompts
 
 ## serving-config.json
 

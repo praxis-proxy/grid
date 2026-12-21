@@ -80,8 +80,8 @@ prefix_affinity:
 | `exploration` | 0.02 | Share of requests that skip affinity. Higher spreads a shared prompt sooner and costs more cache misses. |
 | `capacity` | 16384 | Maximum entries in each backend cluster's LRU, per gateway replica. Must be a positive integer. See [Memory sizing](#memory-sizing). |
 | `ttl_secs` | 600 | Lifetime after a successful response confirms an entry, in seconds. Must be a positive integer. |
-| `prefill_tokens_per_second` | 10000 | Prices the prefill a match saves. Lower makes a match worth more queue. |
-| `queued_request_seconds` | 2 | Seconds one queued request adds to a new request's wait. Lower lets a sticky site queue deeper. |
+| `prefill_tokens_per_second` | 10000 | Prices the prefill a match saves. Lower makes a match worth more queue. Use a finite value greater than zero. |
+| `queued_request_seconds` | 2 | Estimated wait added per queued request. Set to zero to skip the queue-cost comparison during prefix-affinity routing. Zero can keep a prefix match even when queue depth is unknown. Eligibility, admission and pressure tiers still apply. Use a finite value of zero or greater. |
 | `tag_key_path` | none | A file holding at least 32 bytes that authenticate stored-state tags. Set it in production. A changed file re-applies the config. |
 
 Each backend cluster has its own LRU, so traffic to one cluster cannot evict
@@ -149,6 +149,41 @@ resources:
     memory: <observed peak + index>
   limits:
     memory: <observed peak + index + headroom>
+```
+
+### Sizing for rotating prompts
+
+For prompts of equal length that differ in their first block, multiply the
+number of prompts in one cluster's rotation by the keys per prompt. Count
+pending requests too. Shared blocks can reduce this estimate.
+
+Consider a cluster serving only a rotation of 256 distinct 64 KiB chat
+requests. At 255 complete blocks each, the set needs 65,280 entries. If
+requests succeed and repeat within the TTL, the default limit still forces
+255 live evictions per request after warm-up. A limit of 65,536 holds this
+set with 256 entries to spare. This raises the index budget from 2 MiB to
+8 MiB **per cluster per replica**. Check available memory across all clusters
+first.
+
+For a gateway that already uses the chart's rendered Grid serving config,
+pass [the optional values file] after your usual values files. It sets only
+`praxisConfig.render.gridServing.siteRoute.prefixAffinity.capacity`. For a
+directly configured filter, set `prefix_affinity.capacity` to `65536`.
+
+[the optional values file]: ../../examples/gateway/prefix-capacity.yaml
+
+After rollout and warm-up, check the rate of capacity evictions and the
+replica's memory use under representative traffic. Remove the override to
+restore the previous limit. A smaller limit can evict older mappings.
+
+To reproduce the index comparison locally, run the following from
+`crates/gateway`. It times depth lookup, recording and confirmation on one
+thread using precomputed keys. The benchmark excludes HTTP, parsing, prompt
+hashing and model inference. The one-prompt and 64-prompt controls fit the
+default limit.
+
+```console
+cargo test --release -p ai-grid-filters --lib prefix_rotation_cost -- --ignored --nocapture
 ```
 
 ## What to watch

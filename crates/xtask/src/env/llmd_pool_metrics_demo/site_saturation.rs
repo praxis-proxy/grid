@@ -13,7 +13,7 @@ use std::{
 use super::{
     DemoContext, GRID_SERVING_GATEWAY, GRID_SERVING_METRICS_PORT, GRID_SERVING_SITE, GRID_SYSTEM_NS, MetricsTransport,
     ProofResult, VCR_MODEL,
-    cross_site::{read_gateway_metrics, sample_value, start_ready_port_forward},
+    cross_site::{initialize_gateway_metrics_token, read_gateway_metrics, sample_value, start_ready_port_forward},
     format_utc_iso, kind_context, kubectl_exec_epp_metrics, set_simulator_fake_metrics,
 };
 
@@ -119,6 +119,7 @@ pub(super) fn proof(context: &DemoContext) -> ProofResult {
 /// Every proof step, in order; the caller restores state whatever this returns.
 fn run(mtls: bool, original_replicas: u64, observations: &mut Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let local = kind_context(GRID_SERVING_SITE);
+    initialize_gateway_metrics_token(&local)?;
     let (port, _forward) = start_ready_port_forward(
         &local,
         &format!("{GRID_SERVING_GATEWAY}-metrics"),

@@ -205,7 +205,7 @@ LoadBalancer, so give it the platform too:
 --set platform=aws
 ```
 
-The rest of a provider's values are in the [praxis-gateway chart](../../charts/praxis-gateway/README.md).
+The rest of a provider's values are in the [praxis-gateway chart](https://github.com/praxis-proxy/grid/blob/main/charts/praxis-gateway/README.md).
 
 ## Internet-facing load balancers
 
@@ -269,7 +269,7 @@ traffic to the node it came from.
 | A peer's SWIM hostname resolves but every probe times out | No private route to the peer's machine network, or its node security group does not admit this site's. Internal load balancers need private connectivity. |
 | No member is ever discovered, and `GRID_SWIM_SEEDS` holds the NAT addresses | The seeds came from `peers`, or from a `swim.seeds` that names the NAT addresses, and neither listens. Set `grid.seeds` to the other sites' SWIM Service hostnames, and clear `swim.seeds` if it is set, since it wins over `grid.seeds` for `GRID_SWIM_SEEDS`. |
 | Seeds are the SWIM hostnames, yet peers never answer | The source ranges do not match where peer traffic comes from: machine network CIDRs for internal load balancers, NAT addresses for internet-facing ones. |
-| `swimKeySecretRef ... did not resolve to a valid 32-byte key` | The Secret is absent from the operator's namespace, or its `key` field is missing, or the value is not exactly 32 bytes. Reconciliation retries every 30 seconds, so correcting it is enough. |
+| `swimKeySecretRef ... did not resolve to a valid 32-byte key` | The Secret is absent from the operator's namespace, or its `key` field is missing, or the value is neither 32 raw bytes nor a 64-character hex string. Reconciliation retries every 30 seconds, so correcting it is enough. |
 | `no matches for kind "GridNetwork"` on a first install | The chart renders CRDs and their resources in one release. Apply the CRDs first, then install with `crds.enabled=false`. |
 | `cannot be imported into the current release: invalid ownership metadata` | CRDs applied by hand carry no Helm ownership. Install with `crds.enabled=false`. |
 | A site enrolls but the hub never starts SWIM | The hub takes `enrollment.enabled=false` and its identity from the bootstrap Job, a different path. Check the key is in its namespace and restart it. |

@@ -11,7 +11,7 @@ spec:
     address: "{{ captures.west.swim-lb-ip }}:8443"
     tls:
       mode: Mutual
-      serverName: provider-a.grid.internal
+      serverName: west.grid.internal
   trust:
     canonicalFingerprints:
       - PEER_WEST_FINGERPRINT
@@ -29,7 +29,7 @@ spec:
     address: "{{ captures.central.swim-lb-ip }}:8443"
     tls:
       mode: Mutual
-      serverName: provider-b.grid.internal
+      serverName: central.grid.internal
   trust:
     canonicalFingerprints:
       - PEER_CENTRAL_FINGERPRINT

@@ -10,11 +10,19 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::resources::model_discovery::ServedModels;
+
 /// Header carrying [`LocalProviders::version`] on every signals answer.
 pub const VERSION_HEADER: &str = "x-grid-providers-version";
 
 /// Header naming the providers body's contract version on a providers answer.
 pub const CONTRACT_HEADER: &str = "x-grid-providers-contract";
+
+/// Header naming the additive source-ranked provider-admission contract.
+pub const ADMISSION_CONTRACT_HEADER: &str = "x-grid-provider-admission-contract";
+
+/// Source-ranked provider-admission extension understood by this release.
+pub const ADMISSION_CONTRACT_VERSION: u32 = 1;
 
 /// The providers contract this build writes, and the only major it reads.
 pub const CONTRACT_VERSION: u32 = 1;
@@ -83,6 +91,22 @@ pub struct WireProvider {
     pub match_labels: BTreeMap<String, String>,
     /// Monotonic per-site revision.
     pub revision: u64,
+    /// Kubernetes spec generation bound to the provider's signal samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_generation: Option<u64>,
+    /// Immutable serving-site order, absent on legacy or incomplete provider records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_rank: Option<AdmissionRank>,
+}
+
+/// Durable source identity used to select providers independently of receiver history.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionRank {
+    /// Kubernetes creation time in Unix nanoseconds.
+    pub created_at_ns: i128,
+    /// Immutable Kubernetes object UID.
+    pub uid: String,
 }
 
 impl From<crdt::ProviderState> for WireProvider {
@@ -98,30 +122,70 @@ impl From<crdt::ProviderState> for WireProvider {
             phase: state.phase,
             match_labels: state.access_policy.match_labels,
             revision: state.revision,
+            spec_generation: None,
+            admission_rank: None,
         }
     }
 }
 
 impl WireProvider {
+    /// Attach this provider's Kubernetes creation time and UID as its immutable source rank.
+    #[must_use]
+    pub fn ranked(mut self, rank: AdmissionRank) -> Self {
+        self.admission_rank = Some(rank);
+        self
+    }
+
+    /// Bind this provider's source-ranked catalog record to its signal generation.
+    #[must_use]
+    pub fn with_spec_generation(mut self, generation: u64) -> Self {
+        self.spec_generation = Some(generation);
+        self
+    }
+
     /// The provider state `site` serves, `None` for a record no candidate can use.
+    ///
+    /// Model lists follow local discovery validation; one invalid name refuses
+    /// the whole record without preventing valid sibling records from routing.
     #[must_use]
     pub fn into_state(self, site: &str) -> Option<crdt::ProviderState> {
+        self.into_state_reporting(site, crate::metrics::record_peer_model_catalog_rejection)
+    }
+
+    /// Convert the complete record, reporting at most one model-catalog rejection.
+    fn into_state_reporting(
+        self,
+        site: &str,
+        report: impl FnOnce(&crate::resources::model_discovery::ServedModelsError) -> &'static str,
+    ) -> Option<crdt::ProviderState> {
         // Both names travel as header values at the gateway, so a bad one is dropped here
         // rather than failing the whole serving document there.
         let header_safe = |name: &str| !name.is_empty() && http::HeaderValue::from_str(name).is_ok();
         if !header_safe(&self.provider_id)
             || !header_safe(&self.routing_cluster)
             || !crdt::is_valid_capacity_weight(self.capacity_weight)
-            || self.models.len() > MAX_MODELS_PER_RECORD
         {
             return None;
         }
+        let models = match ServedModels::try_from_names(self.models) {
+            Ok(models) => models.into_names(),
+            Err(error) => {
+                let reason = report(&error);
+                tracing::warn!(
+                    peer = site,
+                    provider = ?self.provider_id,
+                    reason,
+                    "peer provider has invalid model names; record refused"
+                );
+                return None;
+            },
+        };
         Some(crdt::ProviderState {
             network_id: self.network_id,
             site_id: site.to_owned(),
             provider_id: self.provider_id,
             routing_cluster: self.routing_cluster,
-            models: self.models,
+            models,
             tools: self.tools,
             backend_kind: self.backend_kind,
             capacity_weight: self.capacity_weight,
@@ -175,6 +239,12 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The version value used to identify an exact provider body.
+#[must_use]
+pub fn body_version(body: &[u8]) -> String {
+    digest(body)
+}
+
 /// Who is reading this site's providers.
 #[derive(Clone, Copy, Debug)]
 pub enum Reader<'labels> {
@@ -210,15 +280,30 @@ pub struct Rendered {
     pub body: bytes::Bytes,
     /// A digest of exactly `body`.
     pub version: String,
+    /// The source-ranked admission extension, absent when any visible record lacks a rank.
+    pub admission_contract: Option<u32>,
+}
+
+/// Catalog body and its ranked-admission capability.
+struct RenderedBody {
+    /// The JSON body.
+    body: String,
+    /// The extension is present only when every visible source record is ranked.
+    admission_contract: Option<u32>,
 }
 
 /// Readers whose bodies are kept rendered; past it the kept ones are dropped and rendered again.
 const MAX_RENDERED: usize = 1024;
 
 impl LocalProviders {
-    /// Replace what `network` serves, ordered by provider so a capped body keeps the same records.
+    /// Replace what `network` serves, ordered by source rank and identity for stable capped bodies.
     pub fn replace(&self, network: &str, mut providers: Vec<WireProvider>) {
-        providers.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        providers.sort_by(|a, b| {
+            a.admission_rank
+                .cmp(&b.admission_rank)
+                .then_with(|| a.network_id.cmp(&b.network_id))
+                .then_with(|| a.provider_id.cmp(&b.provider_id))
+        });
         let serialized = {
             let mut held = self.0.write().unwrap_or_else(PoisonError::into_inner);
             if held.networks.get(network) == Some(&providers) {
@@ -273,8 +358,9 @@ impl LocalProviders {
         } else {
             let body = render_from(&held.networks, reader)?;
             let rendered = Rendered {
-                version: digest(body.as_bytes()),
-                body: bytes::Bytes::from(body),
+                version: digest(body.body.as_bytes()),
+                body: bytes::Bytes::from(body.body),
+                admission_contract: body.admission_contract,
             };
             if kept.len() >= MAX_RENDERED {
                 kept.clear();
@@ -307,7 +393,7 @@ impl LocalProviders {
 
 /// The JSON body `reader` is served from `held`, within [`MAX_PROVIDERS`] and
 /// [`MAX_BODY_BYTES`], `None` when nothing is published.
-fn render_from(held: &BTreeMap<String, Vec<WireProvider>>, reader: Reader<'_>) -> Option<String> {
+fn render_from(held: &BTreeMap<String, Vec<WireProvider>>, reader: Reader<'_>) -> Option<RenderedBody> {
     let mut body = String::from(r#"{"providers":["#);
     if held.is_empty() {
         return None;
@@ -318,15 +404,24 @@ fn render_from(held: &BTreeMap<String, Vec<WireProvider>>, reader: Reader<'_>) -
     });
     let mut count = 0;
     let mut truncated = false;
+    let mut all_ranked = true;
     for provider in visible {
+        all_ranked &= provider.admission_rank.is_some()
+            && provider
+                .spec_generation
+                .is_some_and(|generation| generation > 0 && generation <= grid_signals::revision::MAX_GENERATION);
+        if truncated {
+            continue;
+        }
         let Ok(record) = serde_json::to_string(provider) else {
+            truncated = true;
             continue;
         };
         // The truncated close is counted with each record, so the cap holds for the whole body.
         let full = body.len() + record.len() + usize::from(count > 0) + TRUNCATED_CLOSE.len() > MAX_BODY_BYTES;
         if count == MAX_PROVIDERS || full {
             truncated = true;
-            break;
+            continue;
         }
         if count > 0 {
             body.push(',');
@@ -335,7 +430,10 @@ fn render_from(held: &BTreeMap<String, Vec<WireProvider>>, reader: Reader<'_>) -
         count += 1;
     }
     body.push_str(if truncated { TRUNCATED_CLOSE } else { "]}" });
-    Some(body)
+    Some(RenderedBody {
+        body,
+        admission_contract: all_ranked.then_some(ADMISSION_CONTRACT_VERSION),
+    })
 }
 
 /// Every network's providers, one from each in turn, so a body cut at its bound keeps a share
@@ -356,7 +454,7 @@ pub struct PeerProviders(Arc<PeerCatalogs>);
 #[derive(Debug, Default)]
 struct PeerCatalogs {
     /// Each peer's catalog, in name order since the records a round returns are read in it.
-    held: RwLock<BTreeMap<String, Vec<WireProvider>>>,
+    held: RwLock<BTreeMap<String, HeldPeerCatalog>>,
     /// Marked whenever a catalog arrives, changes or is forgotten.
     changed: tokio::sync::watch::Sender<()>,
     /// When each held peer's catalog first arrived, as an order: what the overlay's ceiling
@@ -368,6 +466,15 @@ struct PeerCatalogs {
     /// The verdicts of the last admission, by peer. One operator serves one `GridNetwork`,
     /// so one admission's verdicts are the whole picture.
     verdicts: std::sync::Mutex<HashMap<String, Verdict>>,
+}
+
+/// A peer's validated catalog and original records used for ranked admission.
+#[derive(Debug, PartialEq)]
+struct HeldPeerCatalog {
+    /// Original catalog records, including source ranks and generations.
+    wire: Vec<WireProvider>,
+    /// Validated records for routing.
+    states: Vec<crdt::ProviderState>,
 }
 
 /// What the last admission said of a peer's catalog, when it said anything.
@@ -428,13 +535,32 @@ struct Shared {
 }
 
 impl PeerProviders {
-    /// Replace what `site` serves.
+    /// Replace what `site` serves, rejecting invalid records before caching them.
     pub fn replace(&self, site: &str, providers: Vec<WireProvider>) {
+        self.replace_reporting(site, providers, crate::metrics::record_peer_model_catalog_rejection);
+    }
+
+    /// Cache validated records, reporting each rejected model catalog once on receipt.
+    fn replace_reporting(
+        &self,
+        site: &str,
+        providers: Vec<WireProvider>,
+        mut report: impl FnMut(&crate::resources::model_discovery::ServedModelsError) -> &'static str,
+    ) {
+        let states = providers
+            .iter()
+            .cloned()
+            .filter_map(|provider| provider.into_state_reporting(site, &mut report))
+            .collect();
+        let catalog = HeldPeerCatalog {
+            wire: providers,
+            states,
+        };
         let changed = {
             let mut held = self.0.held.write().unwrap_or_else(PoisonError::into_inner);
-            let changed = held.get(site) != Some(&providers);
+            let changed = held.get(site) != Some(&catalog);
             if changed {
-                held.insert(site.to_owned(), providers);
+                held.insert(site.to_owned(), catalog);
             }
             changed
         };
@@ -494,6 +620,17 @@ impl PeerProviders {
             .contains_key(site)
     }
 
+    /// The exact provider records held from `site`, `None` until its first accepted catalog.
+    #[must_use]
+    pub fn providers_for(&self, site: &str) -> Option<Vec<WireProvider>> {
+        self.0
+            .held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(site)
+            .map(|catalog| catalog.wire.clone())
+    }
+
     /// [`Self::admit`] with no cluster bound to a site.
     #[must_use]
     pub fn remote_for(&self, network: &str, reserved: &HashSet<String>) -> Vec<crdt::ProviderState> {
@@ -512,10 +649,11 @@ impl PeerProviders {
     #[must_use]
     pub fn admit(&self, network: &str, reserved: &HashSet<String>, hops: &ClusterSites) -> Vec<crdt::ProviderState> {
         let held = self.0.held.read().unwrap_or_else(PoisonError::into_inner);
-        let in_network: Vec<(&String, &WireProvider)> = held
+        let in_network: Vec<(&String, &crdt::ProviderState)> = held
             .iter()
-            .flat_map(|(site, providers)| {
-                providers
+            .flat_map(|(site, catalog)| {
+                catalog
+                    .states
                     .iter()
                     .filter(|provider| provider.network_id == network)
                     .map(move |provider| (site, provider))
@@ -550,7 +688,7 @@ impl PeerProviders {
     /// arrived. A peer is never refused for its size: past what it may contribute, the rest of
     /// its catalog waits, so one peer serving a thousand models after a restart cannot leave
     /// the rest with nothing, and arrives degraded rather than refused when they come.
-    fn share_ceiling(&self, records: &[(&String, &WireProvider)]) -> Shared {
+    fn share_ceiling(&self, records: &[(&String, &crdt::ProviderState)]) -> Shared {
         const CEILING: usize = crate::resources::routing_overlay::MAX_OVERLAY_CANDIDATES;
         let mut counts = HashMap::<&str, usize>::new();
         for (site, provider) in records {
@@ -572,7 +710,7 @@ impl PeerProviders {
 }
 
 /// The candidates `provider` contributes: one per model, and one for a record with none.
-fn candidates(provider: &WireProvider) -> usize {
+fn candidates(provider: &crdt::ProviderState) -> usize {
     provider.models.len().max(1)
 }
 
@@ -652,8 +790,8 @@ impl<'shared> Budgets<'shared> {
     /// `record` cut to what `site` may still contribute, models in name order so a cut catalog
     /// keeps the same records each round; `None` once nothing is left for it. A record with no
     /// models counts as one candidate and is kept or dropped whole.
-    fn cut(&mut self, site: &str, mut record: WireProvider) -> Option<WireProvider> {
-        let wanted = candidates(&record);
+    fn cut(&mut self, site: &str, mut record: crdt::ProviderState) -> Option<crdt::ProviderState> {
+        let wanted = record.models.len().max(1);
         let Some(allowance) = self.0.get_mut(site) else {
             return Some(record);
         };
@@ -687,12 +825,12 @@ impl<'shared> Budgets<'shared> {
 /// peer is then cut to what it may contribute, records in id order. Returns what routes and,
 /// by peer, how many candidates of how many were left out.
 fn routed<'shared>(
-    records: &[(&String, &WireProvider)],
+    records: &[(&String, &crdt::ProviderState)],
     shared: &'shared Shared,
     (reserved, hops, claims): (&HashSet<String>, &ClusterSites, &Claims<'_>),
     verdicts: &mut HashMap<String, Verdict>,
 ) -> (Vec<crdt::ProviderState>, Short<'shared>) {
-    let mut routable: Vec<&(&String, &WireProvider)> = Vec::with_capacity(records.len());
+    let mut routable: Vec<&(&String, &crdt::ProviderState)> = Vec::with_capacity(records.len());
     for record @ (site, provider) in records {
         let cluster = provider.routing_cluster.as_str();
         if let Some((reason, why)) = refusal(cluster, site, (reserved, hops, claims)) {
@@ -708,9 +846,7 @@ fn routed<'shared>(
     let mut budgets = Budgets::new(shared);
     let mut kept = Vec::new();
     for (site, provider) in routable {
-        if let Some(record) = budgets.cut(site, (*provider).clone()) {
-            kept.extend(record.into_state(site.as_str()));
-        }
+        kept.extend(budgets.cut(site, (*provider).clone()));
     }
     (kept, budgets.short())
 }
@@ -815,7 +951,7 @@ type Claims<'held> = HashMap<&'held str, Claim<'held>>;
 /// refused before any claim, so they are left out.
 fn claimants<'held, Records>(records: Records, reserved: &HashSet<String>, hops: &ClusterSites) -> Claims<'held>
 where
-    Records: Iterator<Item = (&'held String, &'held WireProvider)>,
+    Records: Iterator<Item = (&'held String, &'held crdt::ProviderState)>,
 {
     // A set in name order, so a message lists the same peers the same way each round.
     let mut named = HashMap::<&str, BTreeSet<&str>>::new();
@@ -926,7 +1062,18 @@ mod tests {
             phase: crdt::ProviderPhase::Available,
             match_labels: labels.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
             revision: 3,
+            spec_generation: None,
+            admission_rank: None,
         }
+    }
+
+    fn ranked(id: &str, created_at_ns: i128) -> WireProvider {
+        wire(id, &[])
+            .ranked(AdmissionRank {
+                created_at_ns,
+                uid: format!("uid-{id}"),
+            })
+            .with_spec_generation(1)
     }
 
     #[test]
@@ -1073,6 +1220,121 @@ mod tests {
     }
 
     #[test]
+    fn peer_models_reject_embedded_control_characters() {
+        let counter = peer_rejection_counter();
+        for control in ['\n', '\r', '\t', '\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{9f}'] {
+            let mut record = wire("invalid", &[]);
+            record.models = vec!["valid-model".to_owned(), format!("model{control}name")];
+            let before = counter.with_label_values(&["control_char"]).get();
+
+            assert!(
+                record
+                    .into_state_reporting("east", |error| crate::metrics::count_peer_model_catalog_rejection(
+                        &counter, error
+                    ))
+                    .is_none(),
+                "embedded control {control:?} must reject the record"
+            );
+            assert_eq!(
+                counter.with_label_values(&["control_char"]).get(),
+                before + 1,
+                "this conversion must count exactly one bounded control_char rejection"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_model_catalogs_share_local_discovery_validation() {
+        for (models, reason) in [
+            (vec!["   ".to_owned()], "blank"),
+            (vec!["m".repeat(257)], "too_long"),
+            (vec!["model".to_owned(), " model ".to_owned()], "duplicate"),
+            (
+                (0..=MAX_MODELS_PER_RECORD)
+                    .map(|index| format!("model-{index}"))
+                    .collect(),
+                "too_many",
+            ),
+        ] {
+            let mut record = wire("invalid", &[]);
+            record.models = models;
+            let counter = peer_rejection_counter();
+
+            assert!(
+                record
+                    .into_state_reporting("east", |error| crate::metrics::count_peer_model_catalog_rejection(
+                        &counter, error
+                    ))
+                    .is_none(),
+                "{reason} must reject the entire model list"
+            );
+            assert_eq!(
+                counter.with_label_values(&[reason]).get(),
+                1,
+                "this conversion must count exactly one {reason} rejection"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_models_preserve_valid_names_and_normalize_surrounding_whitespace() {
+        let mut record = wire("valid", &[]);
+        record.models = vec![
+            " \torg/model\n ".to_owned(),
+            "模型/模型".to_owned(),
+            "model\"quoted".to_owned(),
+            "model\\path".to_owned(),
+            "é".repeat(128),
+        ];
+        let expected = vec![
+            "org/model".to_owned(),
+            "模型/模型".to_owned(),
+            "model\"quoted".to_owned(),
+            "model\\path".to_owned(),
+            "é".repeat(128),
+        ];
+        let state = record.into_state("east");
+
+        assert_eq!(
+            state.map(|state| state.models),
+            Some(expected),
+            "peer names follow local normalization without rejecting valid punctuation or Unicode"
+        );
+        let mut tools_only = wire("tools", &[]);
+        tools_only.models.clear();
+        assert!(
+            tools_only.into_state("east").is_some(),
+            "tool providers may have no models"
+        );
+    }
+
+    #[test]
+    fn peer_catalog_admission_keeps_valid_records_beside_invalid_model_names() {
+        let mut invalid = wire("invalid", &[]);
+        invalid.models = vec!["valid-model".to_owned(), "bad\nmodel".to_owned()];
+        let body = serde_json::to_string(&Body {
+            providers: vec![invalid, wire("valid", &[])],
+            truncated: false,
+        })
+        .unwrap_or_else(|_| std::process::abort());
+        let peer = PeerProviders::default();
+        peer.replace("east", parse(&body).unwrap_or_else(|| std::process::abort()));
+        let states = peer.remote_for("net", &HashSet::new());
+
+        assert_eq!(
+            states.len(),
+            1,
+            "a malformed model list must not discard valid sibling records"
+        );
+        assert!(
+            states
+                .iter()
+                .all(|state| state.provider_id == "valid" && state.models == ["m"]),
+            "invalid peer model names must not enter the routing snapshot"
+        );
+    }
+
+    #[test]
     fn an_oversized_or_overfull_body_is_refused() {
         let overfull = Body {
             providers: (0..=MAX_PROVIDERS)
@@ -1158,6 +1420,135 @@ mod tests {
             kept.first().map(|p| p.provider_id.as_str()),
             Some("0000"),
             "kept in provider order"
+        );
+    }
+
+    #[test]
+    fn a_new_early_name_does_not_displace_older_source_ranked_records() {
+        let mut records: Vec<_> = (0..MAX_PROVIDERS)
+            .map(|index| {
+                ranked(
+                    &format!("p{index:03}"),
+                    i128::try_from(index).unwrap_or_else(|_| std::process::abort()),
+                )
+            })
+            .collect();
+        records.push(ranked(
+            "a000",
+            i128::try_from(MAX_PROVIDERS).unwrap_or_else(|_| std::process::abort()),
+        ));
+
+        let first = LocalProviders::default();
+        first.replace("net", records.clone());
+        let rendered = first.rendered(Reader::Local).unwrap_or_else(|| std::process::abort());
+        let text = std::str::from_utf8(&rendered.body).unwrap_or_else(|_| std::process::abort());
+        let served = parse(text).unwrap_or_else(|| std::process::abort());
+
+        assert_eq!(rendered.admission_contract, Some(ADMISSION_CONTRACT_VERSION));
+        assert_eq!(served.len(), MAX_PROVIDERS, "the record bound stays enforced");
+        assert_eq!(
+            served.first().map(|provider| provider.provider_id.as_str()),
+            Some("p000")
+        );
+        assert!(
+            served.iter().all(|provider| provider.provider_id != "a000"),
+            "a later provider whose name sorts first waits for a slot"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&rendered.body).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(value.get("truncated").and_then(serde_json::Value::as_bool), Some(true));
+
+        let restarted = LocalProviders::default();
+        records.reverse();
+        restarted.replace("net", records);
+        let after_restart = restarted
+            .rendered(Reader::Local)
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(
+            after_restart.version, rendered.version,
+            "immutable source ranks recreate the same catalog"
+        );
+    }
+
+    #[test]
+    fn deleting_an_older_provider_opens_its_slot_for_the_next_source_rank() {
+        let mut records: Vec<_> = (0..MAX_PROVIDERS)
+            .map(|index| {
+                ranked(
+                    &format!("p{index:03}"),
+                    i128::try_from(index).unwrap_or_else(|_| std::process::abort()),
+                )
+            })
+            .collect();
+        records.push(ranked(
+            "a000",
+            i128::try_from(MAX_PROVIDERS).unwrap_or_else(|_| std::process::abort()),
+        ));
+
+        let local = LocalProviders::default();
+        local.replace("net", records.clone());
+        let before = local.rendered(Reader::Local).unwrap_or_else(|| std::process::abort());
+        let before = std::str::from_utf8(&before.body).unwrap_or_else(|_| std::process::abort());
+        let before = parse(before).unwrap_or_else(|| std::process::abort());
+        assert!(
+            before.iter().all(|provider| provider.provider_id != "a000"),
+            "the newest provider waits while all earlier ranked slots are occupied"
+        );
+
+        records.retain(|provider| provider.provider_id != "p000");
+        local.replace("net", records);
+        let after = local.rendered(Reader::Local).unwrap_or_else(|| std::process::abort());
+        let after = std::str::from_utf8(&after.body).unwrap_or_else(|_| std::process::abort());
+        let after = parse(after).unwrap_or_else(|| std::process::abort());
+
+        assert_eq!(after.len(), MAX_PROVIDERS, "the response cap remains enforced");
+        assert!(
+            after.iter().all(|provider| provider.provider_id != "p000"),
+            "the deleted provider is no longer admitted"
+        );
+        assert!(
+            after.iter().any(|provider| provider.provider_id == "a000"),
+            "the next source-ranked provider fills the released slot even when its name sorts first"
+        );
+    }
+
+    #[test]
+    fn an_unranked_visible_record_does_not_advertise_source_admission() {
+        let local = LocalProviders::default();
+        local.replace("net", vec![ranked("ranked", 1), wire("unranked", &[])]);
+
+        assert_eq!(
+            local
+                .rendered(Reader::Local)
+                .map(|rendered| rendered.admission_contract),
+            Some(None),
+            "incomplete provider identity retains the legacy contract"
+        );
+    }
+
+    #[test]
+    fn an_unranked_record_beyond_the_response_cap_withholds_the_extension() {
+        let mut records: Vec<_> = (0..MAX_PROVIDERS)
+            .map(|index| {
+                ranked(
+                    &format!("p{index:03}"),
+                    i128::try_from(index).unwrap_or_else(|_| std::process::abort()),
+                )
+            })
+            .collect();
+        records.push(wire("unranked-tail", &[]));
+        let held = BTreeMap::from([("net".to_owned(), records)]);
+
+        let rendered = render_from(&held, Reader::Local).unwrap_or_else(|| std::process::abort());
+        let served = parse(&rendered.body).unwrap_or_else(|| std::process::abort());
+
+        assert_eq!(served.len(), MAX_PROVIDERS, "the record limit remains enforced");
+        assert_eq!(
+            rendered.admission_contract, None,
+            "the extension is absent when any visible source record is unranked"
+        );
+        assert!(
+            rendered.body.ends_with(TRUNCATED_CLOSE),
+            "omitted records are disclosed"
         );
     }
 
@@ -1267,6 +1658,105 @@ mod tests {
             2,
             "a peer within its share and in nobody's way is clear"
         );
+    }
+
+    #[test]
+    fn invalid_peer_records_leave_shared_capacity_for_valid_peers() {
+        let peers = east_west_north();
+        let mut east = catalog("e", 9, 64);
+        for record in &mut east {
+            record.models.push("bad\nmodel".to_owned());
+        }
+        peers.replace("east", east);
+
+        assert_eq!(
+            routed_candidates(&peers),
+            BTreeMap::from([("west".to_owned(), 640), ("north".to_owned(), 1)]),
+            "rejected east records must leave west enough shared capacity for its entire catalog"
+        );
+        assert!(
+            !peers.verdicts().contains_key("west"),
+            "west must not be reported as cut by rejected records"
+        );
+    }
+
+    #[test]
+    fn model_rejections_are_counted_on_receipt_without_recounting_on_admission() {
+        let peers = PeerProviders::default();
+        let counter = peer_rejection_counter();
+        let mut invalid = wire("invalid", &[]);
+        invalid.models = vec!["bad\nmodel".to_owned()];
+        peers.replace_reporting("east", vec![invalid, wire("valid", &[])], |error| {
+            crate::metrics::count_peer_model_catalog_rejection(&counter, error)
+        });
+
+        assert_eq!(
+            counter.with_label_values(&["control_char"]).get(),
+            1,
+            "receipt must count the rejected record once"
+        );
+        assert_eq!(
+            peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"]
+                .states
+                .len(),
+            1,
+            "only validated records may enter the cache"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                peers.remote_for("net", &HashSet::new()).len(),
+                1,
+                "repeated admissions must preserve the valid sibling"
+            );
+        }
+        assert_eq!(
+            counter.with_label_values(&["control_char"]).get(),
+            1,
+            "admission must not recount cached catalog rejections"
+        );
+    }
+
+    #[test]
+    fn a_budget_cut_cannot_hide_an_invalid_model_catalog() {
+        for reason in ["control_char", "duplicate", "too_many"] {
+            let peers = east_west_north();
+            let mut west = catalog("w", 7, 64);
+            let last = west.last_mut().unwrap_or_else(|| std::process::abort());
+            match reason {
+                "control_char" => {
+                    last.models.sort_unstable();
+                    if let Some(name) = last.models.last_mut() {
+                        *name = "zz\ninvalid".to_owned();
+                    }
+                },
+                "duplicate" => {
+                    last.models.sort_unstable();
+                    if let Some(name) = last.models.first_mut() {
+                        *name = "m9".to_owned();
+                    }
+                },
+                _ => {
+                    last.models = (0..=MAX_MODELS_PER_RECORD)
+                        .map(|index| format!("model-{index}"))
+                        .collect();
+                },
+            }
+            peers.replace("west", west);
+            let states = admitted(&peers);
+            let admitted_west: Vec<_> = states.iter().filter(|state| state.site_id == "west").collect();
+
+            assert_eq!(
+                admitted_west.len(),
+                6,
+                "{reason}: the invalid final record must be rejected before its prefix fits the budget"
+            );
+            assert!(
+                admitted_west
+                    .iter()
+                    .all(|state| state.provider_id != "w6" && state.models.len() == 64),
+                "{reason}: valid sibling records retain their complete model lists"
+            );
+        }
     }
 
     #[test]
@@ -1546,5 +2036,11 @@ mod tests {
             ["west"],
             "a departed peer's providers go with it"
         );
+    }
+
+    /// A fresh counter for exact rejection assertions independent of other tests.
+    fn peer_rejection_counter() -> prometheus::IntCounterVec {
+        prometheus::IntCounterVec::new(prometheus::Opts::new("peer_model_rejections_test", "test"), &["reason"])
+            .unwrap_or_else(|_| std::process::abort())
     }
 }

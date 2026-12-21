@@ -850,7 +850,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=triggered-e2e-operator-fips
 
       - name: Build source-matched Grid Gateway image
-        if: (env.QUALIFICATION == 'llmd-pool-metrics' && env.MODE == 'full') || env.QUALIFICATION == 'operator-routing'
+        if: env.QUALIFICATION == 'combined-site' || (env.QUALIFICATION == 'llmd-pool-metrics' && env.MODE == 'full') || env.QUALIFICATION == 'operator-routing'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: grid
@@ -1084,7 +1084,7 @@ jobs:
             fi
           fi
 
-          if [[ ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) || "${QUALIFICATION}" == "operator-routing" ]]; then
+          if [[ "${QUALIFICATION}" == "combined-site" || ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) || "${QUALIFICATION}" == "operator-routing" ]]; then
             img="grid-gateway:${TAG}"
             if ! docker image inspect "${img}" > /dev/null 2>&1; then
               echo "::error::Required source-built Grid Gateway image missing: ${img}"
@@ -1199,7 +1199,7 @@ jobs:
               docker inspect --format='  Source revision: {{index .Config.Labels "org.opencontainers.image.revision"}}' "grid-overlay-sync:${TAG}"
               echo ""
             fi
-            if [[ ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) || "${QUALIFICATION}" == "operator-routing" ]]; then
+            if [[ "${QUALIFICATION}" == "combined-site" || ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) || "${QUALIFICATION}" == "operator-routing" ]]; then
               echo "grid-gateway:${TAG}  (built from tested Grid source)"
               docker inspect --format='  ID: {{.Id}}' "grid-gateway:${TAG}"
               docker inspect --format='  Source revision: {{index .Config.Labels "org.opencontainers.image.revision"}}' "grid-gateway:${TAG}"
@@ -1245,7 +1245,7 @@ jobs:
             else
               echo "GRID_XTASK_GATEWAY_IMAGE=${GATEWAY_IMAGE_REF}"
             fi
-            if [[ ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) || "${QUALIFICATION}" == "operator-routing" ]]; then
+            if [[ "${QUALIFICATION}" == "combined-site" || ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) || "${QUALIFICATION}" == "operator-routing" ]]; then
               echo "GRID_XTASK_GRID_GATEWAY_IMAGE=grid-gateway:${TAG}"
             else
               echo "GRID_XTASK_GRID_GATEWAY_IMAGE=<unset>"
@@ -1376,6 +1376,9 @@ jobs:
           else
             echo "AI Gateway image: ${GRID_XTASK_GATEWAY_IMAGE}@${GATEWAY_IMAGE_DIGEST}"
           fi
+          if [[ "${QUALIFICATION}" == "combined-site" || ( "${QUALIFICATION}" == "llmd-pool-metrics" && "${MODE}" == "full" ) ]]; then
+            echo "Embedded Grid Gateway image: ${GRID_GATEWAY_IMAGE} (revision ${TESTED_SHA})"
+          fi
           echo "Qualification:  ${QUALIFICATION} (${MODE})"
           echo "Evidence:       ${EVIDENCE_DIR}"
           cd "${GRID_REPO}"
@@ -1400,6 +1403,7 @@ jobs:
                 2>&1 | tee "${GITHUB_WORKSPACE}/run-${QUALIFICATION}.log"
               ;;
             combined-site)
+              GRID_XTASK_GRID_GATEWAY_IMAGE="${GRID_GATEWAY_IMAGE}" \
               GRID_XTASK_OVERLAY_SYNC_IMAGE="${OVERLAY_SYNC_IMAGE}" \
               GRID_XTASK_IMAGE_PULL_POLICY=Never \
               timeout --signal=TERM --kill-after=30s 75m cargo xtask env run-grid-combined-site-demo \
@@ -2345,6 +2349,9 @@ jobs:
             else
               echo "| Gateway (pinned) | \`${GATEWAY_IMAGE_REF}\` (\`${RESOLVED_DIGEST}\`) |"
               echo "| Simulator | \`${SIMULATOR}\` |"
+            fi
+            if [[ "${QUALIFICATION}" == "combined-site" ]]; then
+              echo "| Embedded Grid Gateway | \`grid-gateway:${TAG}\` (built from tested Grid SHA) |"
             fi
             if [[ "${QUALIFICATION}" == "llmd-pool-metrics" ]]; then
               echo "| llm-d EPP | \`${LLMD_EPP_IMAGE_TAG}\` (pinned from \`${LLMD_EPP_IMAGE_REF}\`) |"

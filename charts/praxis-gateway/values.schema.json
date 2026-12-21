@@ -451,6 +451,11 @@
                     "pattern": "^(/[A-Za-z0-9_-]+)+/$"
                   },
                   "description": "Path prefixes forwarded to the local backend. Each prefix ends with a slash."
+                },
+                "forwardLlmdContractHeaders": {
+                  "type": "boolean",
+                  "description": "Forward the accepted llm-d contract headers to the operator-managed local backend.",
+                  "default": false
                 }
               }
             },
@@ -466,9 +471,26 @@
                   "enum": [
                     "",
                     "none",
-                    "api-key"
+                    "api-key",
+                    "client-certificate"
                   ],
-                  "description": "Caller authentication, required for a render consumer. api-key needs an image that registers identity/api-key; provider role rejects it because providers authenticate peers by Grid identity."
+                  "description": "Caller authentication, required for a render consumer. api-key needs an image that registers identity/api-key; client-certificate requires a client certificate from a separate caller CA; provider role rejects both because providers authenticate peers by Grid identity."
+                },
+                "clientCertificate": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "client-certificate mode: the CA whose certificates the listener admits.",
+                  "properties": {
+                    "caSecretName": {
+                      "type": "string"
+                    },
+                    "caKey": {
+                      "type": "string"
+                    },
+                    "mountPath": {
+                      "type": "string"
+                    }
+                  }
                 },
                 "allowUnauthenticatedExposure": {
                   "type": "boolean",
@@ -1020,7 +1042,9 @@
                           "type": "number"
                         },
                         "queued_request_seconds": {
-                          "type": "number"
+                          "type": "number",
+                          "minimum": 0,
+                          "description": "Seconds added per queued request. Set to zero to skip the queue-cost comparison during prefix-affinity routing."
                         },
                         "tag_key_path": {
                           "type": [

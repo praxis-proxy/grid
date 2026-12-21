@@ -27,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-curl -fsSL --retry 3 -o "$WORK/cert-manager.yaml" \
+curl -fsSL --retry 3 --retry-all-errors --max-time 120 -o "$WORK/cert-manager.yaml" \
   "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
 printf '%s  %s\n' "$CERT_MANAGER_SHA256" "$WORK/cert-manager.yaml" | sha256sum --check
 
