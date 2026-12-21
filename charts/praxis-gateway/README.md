@@ -488,6 +488,41 @@ when `fips.required` is true.
 
 ## Optional uses
 
+### Embedded complexity classifier delivery
+
+Use `semanticClassifier.enabled` with a qualified AI gateway image, a digest-pinned
+ModelCar and an immutable named BYO config and publication overlay. Set
+`overlay.sidecar.enabled: false`. Supply the ModelCar repository and OCI digest.
+Include `delivery.json` in the same ConfigMap as `praxis.yaml` and pin its SHA-256
+in `semanticClassifier.modelCar.manifestSha256`. The disabled
+default omits the ModelCar init image, mount and environment variables.
+Put the full prefixed release-record hash in the pod annotation
+`praxis-proxy.io/semantic-release` and its first 32 hex digits in the pod label
+of the same name. Use that identity when checking the target release's endpoints.
+
+Set `admin.metrics_address: 127.0.0.1:9901` in the BYO config. Configure
+`health.startup` and `health.liveness` to execute
+`wget -q -T 2 -O /dev/null http://127.0.0.1:9901/healthy`. Use the same command
+with `/ready` for readiness. Set startup `periodSeconds: 5`,
+`failureThreshold: 37` and `timeoutSeconds: 3` to allow at least 180 seconds
+before a startup probe can trigger a restart. If the gateway image includes a
+store backend and you set `PRAXIS_STORE_READINESS_ADDR`, use a separate loopback
+port such as `127.0.0.1:9200`. Run the gateway and store `/ready` requests in one
+`/bin/sh -ec` command joined by `&&` and set `health.readiness.timeoutSeconds: 5`.
+
+The ModelCar image must supply the five model files under `/models` and allow
+`/bin/sh`, `stat`, `cp`, `chmod`, `mkdir`, `rm` and `mv` to run as a non-root user.
+On OpenShift, the image must support the UID assigned by the security context
+constraint. On clusters that do not assign a UID, use an image with a numeric
+non-root `USER` or set `podSecurityContext.runAsUser` to a non-root UID that both
+images support. The init container stages the v1 file set to a
+disk-backed volume. The gateway receives a read-only mount of the completed
+directory. Praxis checks the verified release manifest against the mounted files
+and the configured producer and policy before starting. Use the gateway
+release's resource requests, limits and placement.
+Check artifact provenance and the referenced ConfigMap contents outside Helm
+before applying the release.
+
 These sections describe settings that matter only for particular setups.
 
 ### More than one replica

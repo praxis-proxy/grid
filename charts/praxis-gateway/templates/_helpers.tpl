@@ -654,8 +654,7 @@ Probe with an empty tcpSocket pointed at the listener port.
 */}}
 {{/*
 Whether the gateway forwards to backend clusters: rendered backends, either source's gridServing,
-or clusters in praxisConfig.byo.inline. Praxis /ready fails while any of them is down. Emits "true"
-or nothing.
+or clusters in praxisConfig.byo.inline. Praxis can gate /ready on upstream health. Emits "true" or nothing.
 */}}
 {{- define "praxis-gateway.servesBackends" -}}
 {{- $v := .Values -}}
@@ -667,12 +666,18 @@ true
 {{- end }}
 
 {{/*
-Refuse a probe on Praxis /ready while the gateway forwards to backends: one failing
-backend would take every pod out of service.
+Keep an unhealthy backend from blocking startup or taking gateway replicas out of service.
 */}}
 {{- define "praxis-gateway.validateProbes" -}}
+{{- range $name, $probe := pick (.Values.health | default dict) "startup" "readiness" "liveness" }}
+{{- if $probe }}
+{{- if and (not (or $probe.httpGet $probe.exec $probe.grpc)) (not (hasKey $probe "tcpSocket")) }}
+{{- fail (printf "health.%s requires a handler: tcpSocket, httpGet, exec, or grpc" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if include "praxis-gateway.servesBackends" . }}
-{{- range $name, $probe := pick (.Values.health | default dict) "readiness" "liveness" }}
+{{- range $name, $probe := pick (.Values.health | default dict) "startup" "readiness" "liveness" }}
 {{- $probe = $probe | default dict }}
 {{- $target := printf "%s %s" (($probe.httpGet).path | default "") (join " " (($probe.exec).command | default list)) }}
 {{- if regexMatch "/ready([?/ ]|$)" $target }}

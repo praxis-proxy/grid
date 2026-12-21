@@ -14,7 +14,7 @@ ifneq ($(V),)
 endif
 
 .PHONY: all build release check clean \
-	test test-unit lint gateway-lint gateway-fips-check lint-extra fmt doc audit \
+	test test-unit test-modelcar lint gateway-lint gateway-fips-check lint-extra fmt doc audit \
 	generate-api-types codegen-check generate-crds crds-check generate-crds-experimental crds-check-experimental generate-deploy deploy-check \
 	generate-go-types go-types-check \
 		coverage coverage-check \
@@ -58,6 +58,9 @@ test: test-unit
 
 test-unit:
 	cargo test --locked --workspace $(_NOCAPTURE)
+
+test-modelcar:
+	python3 -B -m unittest discover -s tests/modelcar -v
 
 # -------------------------------------------------------------------
 # Quality
@@ -323,6 +326,7 @@ help:
 	@echo ""
 	@echo "Test:"
 	@echo "  test             run workspace tests (ignored tests excluded)"
+	@echo "  test-modelcar    run ModelCar staging tests"
 	@echo ""
 	@echo "Quality:"
 	@echo "  lint             root checks + gateway-lint"
