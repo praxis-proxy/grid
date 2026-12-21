@@ -24,7 +24,7 @@ use crate::{
     control::{Binding, WatchCounts, files_digest, read_dial},
     descriptor::{AdmissionState, CandidateConfig, CapabilityKind},
     dial::{Dialed, Dials, validate_dials},
-    health::{Admission, DialHealth},
+    health::DialHealth,
     route::{InFlight, strip_credential_query},
     serving::{DialConfig, DialSpec, DialTransport, DialVersion, GridServingConfig, mount_revision},
 };
@@ -550,11 +550,7 @@ impl HttpFilter for GridProviderFilter {
             ctx.request_headers_to_set
                 .push((http::header::AUTHORIZATION, token.clone()));
         }
-        let probe = match dialed.health().admit() {
-            Admission::Probe => true,
-            // A provider has one backend per ID, so a down dial is still tried rather than refused.
-            Admission::Open | Admission::Busy => false,
-        };
+        let probe = dialed.health().admit().probe();
         ctx.cluster = Some(Arc::clone(cluster));
         ctx.upstream = Some(dialed.upstream().clone());
         ctx.retry_policy = Some(Arc::clone(dialed.retry()));
