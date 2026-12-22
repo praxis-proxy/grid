@@ -5,6 +5,9 @@
 /// [`AgentToolProvider`]: crate::crd::agent_tool_provider::AgentToolProvider
 pub mod agent_tool_provider;
 
+/// Shared context for controller reconciliation and the operator runtime.
+pub mod context;
+
 /// [`GridNetwork`] controller.
 ///
 /// [`GridNetwork`]: crate::crd::grid_network::GridNetwork
