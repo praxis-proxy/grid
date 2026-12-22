@@ -11,6 +11,13 @@ pub mod context;
 /// [`GridNetwork`] controller.
 ///
 /// [`GridNetwork`]: crate::crd::grid_network::GridNetwork
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::wildcard_imports,
+        reason = "the grid_network submodules keep the original shared scope so the split stays mechanical"
+    )
+)]
 pub mod grid_network;
 
 /// [`GridSite`] controller.
