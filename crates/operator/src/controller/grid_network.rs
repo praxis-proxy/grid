@@ -39,11 +39,12 @@ use tracing::info;
 use crate::{
     crd::{
         agent_tool_provider::AgentToolProvider,
+        budget::TenantBudgetStatus,
         grid_network::{
             ClusterEndpointConfig, ConsumerConfig, ConsumerConfigPhase, ConsumerConfigStatus, GatewayRef, GridNetwork,
             GridNetworkPhase, GridNetworkStatus, MembershipMode, MountReconciliation, MountReconciliationPhase,
             MountReconciliationStatus, OverlayPhase, OverlayRevisionStatus, PeerTrustMode, SignalMode, SignedStateMode,
-            SiteRouter, TenantBudgetStatus, TransportMode,
+            SiteRouter, TransportMode,
         },
         grid_site::{GridSite, GridSitePhase, GridSiteStatus},
         inference_provider::{Condition, ConditionStatus, InferenceProvider, InferenceProviderStatus},
@@ -2283,7 +2284,7 @@ fn reject_invalid_budget_policy(network: &GridNetwork) -> Result<(), OperatorErr
     let Some(policy) = network.spec.budget_policy.as_ref() else {
         return Ok(());
     };
-    crate::crd::grid_network::validate_budget_policy(policy)
+    crate::crd::budget::validate_budget_policy(policy)
         .map_err(|error| OperatorError::InvalidResource(format!("invalid budgetPolicy: {error}")))
 }
 
@@ -2623,7 +2624,7 @@ pub async fn reconcile(network: Arc<GridNetwork>, ctx: Arc<OperatorCtx>) -> Resu
         .map(|swim| swim.state_snapshot().tenant_spend)
         .unwrap_or_default();
     let budget_statuses =
-        crate::crd::grid_network::resolve_budget_statuses(network.spec.budget_policy.as_ref(), &tenant_spend);
+        crate::crd::budget::resolve_budget_statuses(network.spec.budget_policy.as_ref(), &tenant_spend);
 
     let regional_policy_events = regional_policy_transition_events(&network, &overlay_statuses);
     update_status(
@@ -8753,7 +8754,7 @@ mod tests {
         assert!(matches!(crd_seed_decision(&resolution, &[]), CrdSeedDecision::Seedless));
     }
     use crate::{
-        crd::grid_network::{BudgetPolicyConfig, TenantBudgetConfig},
+        crd::budget::{BudgetPolicyConfig, TenantBudgetConfig},
         swim::MemberRecord,
     };
 
