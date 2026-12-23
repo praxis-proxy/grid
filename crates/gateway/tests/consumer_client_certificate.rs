@@ -273,7 +273,7 @@ mod tests {
             for cert in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()) {
                 roots.add(cert.expect("ca pem")).expect("root");
             }
-            let builder = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            let builder = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()
                 .expect("versions")
                 .with_root_certificates(roots);
