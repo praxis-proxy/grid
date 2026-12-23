@@ -11,7 +11,17 @@
 )]
 
 ///The certificate issued to a site, returned inline from enroll.
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
 pub struct Enrollment {
     /**The grid CA certificate, PEM encoded. Returned with the leaf so a
 site holds the trust anchor without a separate fetch.
@@ -36,7 +46,17 @@ idempotent-replay lookup can key on it.
 /**What a site submits to enroll: a certificate signing request and nothing
 else. The token pins the name, so a submission cannot assert one.
 */
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
 pub struct EnrollmentRequest {
     /**PKCS#10 certificate signing request, PEM encoded. The private key
 stays with the requester and is never sent. The key must be an EC
@@ -45,7 +65,17 @@ key on P-256 or P-384.
     pub csr: ::std::string::String,
 }
 ///A site's enrollment record. Digests only, never key material.
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
 pub struct EnrollmentStatus {
     ///The record identifier.
     pub id: ::uuid::Uuid,
@@ -103,6 +133,22 @@ pub enum EnrollmentStatusState {
     #[serde(rename = "frozen")]
     Frozen,
 }
+impl ::std::convert::TryFrom<&str> for EnrollmentStatusState {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for EnrollmentStatusState {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 impl ::std::fmt::Display for EnrollmentStatusState {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
@@ -123,26 +169,20 @@ impl ::std::str::FromStr for EnrollmentStatusState {
         }
     }
 }
-impl ::std::convert::TryFrom<&str> for EnrollmentStatusState {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for EnrollmentStatusState {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: ::std::string::String,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
 /**The token a grid-admin hands to a site. Returned once, at mint; only its
 digest is stored after that.
 */
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
 pub struct EnrollmentToken {
     ///When the token stops being usable.
     #[serde(rename = "expiresAt")]
@@ -157,7 +197,17 @@ pub struct EnrollmentToken {
     pub token_id: ::uuid::Uuid,
 }
 ///What a grid-admin submits to mint a token.
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
 pub struct EnrollmentTokenRequest {
     /**Lets the token enroll a name whose enrollment a grid-admin deleted.
 Without it, a deleted name is refused at mint and at enroll. Keys
@@ -172,6 +222,8 @@ unset. An explicit value must be greater than zero and at most
 */
     #[serde(
         rename = "expiresInSecs",
+        default,
+        deserialize_with = "::json_serde::deserialize_some",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
     pub expires_in_secs: ::std::option::Option<i64>,
@@ -193,6 +245,7 @@ Retry-After when present, and stop on 401 and 403.
 |---|---|---|
 | invalid_csr | 400 | The signing request does not parse or verify, or its key is not EC P-256 or P-384. |
 | invalid_site_name | 400 | The site name is not a DNS label. |
+| invalid_token_request | 400 | The token mint request is malformed JSON or does not match the request schema. |
 | invalid_token_ttl | 400 | The token lifetime is out of range. |
 | missing_grid_network | 400 | The token request names no grid. |
 | unauthorized | 401 | No grid-admin credential, or one not accepted. |
@@ -211,7 +264,17 @@ Retry-After when present, and stop on 401 and 403.
 | internal | 500 | The service could not complete the request. |
 | rotation_disabled | 503 | Rotation is turned off for the grid. Issued certificates stay valid. |
 */
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
 pub struct Error {
     ///Machine-readable code, from the table above.
     pub error: ErrorError,
@@ -236,6 +299,8 @@ pub enum ErrorError {
     InvalidCsr,
     #[serde(rename = "invalid_site_name")]
     InvalidSiteName,
+    #[serde(rename = "invalid_token_request")]
+    InvalidTokenRequest,
     #[serde(rename = "invalid_token_ttl")]
     InvalidTokenTtl,
     #[serde(rename = "missing_grid_network")]
@@ -271,11 +336,28 @@ pub enum ErrorError {
     #[serde(rename = "rotation_disabled")]
     RotationDisabled,
 }
+impl ::std::convert::TryFrom<&str> for ErrorError {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for ErrorError {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 impl ::std::fmt::Display for ErrorError {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
             Self::InvalidCsr => f.write_str("invalid_csr"),
             Self::InvalidSiteName => f.write_str("invalid_site_name"),
+            Self::InvalidTokenRequest => f.write_str("invalid_token_request"),
             Self::InvalidTokenTtl => f.write_str("invalid_token_ttl"),
             Self::MissingGridNetwork => f.write_str("missing_grid_network"),
             Self::Unauthorized => f.write_str("unauthorized"),
@@ -304,6 +386,7 @@ impl ::std::str::FromStr for ErrorError {
         match value {
             "invalid_csr" => Ok(Self::InvalidCsr),
             "invalid_site_name" => Ok(Self::InvalidSiteName),
+            "invalid_token_request" => Ok(Self::InvalidTokenRequest),
             "invalid_token_ttl" => Ok(Self::InvalidTokenTtl),
             "missing_grid_network" => Ok(Self::MissingGridNetwork),
             "unauthorized" => Ok(Self::Unauthorized),
@@ -323,22 +406,6 @@ impl ::std::str::FromStr for ErrorError {
             "rotation_disabled" => Ok(Self::RotationDisabled),
             _ => Err("invalid value".into()),
         }
-    }
-}
-impl ::std::convert::TryFrom<&str> for ErrorError {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for ErrorError {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: ::std::string::String,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
     }
 }
 /// Error types.

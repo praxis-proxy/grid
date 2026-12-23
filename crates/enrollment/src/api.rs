@@ -9,7 +9,9 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Request, State},
+    extract::{
+        DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request, State, rejection::JsonRejection,
+    },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -412,6 +414,22 @@ async fn enforce_timeout(request: Request, next: Next) -> Response {
     }
 }
 
+impl FromRequest<Arc<AppState>> for EnrollmentTokenRequest {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
+        match Json::<Self>::from_request(req, state).await {
+            Ok(Json(input)) => Ok(input),
+            Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => Err(ApiError::BadRequest {
+                code: ErrorCode::InvalidTokenRequest,
+                message: "Supply siteName and gridNetworkRef as strings. Optional expiresInSecs must be an integer and allowDeletedName a boolean.".to_owned(),
+            }
+            .into_response()),
+            Err(rejection) => Err(rejection.into_response()),
+        }
+    }
+}
+
 /// Mint a site token so a site can enroll under a name the grid-admin pins.
 ///
 /// The pin is validated here, so a bad name fails at mint rather than at the
@@ -421,7 +439,7 @@ async fn mint_site_token(
     State(state): State<Arc<AppState>>,
     GridAdmin(admin): GridAdmin,
     headers: HeaderMap,
-    Json(input): Json<EnrollmentTokenRequest>,
+    input: EnrollmentTokenRequest,
 ) -> Result<(StatusCode, Json<EnrollmentToken>), ApiError> {
     validate_site_name(&input.site_name).map_err(|err| ApiError::BadRequest {
         code: ErrorCode::InvalidSiteName,
@@ -869,6 +887,7 @@ mod error_codes {
         let answered = [
             bad(ErrorCode::InvalidCsr),
             bad(ErrorCode::InvalidSiteName),
+            bad(ErrorCode::InvalidTokenRequest),
             bad(ErrorCode::InvalidTokenTtl),
             bad(ErrorCode::MissingGridNetwork),
             ApiError::Unauthorized,
@@ -893,6 +912,7 @@ mod error_codes {
         let documented: Vec<(u16, serde_json::Value)> = [
             (400, "invalid_csr"),
             (400, "invalid_site_name"),
+            (400, "invalid_token_request"),
             (400, "invalid_token_ttl"),
             (400, "missing_grid_network"),
             (401, "unauthorized"),
