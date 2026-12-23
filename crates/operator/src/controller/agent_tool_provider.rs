@@ -7,7 +7,7 @@
 //! `status.discoveredTools`, `status.reason`, `status.observedGeneration`, and
 //! the `ToolsCut` condition.
 //!
-//! Structured exactly like [`inference_provider`](crate::controller::inference_provider):
+//! Structured exactly like [`inference_provider`]:
 //! static validation short-circuits first, then `GridNetwork`/site
 //! resolution, then the live probe outcome merges on top.
 //!
@@ -377,7 +377,7 @@ async fn probe_and_merge(
         },
     ))
     .await;
-    crate::metrics::record_mcp_probe(mcp_probe::mcp_probe_outcome_label(&outcome), probe_started.elapsed());
+    crate::metrics::record_mcp_probe(&outcome, probe_started.elapsed());
 
     let (probe_phase, probe_reason) = mcp_probe::phase_and_reason_from_probe(&outcome);
     let discovered = mcp_probe::discovered_tools_after_probe(&previous_tools, &outcome);
@@ -397,10 +397,6 @@ async fn probe_and_merge(
 #[expect(
     clippy::too_many_arguments,
     reason = "all parameters are distinct reconcile outputs plus telemetry sinks; no logical grouping reduces them"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async future with kube API types; mirrors grid_site.rs precedent"
 )]
 async fn update_status(
     provider: &AgentToolProvider,
@@ -479,9 +475,6 @@ async fn emit_transition_telemetry(
     object_ref: &ObjectReference,
 ) {
     let label = telemetry_reason_label(&status.phase, status.reason.as_deref());
-    let from_label = current_phase.map_or("None", phase_label);
-    let to_label = phase_label(&status.phase);
-
     tracing::info!(name, previous_phase = ?current_phase, phase = ?status.phase, reason = label, "AgentToolProvider phase transition");
 
     if let Err(e) = recorder
@@ -500,17 +493,7 @@ async fn emit_transition_telemetry(
         tracing::warn!(error = %e, "failed to publish AgentToolProvider event");
     }
 
-    crate::metrics::record_agent_tool_provider_phase_transition(from_label, to_label, label);
-}
-
-/// Render a [`ProviderPhase`] as its bounded-cardinality metric/log label.
-fn phase_label(phase: &ProviderPhase) -> &'static str {
-    match phase {
-        ProviderPhase::Pending => "Pending",
-        ProviderPhase::Available => "Available",
-        ProviderPhase::Degraded => "Degraded",
-        ProviderPhase::Unavailable => "Unavailable",
-    }
+    crate::metrics::record_agent_tool_provider_phase_transition(current_phase, &status.phase, label);
 }
 
 /// Synthesize a bounded telemetry reason label for Events, metrics, and logs.

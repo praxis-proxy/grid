@@ -12,6 +12,26 @@ const OPERATOR_CONTAINER: &str = "operator";
 /// The variable that marks a replica as one that elects.
 const LEASE_ENV: &str = "GRID_LEADER_LEASE";
 
+/// Closed reason set for `grid_operator_lease_waiting`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitingReason {
+    /// These replicas run unelected and may still write.
+    UnelectedReplica,
+    /// The replicas could not be listed, so none is assumed safe.
+    ReplicasUnreadable,
+}
+
+impl WaitingReason {
+    /// Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnelectedReplica => "unelected_replica",
+            Self::ReplicasUnreadable => "replicas_unreadable",
+        }
+    }
+}
+
 /// Why a candidate does not contend yet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Waiting {
@@ -24,10 +44,10 @@ pub enum Waiting {
 impl Waiting {
     /// The reason label it is reported under.
     #[must_use]
-    pub const fn reason(&self) -> &'static str {
+    pub const fn reason(&self) -> WaitingReason {
         match self {
-            Self::Unelected(_) => "unelected_replica",
-            Self::Unreadable(_) => "replicas_unreadable",
+            Self::Unelected(_) => WaitingReason::UnelectedReplica,
+            Self::Unreadable(_) => WaitingReason::ReplicasUnreadable,
         }
     }
 }

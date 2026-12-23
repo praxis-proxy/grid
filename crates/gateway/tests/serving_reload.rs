@@ -154,7 +154,7 @@ mod tests {
                     }
                     if head.contains("/v1/chat/completions") {
                         recorded_routes.fetch_add(1, Ordering::SeqCst);
-                        recorded_heads.lock().expect("heads").push(head.clone());
+                        recorded_heads.lock().expect("heads").push(head);
                     }
                     let Some(leaf) = tls.conn.peer_certificates().and_then(<[_]>::first) else {
                         continue;

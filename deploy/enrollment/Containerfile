@@ -10,7 +10,7 @@
 # Whole-tree COPY (scoped by .dockerignore) rather than a per-crate manifest
 # list, so a new workspace member cannot silently break the build.
 
-FROM rust:1.96-alpine AS builder
+FROM rust:1.100.1-alpine AS builder
 
 ENV OPENSSL_STATIC=1
 

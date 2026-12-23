@@ -13,7 +13,7 @@ use crate::{
     crd::grid_site::GridSite,
     resources::{
         consumer_config::BACKEND_CA_MOUNT_BASE,
-        routing_overlay::{CANDIDATE_KIND, RoutingOverlay, overlay_labels},
+        routing_overlay::{CandidateKind, RoutingOverlay, overlay_labels},
         serving_config::{
             DIAL_CREDENTIAL_BASE, DialSpec, DialTransport, RefusedSites, configmap_name, refusal_changed,
         },
@@ -97,7 +97,7 @@ pub(crate) fn render_provider(
         .candidates
         .iter()
         .filter(|candidate| {
-            candidate.kind == CANDIDATE_KIND
+            candidate.kind == CandidateKind::InferenceModel
                 && candidate.site == local
                 && !restricted.contains(candidate.cluster.as_str())
                 && dials.get(&candidate.cluster).is_some_and(|dial| {
@@ -150,7 +150,7 @@ pub(crate) fn dropped(overlay: &RoutingOverlay, provider: &ProviderConfig) -> BT
     overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == CANDIDATE_KIND && candidate.site == overlay.local_site)
+        .filter(|candidate| candidate.kind == CandidateKind::InferenceModel && candidate.site == overlay.local_site)
         .filter(|candidate| !kept.contains(candidate.cluster.as_str()))
         .map(|candidate| candidate.cluster.clone())
         .collect()
@@ -315,17 +315,27 @@ mod tests {
         let mut token = credentialed.clone();
         token.name = "token".to_owned();
         token.cluster = "pool-token".to_owned();
-        token.stable_id = Some(compute_stable_id(CANDIDATE_KIND, "token", "site-a", "pool-token"));
+        token.stable_id = Some(compute_stable_id(
+            CandidateKind::InferenceModel.as_str(),
+            "token",
+            "site-a",
+            "pool-token",
+        ));
         let mut leaked = token.clone();
         leaked.name = "leaked".to_owned();
         leaked.cluster = "pool-leaked".to_owned();
-        leaked.stable_id = Some(compute_stable_id(CANDIDATE_KIND, "leaked", "site-a", "pool-leaked"));
+        leaked.stable_id = Some(compute_stable_id(
+            CandidateKind::InferenceModel.as_str(),
+            "leaked",
+            "site-a",
+            "pool-leaked",
+        ));
         let mut no_id = local("anon", "pool-anon");
         no_id.stable_id = None;
         let mut bad_id = local("bad", "pool-bad");
         bad_id.stable_id = Some("NOTHEX!!".to_owned());
         let mut tool = local("tool", "pool-tool");
-        tool.kind = "mcp_tool".to_owned();
+        tool.kind = CandidateKind::McpTool;
         let remote = candidate("llama", "site-b", "site-b");
         let overlay = overlay(vec![
             local("llama", "pool-llama"),
@@ -555,8 +565,12 @@ mod tests {
 
     fn candidate(name: &str, site: &str, cluster: &str) -> RoutingCandidate {
         serde_json::from_value(serde_json::json!({
-            "kind": CANDIDATE_KIND, "name": name, "site": site, "cluster": cluster, "fresh": true,
-            "stable_id": compute_stable_id(CANDIDATE_KIND, name, site, cluster),
+            "kind": CandidateKind::InferenceModel.as_str(),
+            "name": name,
+            "site": site,
+            "cluster": cluster,
+            "fresh": true,
+            "stable_id": compute_stable_id(CandidateKind::InferenceModel.as_str(), name, site, cluster),
         }))
         .expect("candidate")
     }

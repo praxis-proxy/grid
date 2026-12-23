@@ -2976,7 +2976,7 @@ mod tests {
                 (true, Answer::Refused) => {
                     head.status = http::StatusCode::SERVICE_UNAVAILABLE;
                     head.headers.insert(
-                        crate::provider::REFUSAL_HEADER,
+                        crate::headers::REFUSAL_HEADER,
                         http::HeaderValue::from_static(crate::provider::UNSERVED_CANDIDATE),
                     );
                     ctx.response_header = Some(&mut head);

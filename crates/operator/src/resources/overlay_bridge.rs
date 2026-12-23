@@ -92,7 +92,10 @@ fn candidate_to_value(c: &RoutingCandidate) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resources::geography::{AdmissionState, LocalityTier};
+    use crate::resources::{
+        geography::{AdmissionState, LocalityTier},
+        routing_overlay::CandidateKind,
+    };
 
     fn make_overlay(candidates: Vec<(&str, &str, &str)>) -> RoutingOverlay {
         RoutingOverlay {
@@ -101,7 +104,7 @@ mod tests {
             candidates: candidates
                 .into_iter()
                 .map(|(name, site, cluster)| RoutingCandidate {
-                    kind: "inference_model".to_owned(),
+                    kind: CandidateKind::InferenceModel,
                     name: name.to_owned(),
                     site: site.to_owned(),
                     cluster: cluster.to_owned(),
