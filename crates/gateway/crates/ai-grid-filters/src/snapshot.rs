@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
 };
 
 use grid_signals::LoadStore;
@@ -48,6 +48,9 @@ pub struct RouteSnapshot {
 
     /// This gateway's own site identifier.
     pub local_site: Arc<str>,
+
+    /// The published inventory in which every candidate shared a cluster, if any.
+    single_cluster: OnceLock<Option<Weak<Self>>>,
 
     /// Each candidate's score, parallel to `candidates`; equal scores share traffic.
     pub scores: Vec<f64>,
@@ -103,6 +106,7 @@ impl RouteSnapshot {
             .collect();
         Self {
             decisions: decisions_for(&candidates, &admitted_pairs),
+            single_cluster: OnceLock::new(),
             candidates,
             local_site,
             scores,
@@ -110,6 +114,25 @@ impl RouteSnapshot {
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
             admitted_pairs,
+        }
+    }
+
+    /// Whether all candidates in this published inventory use the same backend cluster.
+    pub(crate) fn is_single_cluster(self: &Arc<Self>) -> bool {
+        match self.candidates.as_slice() {
+            [] => false,
+            [_] => true,
+            [first, rest @ ..] => self
+                .single_cluster
+                .get_or_init(|| {
+                    // Callers can edit candidates before sharing. The weak reference prevents
+                    // in-place edits and expires if the snapshot is unwrapped and republished.
+                    rest.iter()
+                        .all(|other| other.cluster == first.cluster)
+                        .then(|| Arc::downgrade(self))
+                })
+                .as_ref()
+                .is_some_and(|owner| owner.strong_count() != 0),
         }
     }
 
@@ -580,6 +603,7 @@ impl RouteSnapshot {
         }
         Self {
             decisions: decisions_for(&ordered, &admitted_pairs),
+            single_cluster: OnceLock::new(),
             candidates: ordered,
             scores,
             score_unavailable,
