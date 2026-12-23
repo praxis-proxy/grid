@@ -1,0 +1,48 @@
+image:
+  digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+podAnnotations:
+  praxis-proxy.io/semantic-release: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+podLabels:
+  praxis-proxy.io/semantic-release: dddddddddddddddddddddddddddddddd
+semanticClassifier:
+  enabled: true
+  modelCar:
+    repository: registry.example.test:5000/fixtures/complexity
+    digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    manifestSha256: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+praxisConfig:
+  source: byo
+  byo:
+    configMapName: semantic-config-a
+overlay:
+  configMapName: semantic-overlay-a
+  sidecar:
+    enabled: false
+resources:
+  requests: {cpu: "8", memory: 8Gi}
+  limits: {cpu: "8", memory: 8Gi}
+health:
+  startup:
+    exec:
+      command: [wget, -q, -T, "2", -O, /dev/null, "http://127.0.0.1:9901/healthy"]
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 37
+    successThreshold: 1
+  readiness:
+    exec:
+      command: [wget, -q, -T, "2", -O, /dev/null, "http://127.0.0.1:9901/ready"]
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 1
+    successThreshold: 1
+  liveness:
+    exec:
+      command: [wget, -q, -T, "2", -O, /dev/null, "http://127.0.0.1:9901/healthy"]
+    initialDelaySeconds: 0
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+    successThreshold: 1

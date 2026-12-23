@@ -1731,10 +1731,30 @@
       },
       "description": "Credential Secret mounts."
     },
+    "semanticClassifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "modelCar": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string" },
+            "digest": { "type": "string" },
+            "manifestSha256": { "type": "string" }
+          }
+        }
+      }
+    },
     "health": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "startup": {
+          "type": ["object", "null"],
+          "description": "Startup probe settings. Null to disable."
+        },
         "readiness": {
           "description": "Readiness probe settings. Null to disable."
         },

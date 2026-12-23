@@ -18,6 +18,18 @@ image:
   # praxisConfig.render.gridServing need.
   flavor: ai
 
+# -- Experimental embedded complexity classifier delivery. Use a verified release bundle.
+semanticClassifier:
+  # -- Mount the separately pinned ModelCar into the AI gateway.
+  enabled: false
+  modelCar:
+    # -- Registry and repository, without a tag or digest.
+    repository: ""
+    # -- OCI digest of the ModelCar image.
+    digest: ""
+    # -- SHA-256 of delivery.json in the named BYO ConfigMap.
+    manifestSha256: ""
+
 # -- Pull secrets for private registries.
 imagePullSecrets: []
 
@@ -604,6 +616,8 @@ providerCredentials: []
 
 # -- Probe configuration.
 health:
+  # -- Optional startup probe. ModelCar delivery requires an explicit loopback exec probe.
+  startup: null
   # -- Readiness probe settings. Set to null to disable.
   # A tcpSocket without a port becomes an HTTP probe of the loopback admin listener when
   # the chart sees one (rendered config or praxisConfig.byo.inline). It asks /healthy when

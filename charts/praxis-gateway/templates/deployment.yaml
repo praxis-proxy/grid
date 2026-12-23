@@ -1,11 +1,15 @@
 {{- include "praxis-gateway.normalize" . }}
 {{- include "praxis-gateway.validateDigest" . }}
+{{- $env := include "praxis-gateway.env" . | fromYamlArray }}
+{{- include "praxis-gateway.validateModelCar" (list . $env) }}
 {{- include "praxis-gateway.validateConfig" . }}
 {{- include "praxis-gateway.validateMounts" . }}
 {{- include "praxis-gateway.validateProbes" . }}
 {{- include "praxis-gateway.validateMetricsListener" . }}
 {{- $gridServing := include "praxis-gateway.gridServing" . | fromYaml }}
 {{- $providerRole := and (eq .Values.praxisConfig.source "render") (eq (.Values.praxisConfig.render.role | default "consumer") "provider") }}
+{{- $modelCar := .Values.semanticClassifier.enabled }}
+{{- $syncOverlay := and .Values.overlay.configMapName .Values.overlay.sidecar.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,7 +33,7 @@ metadata:
   {{- end }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  {{- if include "praxis-gateway.ha" . }}
+  {{- if or $modelCar (include "praxis-gateway.ha" .) }}
   {{- /* Every replica serves, so a surge pod is ready before an old one drains. */}}
   strategy:
     type: RollingUpdate
@@ -104,8 +108,39 @@ spec:
         {{- end }}
         seccompProfile:
           type: RuntimeDefault
-      {{- if and .Values.overlay.configMapName .Values.overlay.sidecar.enabled }}
+      {{- if or $modelCar $syncOverlay }}
       initContainers:
+        {{- if $modelCar }}
+        - name: modelcar
+          image: {{ printf "%s@%s" .Values.semanticClassifier.modelCar.repository .Values.semanticClassifier.modelCar.digest | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |-
+              {{- .Files.Get "files/modelcar-stage.sh" | nindent 14 }}
+            - modelcar-stage
+            - /models
+            - /shared
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+              ephemeral-storage: 1Gi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+              ephemeral-storage: 2Gi
+          volumeMounts:
+            - name: complexity-model
+              mountPath: /shared
+        {{- end }}
+        {{- if $syncOverlay }}
         - name: overlay-sync-init
           image: {{ include "praxis-gateway.overlaySyncImage" . }}
           imagePullPolicy: {{ .Values.overlay.sidecar.image.pullPolicy | quote }}
@@ -148,6 +183,7 @@ spec:
             - name: sa-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
+        {{- end }}
       {{- end }}
       containers:
         {{- if and .Values.overlay.configMapName .Values.overlay.sidecar.enabled }}
@@ -220,7 +256,6 @@ spec:
           {{- $validateCA := .Values.praxisConfig.render.auth.validateCA }}
           {{- $withCA := and (eq .Values.praxisConfig.source "render") (eq .Values.praxisConfig.render.auth.mode "api-key") (or $validateCA.configMapName $validateCA.secretName) }}
           {{- /* User RUST_LOG wins; required FIPS env values are checked below. */ -}}
-          {{- $env := include "praxis-gateway.env" . | fromYamlArray }}
           {{- $userLog := false }}
           {{- $userFips := false }}
           {{- $userFipsInvalid := false }}
@@ -240,8 +275,16 @@ spec:
           {{- end }}
           {{- $rustLog := and (not $userLog) (include "praxis-gateway.rustLog" .) }}
           {{- $fips := and .Values.fips.required (not $userFips) }}
-          {{- if or $rustLog $fips $env $gridServing.enabled $withCA (.Values.metricsListener).enabled }}
+          {{- if or $modelCar $rustLog $fips $env $gridServing.enabled $withCA (.Values.metricsListener).enabled }}
           env:
+            {{- if $modelCar }}
+            - name: PRAXIS_MODELCAR_DIGEST
+              value: {{ .Values.semanticClassifier.modelCar.digest | quote }}
+            - name: PRAXIS_MODELCAR_MANIFEST_SHA256
+              value: {{ .Values.semanticClassifier.modelCar.manifestSha256 | quote }}
+            - name: RAYON_NUM_THREADS
+              value: "1"
+            {{- end }}
             {{- if $rustLog }}
             - name: RUST_LOG
               value: {{ include "praxis-gateway.rustLog" . | quote }}
@@ -301,6 +344,10 @@ spec:
               containerPort: {{ .Values.metricsListener.port }}
               protocol: TCP
             {{- end }}
+          {{- with .Values.health.startup }}
+          startupProbe:
+            {{- include "praxis-gateway.probe" (list . $ "/healthy") | nindent 12 }}
+          {{- end }}
           {{- with .Values.health.readiness }}
           readinessProbe:
             {{- /* /ready fails while any backend cluster is down. */}}
@@ -323,6 +370,12 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           volumeMounts:
+            {{- if $modelCar }}
+            - name: complexity-model
+              mountPath: /models/complexity
+              subPath: ready
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/praxis
               readOnly: true
@@ -391,6 +444,11 @@ spec:
             {{- end }}
             {{- end }}
       volumes:
+        {{- if $modelCar }}
+        - name: complexity-model
+          emptyDir:
+            sizeLimit: 1Gi
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "praxis-gateway.configMapName" . | quote }}
@@ -398,6 +456,10 @@ spec:
               {{- /* The chart and the Grid operator both write the praxis.yaml key. */}}
               - key: {{ ternary (.Values.praxisConfig.byo.key | default "praxis.yaml") "praxis.yaml" (eq $configSource "byoConfigMap") | quote }}
                 path: "praxis.yaml"
+              {{- if $modelCar }}
+              - key: "delivery.json"
+                path: "delivery.json"
+              {{- end }}
               {{- if and (eq $configSource "render") (eq (.Values.praxisConfig.render.auth.mode | default "none") "api-key") }}
               - key: "policy.yaml"
                 path: "policy.yaml"

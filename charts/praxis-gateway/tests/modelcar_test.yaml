@@ -1,0 +1,195 @@
+suite: embedded classifier ModelCar delivery
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: omits the init image, model volume, and model pins by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: complexity-model}
+          any: true
+      - notExists:
+          path: spec.template.spec.containers[?(@.name == "praxis")].startupProbe
+      - notExists:
+          path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "PRAXIS_MODELCAR_DIGEST")]
+      - notContains:
+          path: spec.template.spec.volumes[?(@.name == "config")].configMap.items
+          content: {key: delivery.json, path: delivery.json}
+
+  - it: independently pins and stages the ModelCar and renders the three probes
+    values: [fixtures/modelcar-values.yaml]
+    capabilities:
+      apiVersions: [security.openshift.io/v1]
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: registry.example.test:5000/fixtures/complexity@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].image
+          value: ghcr.io/praxis-proxy/ai@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].volumeMounts[?(@.name == "complexity-model")]
+          value: {name: complexity-model, mountPath: /models/complexity, subPath: ready, readOnly: true}
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "complexity-model")].emptyDir
+          value: {sizeLimit: 1Gi}
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "PRAXIS_MODELCAR_DIGEST")].value
+          value: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "PRAXIS_MODELCAR_MANIFEST_SHA256")].value
+          value: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "RAYON_NUM_THREADS")].value
+          value: "1"
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "config")].configMap.items
+          content: {key: delivery.json, path: delivery.json}
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].startupProbe.failureThreshold
+          value: 37
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].readinessProbe.exec.command[6]
+          value: http://127.0.0.1:9901/ready
+      - notExists:
+          path: spec.template.spec.containers[?(@.name == "praxis")].readinessProbe.tcpSocket
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].livenessProbe.exec.command[6]
+          value: http://127.0.0.1:9901/healthy
+      - isNull:
+          path: spec.template.spec.initContainers[0].securityContext.runAsUser
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.strategy.rollingUpdate
+          value: {maxSurge: 1, maxUnavailable: 0}
+
+  - it: retains independent store readiness when configured
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      env:
+        - {name: PRAXIS_STORE_READINESS_ADDR, value: "127.0.0.1:9200"}
+      health.readiness.exec.command:
+        - /bin/sh
+        - -ec
+        - wget -q -T 2 -O /dev/null http://127.0.0.1:9901/ready && wget -q -T 2 -O /dev/null http://127.0.0.1:9200/ready
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[?(@.name == "praxis")].readinessProbe.exec.command[2]
+          pattern: /ready && .*127.0.0.1:9200/ready$
+
+  - it: rejects the admin port for store readiness
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      env:
+        - {name: PRAXIS_STORE_READINESS_ADDR, value: "127.0.0.1:9901"}
+      health.readiness.exec.command:
+        - /bin/sh
+        - -ec
+        - wget -q -T 2 -O /dev/null http://127.0.0.1:9901/ready && wget -q -T 2 -O /dev/null http://127.0.0.1:9901/ready
+    asserts:
+      - failedTemplate:
+          errorPattern: PRAXIS_STORE_READINESS_ADDR must use a port distinct from the admin and gateway listener ports
+
+  - it: rejects an out of range store readiness port
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      env:
+        - {name: PRAXIS_STORE_READINESS_ADDR, value: "127.0.0.1:99999"}
+      health.readiness.exec.command:
+        - /bin/sh
+        - -ec
+        - wget -q -T 2 -O /dev/null http://127.0.0.1:9901/ready && wget -q -T 2 -O /dev/null http://127.0.0.1:99999/ready
+    asserts:
+      - failedTemplate:
+          errorPattern: PRAXIS_STORE_READINESS_ADDR port must be between 1 and 65535
+
+  - it: rejects a tag-only ModelCar
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      semanticClassifier.modelCar.digest: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: semanticClassifier.modelCar needs both digest and manifestSha256
+
+  - it: rejects FIPS-required use
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      fips.required: true
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier has no FIPS-qualified image profile
+
+  - it: rejects operator and rendered config sources
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      praxisConfig.source: operator
+    asserts:
+      - failedTemplate:
+          errorPattern: semanticClassifier needs a named BYO ConfigMap
+
+  - it: rejects overriding reserved pins
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      env:
+        - {name: PRAXIS_MODELCAR_MANIFEST_SHA256, value: "overridden"}
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier reserves env PRAXIS_MODELCAR_MANIFEST_SHA256
+
+  - it: rejects a conflicting model mount
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      overlay.mountPath: /models/complexity
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier reserves the /models/complexity mount
+
+  - it: rejects a Grid identity mount that overlaps the model directory
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      gridIdentity.tlsSecretName: grid-site-identity
+      gridIdentity.mountPath: /models/complexity
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier reserves the /models/complexity mount
+
+  - it: rejects an overlay mount on the delivery manifest
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      overlay.mountPath: /etc/praxis/delivery.json
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier reserves the /etc/praxis/delivery.json mount
+
+  - it: requires a release label that matches the full release hash
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      podLabels:
+        praxis-proxy.io/semantic-release: another-release
+    asserts:
+      - failedTemplate:
+          errorPattern: semanticClassifier needs the verified release hash
+
+  - it: rejects a long probe period that still permits an immediate restart
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      health.startup.periodSeconds: 180
+      health.startup.failureThreshold: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier needs a startup probe budget of at least 180 seconds
+
+  - it: refuses to fall back to TCP or liveness for readiness
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      health.readiness.exec.command: [wget, -q, -T, "2", -O, /dev/null, "http://127.0.0.1:9901/healthy"]
+    asserts:
+      - failedTemplate:
+          errorPattern: semanticClassifier requires health.readiness.exec.command
