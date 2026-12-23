@@ -726,7 +726,7 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .expect("client chain");
             let key = PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes()).expect("client key");
-            let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()
                 .expect("versions")
                 .with_root_certificates(roots)

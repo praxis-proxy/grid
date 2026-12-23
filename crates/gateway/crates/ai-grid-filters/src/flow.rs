@@ -73,7 +73,7 @@ fn http_ok(body: &str) -> Vec<u8> {
 /// A TLS peer that serves `response` once, verifying only its own side. The
 /// client still presents its cert, but this peer does not verify it.
 async fn serve_once(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, response: Vec<u8>) -> String {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("versions")
@@ -91,7 +91,7 @@ async fn serve_once_mutual(
     key: PrivateKeyDer<'static>,
     response: Vec<u8>,
 ) -> String {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let algorithms = provider.signature_verification_algorithms;
     let client_verifier = GridSpiffeClientVerifier::new(ca_pem, DEFAULT_TRUST_DOMAIN, algorithms).expect("verifier");
     let config = ServerConfig::builder_with_provider(Arc::new(provider))
