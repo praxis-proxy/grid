@@ -63,6 +63,14 @@ pub async fn sole_network(client: &Client) -> Result<Option<GridNetwork>, Operat
     Ok(list.items.into_iter().next())
 }
 
+/// The `GridNetwork` this operator serves, `None` when absent or unlistable.
+///
+/// Startup paths treat an unlistable network as an absent one: they retry on
+/// their own schedule, so a read error needs no separate branch.
+pub(crate) async fn network_or_none(client: &Client) -> Option<GridNetwork> {
+    Box::pin(sole_network(client)).await.ok().flatten()
+}
+
 /// The identity Secret the `GridNetwork` names, else `secret` in `namespace`.
 ///
 /// # Errors

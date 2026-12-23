@@ -64,8 +64,12 @@ mod provider_revision;
 pub mod readiness;
 /// Kubernetes resource builders.
 pub mod resources;
+/// Durable SWIM revision leases.
+pub(crate) mod revision_lease;
 /// The `Available`, `Progressing` and `Degraded` roll-up every kind writes.
 pub mod rollup;
+/// Process readiness, stand-down, holder routing, and the metrics listener.
+pub mod runtime;
 pub mod served_models;
 /// The site name, from the site identity.
 pub mod site_name;
@@ -97,5 +101,7 @@ pub mod swim_endpoint;
 ///
 /// [`GridNetwork`]: crate::crd::grid_network::GridNetwork
 pub mod swim_runtime;
+/// SWIM startup, mode reconciliation, and condition reporting.
+pub mod swim_startup;
 /// Holds a candidate back from the lease while an unelected replica still writes.
 pub mod unelected;

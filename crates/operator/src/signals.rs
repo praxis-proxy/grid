@@ -15,8 +15,17 @@ use std::{
 };
 
 use futures::StreamExt as _;
+
+mod catalog;
+mod material;
+mod poller;
+mod server;
+
 pub use grid_signals::exposition::{PROVIDER_LABEL, SITE_LABEL};
+pub(crate) use material::{PEER_AGES_WRITE_TIMEOUT, SIGNALS_TLS_POLL, material_changed, own_leaf, sole_own_leaf};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+pub use poller::run_peer_poller;
+pub use server::{Published, SignalsListener, run_signals_server};
 
 pub use crate::crd::grid_network::PeerTrustMode;
 use crate::{

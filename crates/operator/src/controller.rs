@@ -15,6 +15,9 @@ pub mod grid_network;
 /// [`GridSite`]: crate::crd::grid_site::GridSite
 pub mod grid_site;
 
+/// Long-lived controller, scraper, and discovery launchers.
+pub mod launch;
+
 /// [`InferenceProvider`] controller (OP-02).
 ///
 /// [`InferenceProvider`]: crate::crd::inference_provider::InferenceProvider
