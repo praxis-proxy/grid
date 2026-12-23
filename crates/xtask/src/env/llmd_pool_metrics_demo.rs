@@ -1076,7 +1076,15 @@ fn proof_baseline(context: &DemoContext) -> ProofResult {
             last_reconcile_trigger = Instant::now();
         }
 
-        let epp_a = scrape_epp_metrics("pool-a", context.metrics_transport == MetricsTransport::MtlsProxy);
+        let epp_a =
+            match scrape_required_epp_metrics("pool-a", context.metrics_transport == MetricsTransport::MtlsProxy) {
+                Ok(metrics) => metrics,
+                Err(error) => {
+                    eprintln!("  [BASELINE] Waiting for valid pool-a EPP metrics: {error}");
+                    std::thread::sleep(DATA_PLANE_INTERVAL);
+                    continue;
+                },
+            };
         let candidates = read_overlay_candidates("pool-a");
         let rank_a = overlay_rank_for_cluster(&candidates, "pool-a");
 
@@ -1347,9 +1355,7 @@ fn proof_recovery(context: &DemoContext, table_start: Instant) -> ProofResult {
             last_reconcile_trigger = Instant::now();
         }
 
-        let epp_a = match kubectl_exec_epp_metrics("pool-a", mtls)
-            .and_then(|text| parse_required_epp_metrics(&text, "pool-a"))
-        {
+        let epp_a = match scrape_required_epp_metrics("pool-a", mtls) {
             Ok(metrics) => metrics,
             Err(error) => {
                 last_probe_result = Some(format!("waiting for valid pool-a EPP metrics: {error}"));
@@ -1988,6 +1994,11 @@ fn scrape_epp_metrics(cluster: &str, mtls: bool) -> EppMetrics {
     parse_epp_metrics(&text, cluster)
 }
 
+/// Scrape validated samples for proof gates without treating failures as idle load.
+fn scrape_required_epp_metrics(cluster: &str, mtls: bool) -> Result<EppMetrics, Box<dyn std::error::Error>> {
+    kubectl_exec_epp_metrics(cluster, mtls).and_then(|text| parse_required_epp_metrics(&text, cluster))
+}
+
 /// EPP Prometheus metric names accepted for each reading, in priority order.
 ///
 /// Verified v0.9.0 and v0.10.0 releases emit both `llm_d_epp_*` and deprecated
@@ -2013,16 +2024,10 @@ const EPP_READY_METRICS: &[&str] = &[
     "llm_d_router_epp_ready_endpoints",
 ];
 
-/// Parse `EppMetrics` out of raw Prometheus text (functional core of
-/// [`scrape_epp_metrics`], separated out so metric-name-fallback behavior is
-/// unit-testable without a live EPP).
+/// Parse optional display readings with metric-name fallback compatibility.
 ///
-/// Each field takes the first series the EPP actually exposes (see
-/// [`EPP_QUEUE_SIZE_METRICS`] and [`EPP_KV_CACHE_METRICS`]), so a build
-/// emitting only the newer or only the older names still yields a real
-/// reading. An absent series must not be read as a silent 0.0: that would
-/// leave a `kvCachePressure` run's pressure phase unannounced even while real
-/// KV pressure is driving the rank flip.
+/// Missing readings default to zero for diagnostic callers. Baseline and recovery
+/// use [`parse_required_epp_metrics`] so absence cannot establish idle load.
 fn parse_epp_metrics(text: &str, pool_name: &str) -> EppMetrics {
     EppMetrics {
         queue_size: first_prom_value(text, EPP_QUEUE_SIZE_METRICS, pool_name).unwrap_or(0.0),
@@ -2074,8 +2079,16 @@ fn recovery_condition_met(flavor: ScoringFlavor, epp: &EppMetrics) -> bool {
 
 /// Extract one pool's finite, nonnegative metric without reading its timestamp as a value.
 fn extract_prom_value(text: &str, metric_name: &str, pool_name: &str) -> Option<f64> {
-    cross_site::sample_value(text, metric_name, &[("name", pool_name)])
-        .filter(|value| value.is_finite() && *value >= 0.0)
+    text.lines()
+        .filter_map(grid_signals::exposition::parse)
+        .find(|metric| {
+            metric.name() == metric_name
+                && metric.value() >= 0.0
+                && metric
+                    .labels()
+                    .any(|(name, value)| name == "name" && value == pool_name)
+        })
+        .map(|metric| metric.value())
 }
 
 /// Value of the first metric in `names` emitted for the requested pool.
@@ -4957,6 +4970,32 @@ mod tests {
     }
 
     #[test]
+    fn pool_metric_selection_ignores_another_labels_pool_name() -> Result<(), Box<dyn std::error::Error>> {
+        for labels in [
+            r#"name="pool-b",model_name="pool-a""#,
+            r#"model_name="pool-a",name="pool-b""#,
+            r#"name="pool-b",description="name=\"pool-a\"""#,
+        ] {
+            let wrong_pool = format!("llm_d_epp_average_queue_size{{{labels}}} 0\n");
+            assert_eq!(
+                extract_prom_value(&wrong_pool, "llm_d_epp_average_queue_size", "pool-a"),
+                None,
+                "another label must not impersonate the pool: {labels}"
+            );
+            let text = format!(
+                "{wrong_pool}llm_d_epp_average_queue_size{{name=\"pool-a\"}} 9\n\
+                 llm_d_epp_average_kv_cache_utilization{{name=\"pool-a\"}} 0.25\n"
+            );
+            let metrics = parse_required_epp_metrics(&text, "pool-a")?;
+            assert!(
+                (metrics.queue_size - 9.0).abs() < f64::EPSILON,
+                "use pool A's actual queue"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn both_rendered_pools_use_the_verified_epp_metric_contract() -> Result<(), Box<dyn std::error::Error>> {
         let source = include_str!("../../../../tests/e2e/topologies/grid-llmd-pool-metrics/forge.yaml");
         let directory = tempfile::tempdir()?;
@@ -4964,17 +5003,60 @@ mod tests {
         fs::write(&input, source)?;
         let rendered = materialize_config(&input, MetricsTransport::DirectHttp, ScoringFlavor::QueueDepth, None)?;
         let config: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(rendered)?)?;
-        let serialized = serde_yaml::to_string(&config)?;
-        for name in [
-            "llm_d_epp_average_queue_size",
-            "llm_d_epp_average_kv_cache_utilization",
-            "llm_d_epp_ready_endpoints",
-        ] {
-            assert_eq!(
-                serialized.matches(name).count(),
-                2,
-                "each pool must use verified signal {name}"
-            );
+        let spec = config.get("spec").ok_or("missing rendered spec")?;
+        for pool in ["pool-a", "pool-b"] {
+            let cluster = spec
+                .get("clusters")
+                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(|clusters| {
+                    clusters
+                        .iter()
+                        .find(|cluster| cluster.get("name").and_then(serde_yaml::Value::as_str) == Some(pool))
+                })
+                .ok_or("missing rendered pool cluster")?;
+            let pool_property = cluster
+                .get("properties")
+                .and_then(|properties| properties.get("poolName"))
+                .and_then(serde_yaml::Value::as_str);
+            assert_eq!(pool_property, Some(pool), "{pool}: cluster property binding");
+            let values = spec
+                .get("stacks")
+                .and_then(|stacks| stacks.get(format!("{pool}-site")))
+                .and_then(|stack| stack.get("steps"))
+                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(|steps| steps.iter().find_map(|step| step.get("values")))
+                .ok_or("missing rendered provider chart values")?;
+            let providers = values
+                .get("inferenceProviders")
+                .and_then(serde_yaml::Value::as_sequence)
+                .ok_or("missing rendered inference providers")?;
+            assert_eq!(providers.len(), 1, "{pool}: one provider binding");
+            let metrics = providers
+                .first()
+                .and_then(|provider| provider.get("metricsConfig"))
+                .ok_or("missing rendered metrics config")?;
+            let pool_binding = metrics.get("poolName").and_then(serde_yaml::Value::as_str);
+            let selected_pool = match pool_binding {
+                Some("{{ cluster.properties.poolName }}") => pool_property,
+                literal => literal,
+            };
+            assert_eq!(selected_pool, Some(pool), "{pool}: provider selects its own pool");
+            let signals = metrics
+                .get("signalNames")
+                .and_then(serde_yaml::Value::as_mapping)
+                .ok_or("missing rendered signal mappings")?;
+            assert_eq!(signals.len(), 3, "{pool}: verified signal mapping count");
+            for (signal, metric) in [
+                ("queueDepth", "llm_d_epp_average_queue_size"),
+                ("kvCacheUtilization", "llm_d_epp_average_kv_cache_utilization"),
+                ("healthy", "llm_d_epp_ready_endpoints"),
+            ] {
+                assert_eq!(
+                    signals.get(signal).and_then(serde_yaml::Value::as_str),
+                    Some(metric),
+                    "{pool}: {signal} binding"
+                );
+            }
         }
         Ok(())
     }
@@ -5503,7 +5585,7 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     }
 
     #[test]
-    fn recovery_requires_a_valid_queue_sample_from_pool_a() {
+    fn proof_gates_require_a_valid_queue_sample_from_pool_a() {
         for queue in ["", "NaN", "+Inf", "-1", "invalid"] {
             let text = format!(
                 "llm_d_epp_average_queue_size{{name=\"pool-a\"}} {queue}\n\
