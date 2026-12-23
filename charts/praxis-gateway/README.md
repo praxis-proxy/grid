@@ -434,12 +434,33 @@ The metrics listener serves the Praxis registry, including the grid gateway's ow
 |--------|--------|---------|
 | `grid_metrics_auth_total` | `result` | Gateway metrics scrape outcomes: `missing`, `allowed`, `unauthenticated`, `forbidden`, `overloaded`, and `api_error`. |
 | `grid_metrics_auth_in_flight` | | Kubernetes TokenReview and SubjectAccessReview requests currently running for scrapes. |
-| `grid_route_decisions_total` | `site`, `cluster`, `reason` | Requests `grid_site_route` decided. `site` and `cluster` come from the serving config, and both are empty for a refusal. No label comes from the request. |
+| `grid_route_decisions_total` | `site`, `cluster`, `model`, `reason` | Requests `grid_site_route` decided. Site, cluster, and model come from the serving config; all three are empty for a refusal. No label comes from the request. |
 | `grid_route_candidate_info` | `site`, `cluster`, `model` | 1 while `grid_site_route` lists the model as a candidate at that site's cluster, 0 once it no longer does. Join a per-site series with `* on (site, cluster) group_right() (grid_route_candidate_info == 1)`, one row per model; this chart's ServiceMonitor renames `cluster` to `backend`, so join on `site` and `backend` behind it. |
 | `grid_route_series_withheld` | | Site pairs and candidate models past the series cap in the current snapshot; they still route. Non-zero means dashboards miss them until the gateway restarts; alert while non-zero. |
 | `grid_route_series_withheld_total` | | Distinct pairs and models first seen past the series cap; each key counted once. The tracking set is bounded at 2048 keys each; once full, new withheld keys are not counted, so the counter may undercount under extreme churn. The gauge remains accurate. Alert on increase. |
 | `grid_route_site_score` | `site`, `cluster` | The queue depth the last route order used for each candidate, lower first. `inf` when unmeasured, `NaN` when excluded or demoted, or when the pair left the topology. |
 | `grid_route_site_score_unavailable` | `site`, `cluster`, `reason` | One-hot reason an otherwise routable load-publishing site has no queue score: `absent`, `stale`, or `unreadable`. Metric names are not labels. |
+
+For ordinary routed and fallback selection decisions per model, use the
+counter's model label directly. Successful requests routed to the owner of
+stored state, including Responses continuations with a tagged
+`previous_response_id`, do not increment these counters:
+
+```promql
+sum by (site, model) (
+  rate(grid_route_decisions_total{reason=~"routed|fallback"}[5m])
+)
+```
+
+Do not join this counter to `grid_route_candidate_info`: on a multi-model
+cluster that join duplicates traffic. Aggregate over `model` for site totals.
+Publishing a snapshot registers two counters per inference candidate admitted
+by the shared lifetime pair and model budgets. The 2048-model-triple budget caps
+routed/fallback counters at 4096 series across configuration changes, plus five
+fixed refusal buckets. Over-budget models still route without decision counters;
+returning admitted models reuse their series. Unknown request models add no
+series. Model names are already exposed by candidate info; the decision counter
+exposes the same configured catalog.
 
 `reason` is one of seven values, and adding one is a deliberate change:
 
