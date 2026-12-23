@@ -36,6 +36,7 @@ struct Backends {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     init_tracing();
+    #[expect(deprecated, reason = "this binary selects the ring TLS provider")]
     if rustls::crypto::ring::default_provider().install_default().is_err() {
         tracing::warn!("rustls default CryptoProvider already installed; continuing");
     }

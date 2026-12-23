@@ -54,9 +54,7 @@ fn rustls_config(cert: &Path, key: &Path, grid_ca_pem: &str) -> io::Result<Arc<r
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
     let invalid = |err: &dyn std::fmt::Display| io::Error::new(io::ErrorKind::InvalidData, err.to_string());
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let provider = certs::configured_tls_provider();
     let verifier = certs::GridSpiffeClientVerifier::new(
         grid_ca_pem.as_bytes(),
         certs::DEFAULT_TRUST_DOMAIN,

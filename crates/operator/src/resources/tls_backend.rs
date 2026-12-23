@@ -285,7 +285,7 @@ impl std::error::Error for VerifyFailure {}
 /// reconciler runs first. A second install attempt is ignored.
 #[cfg(not(feature = "fips"))]
 pub fn init_process_crypto() {
-    if rustls::crypto::ring::default_provider().install_default().is_err() {
+    if certs::ring_tls_provider().install_default().is_err() {
         tracing::warn!("rustls default CryptoProvider already installed; continuing");
     }
 }
@@ -451,7 +451,7 @@ pub(crate) fn build_tls_config(
     client_certs: Option<Vec<CertificateDer<'static>>>,
     client_key: Option<PrivateKeyDer<'static>>,
 ) -> Result<ClientTlsConfig, &'static str> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = certs::ring_tls_provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|_err| "failed to configure TLS protocol versions")?
@@ -619,7 +619,10 @@ pub(crate) fn build_tls_client_config(
             .map_err(|e| MetricsScrapeError::TlsMaterial(format!("CA certificate invalid: {e}")))?;
     }
 
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    let builder = rustls::ClientConfig::builder_with_provider(certs::configured_tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| MetricsScrapeError::TlsMaterial(format!("TLS protocol versions: {e}")))?
+        .with_root_certificates(root_store);
 
     let config = match (client_cert_pem, client_key_pem) {
         (Some(cert_pem), Some(key_pem)) => {
@@ -1383,7 +1386,8 @@ fn server_config(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("signals TLS: certificate is not valid PEM: {e}"))?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("signals TLS: key is not valid PEM: {e}"))?;
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+    let provider = certs::configured_tls_provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
     let verifier = if require_client {
         verifier
     } else {
@@ -1391,7 +1395,9 @@ fn server_config(
     }
     .build()
     .map_err(|e| format!("signals TLS: client verifier: {e}"))?;
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {e}"))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)
         .map(Arc::new)
@@ -1448,7 +1454,9 @@ pub fn build_server_only_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<Serve
         return Err("certificate PEM contains no certificates".to_owned());
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("key is not valid PEM: {e}"))?;
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(certs::configured_tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {e}"))?
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .map(Arc::new)

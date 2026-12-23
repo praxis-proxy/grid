@@ -3299,7 +3299,9 @@ mod tests {
             .unwrap();
         let server_key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes()).unwrap();
 
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = rustls::ServerConfig::builder_with_provider(certs::configured_tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(server_certs, server_key)
             .unwrap();

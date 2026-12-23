@@ -61,3 +61,20 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     backend::hmac_sha256(key, data)
 }
+
+/// Rustls provider used by the standard Grid TLS build.
+#[cfg(any(feature = "ring-provider", all(test, feature = "verifier")))]
+#[must_use]
+#[expect(deprecated, reason = "the standard Grid TLS build explicitly selects ring")]
+pub fn ring_tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Use the process TLS provider when one is installed, otherwise use Grid's standard provider.
+#[cfg(feature = "ring-provider")]
+#[must_use]
+pub fn configured_tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(ring_tls_provider()))
+}

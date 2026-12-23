@@ -20,7 +20,7 @@ fn invite(site: &str) -> EnrollmentTokenRequest {
 /// Install the rustls provider a default build needs before any client is built.
 fn init_crypto() {
     #[cfg(not(feature = "fips"))]
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(certs::ring_tls_provider().install_default());
 }
 
 /// Build an enrollment client whose `localhost` address uses the test listener's IPv4 socket.

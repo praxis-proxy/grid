@@ -2586,7 +2586,7 @@ mod tests {
 
     #[test]
     fn grid_scoped_empty_certificate_broadcast_is_signed_with_the_local_key() {
-        let pair = rcgen::KeyPair::generate().expect("P-256 key");
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("P-256 key");
         let private_key = pair.serialize_der();
         let public_key = swim::signing::public_key_ecdsa_p256(&private_key).expect("public key");
         let trust = GridTrust {
@@ -2628,8 +2628,14 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7946)),
             1,
         ));
-        let key = Zeroizing::new(rcgen::KeyPair::generate().expect("P-256 key").serialize_der());
-        let peer_der = rcgen::KeyPair::generate().expect("peer key").serialize_der();
+        let key = Zeroizing::new(
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .expect("P-256 key")
+                .serialize_der(),
+        );
+        let peer_der = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("peer key")
+            .serialize_der();
         let peer_public = swim::signing::public_key_ecdsa_p256(&peer_der).expect("peer public key");
         let grid_state = || {
             swim::StateBroadcast::new(
@@ -2697,8 +2703,8 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7946)),
             1,
         ));
-        let local_key = rcgen::KeyPair::generate()?.serialize_der();
-        let peer_key = rcgen::KeyPair::generate()?.serialize_der();
+        let local_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_der();
+        let peer_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_der();
         let peer_public = swim::signing::public_key_ecdsa_p256(&peer_key)?;
         let pins = || PeerPins::from([("site-a".to_owned(), vec![peer_public.clone()])]);
         let mut trust = GridTrust::default();
@@ -2762,7 +2768,11 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7946)),
             1,
         ));
-        let key = Zeroizing::new(rcgen::KeyPair::generate().expect("P-256 key").serialize_der());
+        let key = Zeroizing::new(
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .expect("P-256 key")
+                .serialize_der(),
+        );
         let mut trust = GridTrust::default();
         trust.apply(
             &node,

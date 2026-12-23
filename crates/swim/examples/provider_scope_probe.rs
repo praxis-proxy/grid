@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn fixture_signs_the_foreign_network_with_a_valid_origin_key() -> Result<(), Box<dyn Error>> {
-        let private_key = rcgen::KeyPair::generate()?.serialize_der();
+        let private_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_der();
         let config = config("127.0.0.1:7946".parse()?, "denied");
         let update = signed_update(&config, &private_key)?;
         let public_key = signing::public_key_ecdsa_p256(&private_key)?;
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn encrypted_udp_probe_delivers_valid_state_and_rejects_cross_network_state() -> Result<(), Box<dyn Error>> {
         for network in ["grid", "denied"] {
-            let private_key = rcgen::KeyPair::generate()?.serialize_der();
+            let private_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_der();
             let public_key = signing::public_key_ecdsa_p256(&private_key)?;
             let socket = UdpSocket::bind("127.0.0.1:0")?;
             let target = socket.local_addr()?;

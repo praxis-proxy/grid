@@ -195,7 +195,7 @@ pub(crate) async fn start_tls_http_server(server_cert_pem: &str, server_key_pem:
         .collect::<Result<Vec<_>, _>>()
         .unwrap_or_else(|_| std::process::abort());
     let server_key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes()).unwrap_or_else(|_| std::process::abort());
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(certs::ring_tls_provider()))
         .with_safe_default_protocol_versions()
         .unwrap_or_else(|_| std::process::abort())
         .with_no_client_auth()

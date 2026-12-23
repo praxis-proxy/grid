@@ -16,6 +16,8 @@ fips = ["dep:openssl"]
 # algorithms from the provider the consumer installs, so FIPS follows that
 # provider rather than a build flag, and there is no ring path to leak.
 verifier = ["dep:rustls"]
+# Only the standard TLS build selects ring. FIPS verifiers use the caller's provider.
+ring-provider = ["dep:rustls", "rustls/ring"]
 
 [dependencies]
 pem = "4.0.0"

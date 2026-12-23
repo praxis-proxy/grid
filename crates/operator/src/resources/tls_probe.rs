@@ -495,16 +495,16 @@ mod tests {
     fn server_tls_config(server_cert: &certs::SiteCertOutput, ca: &certs::CaCert) -> Arc<rustls::ServerConfig> {
         let certs = parse_client_certs(server_cert.cert_pem.as_bytes()).unwrap();
         let key = parse_private_key(server_cert.key_pem.as_bytes()).unwrap();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = Arc::new(certs::ring_tls_provider());
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        let config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_client_cert_verifier(
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                     .build()
                     .unwrap(),
             )

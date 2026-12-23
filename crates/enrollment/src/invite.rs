@@ -63,7 +63,7 @@ pub(crate) async fn run() -> Result<(), BoxError> {
     let invites = parse_invites(&args.invites).map_err(|err| format!("ENROLLMENT_INVITES: {err}"))?;
     let namespace = crate::work_namespace(args.namespace.as_deref(), std::env::var("POD_NAMESPACE").ok())?;
     #[cfg(not(feature = "fips"))]
-    if rustls::crypto::ring::default_provider().install_default().is_err() {
+    if certs::ring_tls_provider().install_default().is_err() {
         tracing::debug!("a rustls crypto provider was already installed");
     }
     let ca_file = &args.ca_file;

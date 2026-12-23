@@ -86,10 +86,15 @@ fn leaf_params(params: &mut CertificateParams, spec: &CertSpec<'_>) -> Result<()
     Ok(())
 }
 
+/// Grid identities also sign SWIM broadcasts, whose wire format requires P-256.
+fn generate_grid_key() -> Result<KeyPair, BackendError> {
+    KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|err| BackendError::KeyGen(err.to_string()))
+}
+
 /// Generate a self-signed CA from the spec.
 pub(crate) fn generate_ca(spec: &CertSpec<'_>) -> Result<GeneratedCa, BackendError> {
     let params = params_from_spec(spec)?;
-    let key_pair = KeyPair::generate().map_err(|err| BackendError::KeyGen(err.to_string()))?;
+    let key_pair = generate_grid_key()?;
     let cert = params
         .self_signed(&key_pair)
         .map_err(|err| BackendError::Sign(err.to_string()))?;
@@ -106,7 +111,7 @@ pub(crate) fn generate_ca(spec: &CertSpec<'_>) -> Result<GeneratedCa, BackendErr
 pub(crate) fn generate_csr(common_name: &str) -> Result<GeneratedCsr, BackendError> {
     let mut params = CertificateParams::default();
     params.distinguished_name.push(DnType::CommonName, common_name);
-    let key = KeyPair::generate().map_err(|err| BackendError::KeyGen(err.to_string()))?;
+    let key = generate_grid_key()?;
     let csr = params
         .serialize_request(&key)
         .map_err(|err| BackendError::Sign(err.to_string()))?;
@@ -119,7 +124,7 @@ pub(crate) fn generate_csr(common_name: &str) -> Result<GeneratedCsr, BackendErr
 /// Mint a leaf key and certificate signed by the CA.
 pub(crate) fn issue_leaf(ca: &CaMaterial, spec: &CertSpec<'_>) -> Result<GeneratedCert, BackendError> {
     let params = params_from_spec(spec)?;
-    let key = KeyPair::generate().map_err(|err| BackendError::KeyGen(err.to_string()))?;
+    let key = generate_grid_key()?;
     let cert = params
         .signed_by(&key, &ca.issuer)
         .map_err(|err| BackendError::Sign(err.to_string()))?;

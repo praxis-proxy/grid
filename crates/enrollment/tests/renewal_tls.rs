@@ -29,7 +29,7 @@ struct Served {
 
 /// Serve a fresh grid on an ephemeral port, with `hub` reserved.
 fn serve() -> Served {
-    if rustls::crypto::ring::default_provider().install_default().is_err() {
+    if certs::ring_tls_provider().install_default().is_err() {
         // Another test installed it.
     }
     let ca = certs::generate_ca("test-grid-ca").expect("ca");
