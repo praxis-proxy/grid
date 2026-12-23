@@ -440,7 +440,10 @@ The metrics listener serves the Praxis registry, including the grid gateway's ow
 | `grid_route_site_score` | `site`, `cluster` | The queue depth the last route order used for each candidate, lower first. `inf` when unmeasured, `NaN` when excluded or demoted, or when the pair left the topology. |
 | `grid_route_site_score_unavailable` | `site`, `cluster`, `reason` | One-hot reason an otherwise routable load-publishing site has no queue score: `absent`, `stale`, or `unreadable`. Metric names are not labels. |
 
-For per-model routed traffic, use the counter's model label directly:
+For ordinary routed and fallback selection decisions per model, use the
+counter's model label directly. Successful requests routed to the owner of
+stored state, including Responses continuations with a tagged
+`previous_response_id`, do not increment these counters:
 
 ```promql
 sum by (site, model) (

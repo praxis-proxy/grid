@@ -243,8 +243,10 @@ the candidate is excluded or demoted from the order. A site that leaves the
 topology reads `NaN` on all four, since the exporter keeps a series until
 restart.
 
-Route decision counters already identify the selected model. For traffic per
-model and site, query them directly rather than joining `grid_route_candidate_info`:
+Query the counters directly for ordinary routed and fallback selection decisions
+per model and site, rather than joining `grid_route_candidate_info`. Successful
+requests routed to the owner of stored state, including Responses continuations
+with a tagged `previous_response_id`, do not increment these counters:
 
 ```promql
 sum by (site, model) (

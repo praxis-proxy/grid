@@ -2960,47 +2960,87 @@ mod tests {
 
     #[test]
     fn over_cap_pairs_name_no_decision_counter_series() {
-        let recorder = Keyed::default();
-        metrics::with_local_recorder(&recorder, || {
-            let mut gauged = Gauged::new();
-            let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
-            for round in 0..rounds {
-                drop(RouteSnapshot::from_static(renamed("east", round), Arc::from("hub")).published(&mut gauged));
-            }
-            let store = LoadStore::new(Duration::from_secs(60));
-            let overcap = renamed("east", rounds);
-            let snapshot = RouteSnapshot::from_store(
-                overcap,
-                Arc::from("hub"),
-                &mut Inputs {
-                    signals: &store,
-                    now_ms: 1_000,
-                    window_ms: 60_000,
-                    horizon_ms: 60_000,
-                    availability: &AvailabilitySettings::default(),
-                    learned: &mut gauged.learned,
-                },
-            );
-            assert_eq!(
-                snapshot.candidates.len(),
-                crate::descriptor::MAX_CANDIDATES,
-                "over-cap pairs still route"
-            );
-            let renamed_late = format!("-{rounds}-");
-            let decision_series: Vec<_> = recorder
-                .0
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .keys()
-                .filter(|k| k.starts_with("grid_route_decisions_total{") && k.contains(&renamed_late))
-                .cloned()
-                .collect();
-            assert_eq!(
-                decision_series,
-                Vec::<String>::new(),
-                "over-cap pairs must not register decision counter series"
-            );
-        });
+        for live in [false, true] {
+            let recorder = Keyed::default();
+            metrics::with_local_recorder(&recorder, || {
+                let mut gauged = Gauged::new();
+                let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+                for round in 0..rounds {
+                    let tools = validate_candidates(
+                        (0..crate::descriptor::MAX_CANDIDATES)
+                            .map(|index| {
+                                let mut tool = cand(
+                                    &format!("tool-{round}-{index}"),
+                                    "east",
+                                    &format!("pool-{round}-{index}"),
+                                );
+                                tool.kind = CapabilityKind::McpTool;
+                                tool.publishes_load = false;
+                                tool
+                            })
+                            .collect(),
+                    )
+                    .unwrap_or_else(|_| std::process::abort());
+                    drop(RouteSnapshot::from_static(tools, Arc::from("hub")).published(&mut gauged));
+                }
+                assert_eq!(
+                    gauged.learned.series.pairs.len(),
+                    MAX_SERIES_KEYS,
+                    "pair budget is full"
+                );
+                assert!(gauged.learned.series.models.is_empty(), "tools consume no model budget");
+                let store = LoadStore::new(Duration::from_secs(60));
+                let overcap = validate_candidates(vec![cand("late-model", "east", "late-pool")])
+                    .unwrap_or_else(|_| std::process::abort());
+                let snapshot = if live {
+                    RouteSnapshot::from_store(
+                        overcap,
+                        Arc::from("hub"),
+                        &mut Inputs {
+                            signals: &store,
+                            now_ms: 1_000,
+                            window_ms: 60_000,
+                            horizon_ms: 60_000,
+                            availability: &AvailabilitySettings::default(),
+                            learned: &mut gauged.learned,
+                        },
+                    )
+                } else {
+                    RouteSnapshot::from_static(overcap, Arc::from("hub"))
+                }
+                .published(&mut gauged);
+                assert_eq!(snapshot.candidates.len(), 1, "an over-cap pair still routes");
+                assert!(
+                    !gauged
+                        .learned
+                        .series
+                        .has_pair(&(Arc::from("east"), Arc::from("late-pool"))),
+                    "the new pair is not admitted"
+                );
+                assert!(
+                    gauged.learned.series.has_model(&(
+                        Arc::from("east"),
+                        Arc::from("late-pool"),
+                        Arc::from("late-model"),
+                    )),
+                    "the inference model is admitted independently of its over-cap pair"
+                );
+                for decisions in &snapshot.decisions {
+                    decisions.record(false);
+                    decisions.record(true);
+                }
+                let decisions_registered = recorder
+                    .0
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .keys()
+                    .any(|key| key.starts_with("grid_route_decisions_total{"));
+                assert!(
+                    !decisions_registered,
+                    "live={live}: an admitted model on an over-cap pair must not register decision counters"
+                );
+            });
+        }
     }
 
     /// The series `from_store` publishes for one measured candidate at west, given `learned`.
