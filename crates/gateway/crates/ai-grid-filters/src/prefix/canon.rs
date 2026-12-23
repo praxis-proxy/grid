@@ -16,6 +16,16 @@ use xxhash_rust::xxh64::xxh64;
 
 use super::{Api, Chain};
 
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Messages to keep inline while waiting for the rest of the chat request.
+const INLINE_MESSAGES: usize = 4;
+
+/// Maximum additional messages to defer before switching to streaming.
+const EXTRA_MESSAGES: usize = 256;
+
 /// Ends a field in the stream.
 const FIELD: u8 = 0x1F;
 
@@ -35,26 +45,54 @@ const BILLING_HEADER: &str = "x-anthropic-billing-header";
 /// Parse `body` as `api`, seed a chain from its `cache_salt`, and write its prompt.
 pub(super) fn canonical(api: Api, body: &[u8], chain: impl FnOnce(Option<&str>) -> Chain) -> Option<Chain> {
     match api {
-        Api::ChatCompletions => chat(&serde_json::from_slice(body).ok()?, chain),
+        Api::ChatCompletions => chat(body, chain),
         Api::Completions => completion(&serde_json::from_slice(body).ok()?, chain),
         Api::Messages => messages(&serde_json::from_slice(body).ok()?, chain),
         Api::Responses => responses(&serde_json::from_slice(body).ok()?, chain),
     }
 }
 
-/// Template, tools, then each message.
-fn chat(request: &ChatCompletion<'_>, chain: impl FnOnce(Option<&str>) -> Chain) -> Option<Chain> {
-    let mut out = Out(chain(request.cache_salt.as_deref()));
-    if let Some(template) = request.chat_template {
-        out.text(b"chat_template", template);
-    }
-    out.json(b"chat_template_kwargs", request.chat_template_kwargs)?;
-    out.json(b"documents", request.documents)?;
-    out.json(b"tools", request.tools)?;
+/// Key chat requests in canonical order, even when tools or salt follow the messages.
+fn chat<F: FnOnce(Option<&str>) -> Chain>(body: &[u8], chain: F) -> Option<Chain> {
+    // Validate UTF-8 even in ignored message fields, just as the raw array does.
+    let request: ChatCompletion<'_, &RawValue> = if let Ok(json) = std::str::from_utf8(body) {
+        if let Ok(request) = serde_json::from_str::<ChatCompletion<'_, ChatHistory<'_>>>(json) {
+            let mut out = request.start(chain)?;
+            for message in request.messages.inline.iter().flatten().chain(&request.messages.extra) {
+                if out.full() {
+                    break;
+                }
+                out.chat_message(message)?;
+            }
+
+            return Some(out.0);
+        }
+
+        // Long histories and untyped entries beyond the key cap still use the streaming path.
+        serde_json::from_str(json).ok()?
+    } else {
+        serde_json::from_slice(body).ok()?
+    };
+    let mut out = request.start(chain)?;
     out.each(request.messages, |out, message: ChatMessage<'_>| {
         out.chat_message(&message)
     })?;
+
     Some(out.0)
+}
+
+impl<Messages> ChatCompletion<'_, Messages> {
+    /// Start a salted chain with templates, documents and tools in canonical order.
+    fn start<F: FnOnce(Option<&str>) -> Chain>(&self, chain: F) -> Option<Out> {
+        let mut out = Out(chain(self.cache_salt.as_deref()));
+        if let Some(template) = self.chat_template {
+            out.text(b"chat_template", template);
+        }
+        out.json(b"chat_template_kwargs", self.chat_template_kwargs)?;
+        out.json(b"documents", self.documents)?;
+        out.json(b"tools", self.tools)?;
+        Some(out)
+    }
 }
 
 /// The one prompt string.
@@ -231,7 +269,8 @@ impl Out {
 
     /// One Chat Completions message: role, content, then tool call names and arguments.
     fn chat_message(&mut self, message: &ChatMessage<'_>) -> Option<()> {
-        self.field(b"role", message.role.as_bytes());
+        let role: Speaker<'_> = serde_json::from_str(message.role.get()).ok()?;
+        self.field(b"role", role.0.as_bytes());
         if let Some(content) = message.content {
             match kind(content) {
                 Kind::String => self.text(b"text", content),
@@ -434,10 +473,9 @@ fn single_string(prompt: Option<&RawValue>) -> Option<&RawValue> {
 
 /// The Chat Completions fields that make up the prompt.
 #[derive(Deserialize)]
-struct ChatCompletion<'body> {
+struct ChatCompletion<'body, Messages> {
     /// The conversation.
-    #[serde(borrow)]
-    messages: &'body RawValue,
+    messages: Messages,
     /// Tool definitions, keyed in canonical form.
     #[serde(borrow, default)]
     tools: Option<&'body RawValue>,
@@ -455,12 +493,64 @@ struct ChatCompletion<'body> {
     cache_salt: Option<Cow<'body, str>>,
 }
 
+/// A short conversation whose messages can wait for late template and salt fields.
+struct ChatHistory<'body> {
+    /// Messages after the inline head, up to [`EXTRA_MESSAGES`].
+    extra: Vec<ChatMessage<'body>>,
+    /// The first messages in wire order.
+    inline: [Option<ChatMessage<'body>>; INLINE_MESSAGES],
+}
+
+impl<'de> Deserialize<'de> for ChatHistory<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(ShortHistory)
+    }
+}
+
+/// Collect a bounded history without imposing a message limit on chat requests.
+struct ShortHistory;
+
+impl<'de> Visitor<'de> for ShortHistory {
+    type Value = ChatHistory<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a short chat history")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut messages = ChatHistory {
+            extra: Vec::new(),
+            inline: [const { None }; INLINE_MESSAGES],
+        };
+        for slot in &mut messages.inline {
+            *slot = seq.next_element()?;
+            if slot.is_none() {
+                return Ok(messages);
+            }
+        }
+
+        while messages.extra.len() < EXTRA_MESSAGES {
+            let Some(message) = seq.next_element()? else {
+                break;
+            };
+            messages.extra.push(message);
+        }
+
+        // serde_json requires the closing bracket next, rejecting a longer array.
+        Ok(messages)
+    }
+}
+
+/// A chat role, decoded only when the message contributes to the prompt.
+#[derive(Deserialize)]
+struct Speaker<'body>(#[serde(borrow)] Cow<'body, str>);
+
 /// One Chat Completions message. Reasoning fields are not read.
 #[derive(Deserialize)]
 struct ChatMessage<'body> {
-    /// The speaker.
+    /// The speaker, including its original escapes.
     #[serde(borrow)]
-    role: Cow<'body, str>,
+    role: &'body RawValue,
     /// A string or content parts.
     #[serde(borrow, default)]
     content: Option<&'body RawValue>,
@@ -708,7 +798,83 @@ struct ResponsesPart<'body> {
 mod tests {
     use serde_json::json;
 
-    use super::super::{Api, prefix_keys};
+    use super::{
+        super::{Api, Chain, MAX_KEYS, PrefixKeys, prefix_keys},
+        ChatCompletion, ChatHistory, ChatMessage, EXTRA_MESSAGES, INLINE_MESSAGES,
+    };
+
+    #[test]
+    fn deferred_chats_match_the_streamed_keys_with_late_preamble_fields() -> Result<(), serde_json::Error> {
+        for count in [
+            1,
+            INLINE_MESSAGES,
+            INLINE_MESSAGES + 1,
+            INLINE_MESSAGES + EXTRA_MESSAGES,
+        ] {
+            let body = deferred_chat(count);
+            let request: ChatCompletion<'_, ChatHistory<'_>> = serde_json::from_str(&body)?;
+
+            assert_eq!(
+                request.messages.extra.len(),
+                count.saturating_sub(INLINE_MESSAGES),
+                "the first messages stay inline"
+            );
+            let expected = streamed_keys(body.as_bytes());
+            assert!(expected.is_some(), "the history yields complete prompt blocks");
+            assert_eq!(prefix_keys(Api::ChatCompletions, body.as_bytes()), expected);
+            let literal_role = body.replace(r"u\u0073er", "user");
+            assert_eq!(
+                prefix_keys(Api::ChatCompletions, literal_role.as_bytes()),
+                expected,
+                "roles are decoded, while content keeps its wire escapes"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn histories_past_the_deferred_limit_include_the_last_message() {
+        let body = deferred_chat(INLINE_MESSAGES + EXTRA_MESSAGES + 1);
+        let expected = streamed_keys(body.as_bytes());
+
+        assert!(expected.is_some(), "every message contributes blocks");
+        assert_eq!(prefix_keys(Api::ChatCompletions, body.as_bytes()), expected);
+    }
+
+    #[test]
+    fn entries_past_the_key_cap_may_be_untyped_but_must_be_well_formed() {
+        let text = "x".repeat(2_097_152);
+        let prefix = format!(r#"{{"messages":[{{"role":"user","content":"{text}"}}, "#);
+        let untyped = format!("{prefix}17]}}");
+        let truncated = format!("{prefix}17");
+
+        assert_eq!(
+            prefix_keys(Api::ChatCompletions, untyped.as_bytes()).map(|keys| keys.as_slice().len()),
+            Some(MAX_KEYS)
+        );
+        assert!(prefix_keys(Api::ChatCompletions, truncated.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn invalid_message_fields_do_not_admit_a_partial_history() {
+        let text = system();
+        for invalid in [
+            r#"{"role":7}"#,
+            r#"{"role":"user","role":"tool"}"#,
+            r#"{"content":"x"}"#,
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"{text}"}},{invalid}]}}"#);
+
+            assert!(prefix_keys(Api::ChatCompletions, body.as_bytes()).is_none());
+        }
+
+        let mut invalid = format!(r#"{{"messages":[{{"role":"user","content":"{text}","ignored":""#).into_bytes();
+        invalid.push(0xFF);
+        invalid.extend_from_slice(br#""}]}"#);
+
+        assert!(prefix_keys(Api::ChatCompletions, &invalid).is_none());
+    }
 
     /// A system prompt long enough to fill several blocks.
     fn system() -> String {
@@ -941,14 +1107,21 @@ mod tests {
         assert!(keys(Api::Responses, &body).is_empty());
     }
 
-    /// Hashing cost per body size; run with `--ignored --nocapture` in release.
     #[test]
     #[ignore = "timing, not a check"]
     #[expect(clippy::print_stdout, reason = "reports the timing")]
     fn hashing_cost_by_body_size() {
-        for kib in [2_usize, 32, 1024] {
-            let turns = (kib * 1024 / 600).max(1);
-            let body = serde_json::to_vec(&chat(turns)).unwrap();
+        for (shape, body) in [
+            (
+                "one message",
+                json!({"messages": [{"role":"user", "content":"x".repeat(65_536)}]}),
+            ),
+            ("inline", chat(1)),
+            ("multi-turn", chat(54)),
+            ("streaming", chat(1_747)),
+        ] {
+            let body = serde_json::to_vec(&body).unwrap();
+            assert!(prefix_keys(Api::ChatCompletions, &body).is_some());
             let mut samples: Vec<_> = std::iter::repeat_with(|| {
                 let started = std::time::Instant::now();
                 std::hint::black_box(prefix_keys(Api::ChatCompletions, &body));
@@ -958,7 +1131,7 @@ mod tests {
             .collect();
             samples.sort_unstable();
             println!(
-                "body {} KiB: p50 {:?} p99 {:?}",
+                "{shape}, body {} KiB: p50 {:?} p99 {:?}",
                 body.len() / 1024,
                 samples[samples.len() / 2],
                 samples[samples.len() * 99 / 100]
@@ -987,5 +1160,33 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test Utilities
+    // ---------------------------------------------------------------------------
+
+    /// A conversation with escaped roles and content, followed by every preamble field.
+    fn deferred_chat(count: usize) -> String {
+        let messages = (0..count)
+            .map(|index| format!(r#"{{"role":"u\u0073er","content":"{index}\n{}"}}"#, system()))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        format!(
+            r#"{{"messages":[{messages}],"cache_salt":"tenant","tools":[{{"name":"query"}}],
+            "chat_template":"template","chat_template_kwargs":{{"think":false}},"documents":["a"]}}"#
+        )
+    }
+
+    /// The two-pass reference for interpreting the complete conversation.
+    fn streamed_keys(body: &[u8]) -> Option<PrefixKeys> {
+        let request: ChatCompletion<'_, &serde_json::value::RawValue> = serde_json::from_slice(body).ok()?;
+        let mut out = request.start(Chain::new)?;
+        out.each(request.messages, |out, message: ChatMessage<'_>| {
+            out.chat_message(&message)
+        })?;
+
+        out.0.finish()
     }
 }

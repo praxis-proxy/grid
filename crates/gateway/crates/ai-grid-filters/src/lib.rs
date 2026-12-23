@@ -258,6 +258,18 @@ pub fn describe_metrics() {
 
 /// The number of prefix keys `body` yields for a request to `path`, for the
 /// peak-memory test; not an API.
+///
+/// ```rust
+/// use ai_grid_filters::prefix_key_count;
+///
+/// let chat = "/v1/chat/completions";
+/// let body = format!(
+///     r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#,
+///     "x".repeat(512)
+/// );
+/// assert_eq!(prefix_key_count(chat, body.as_bytes()), 2);
+/// assert_eq!(prefix_key_count(chat, br#"{"messages":[]}"#), 0);
+/// ```
 #[doc(hidden)]
 #[must_use]
 pub fn prefix_key_count(path: &str, body: &[u8]) -> usize {
