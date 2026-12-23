@@ -4347,21 +4347,21 @@ mod tests {
         // End-to-end tie-in: the same status-derivation function the reconciler
         // calls on every reconcile must report the correct spendRatio from C's
         // independently-converged view, proving the full CRDT -> status pipeline.
-        let policy = crate::crd::grid_network::BudgetPolicyConfig {
-            tenants: vec![crate::crd::grid_network::TenantBudgetConfig {
+        let policy = crate::crd::budget::BudgetPolicyConfig {
+            tenants: vec![crate::crd::budget::TenantBudgetConfig {
                 tenant_id: "tenant-acme".to_owned(),
                 cap_usd: 1.00,
             }],
         };
         let statuses =
-            crate::crd::grid_network::resolve_budget_statuses(Some(&policy), &handle_c.state_snapshot().tenant_spend);
+            crate::crd::budget::resolve_budget_statuses(Some(&policy), &handle_c.state_snapshot().tenant_spend);
         let status = statuses.first().unwrap_or_else(|| std::process::abort());
         assert_eq!(
             status.tenant_id, "tenant-acme",
             "status must be keyed by the policy's tenant_id"
         );
         assert!(
-            (status.spend_usd - crate::crd::grid_network::cents_to_usd(total_cents)).abs() < f64::EPSILON,
+            (status.spend_usd - crate::crd::budget::cents_to_usd(total_cents)).abs() < f64::EPSILON,
             "spend_usd must reflect the fully-converged cross-site total observed at the late-joining site"
         );
 

@@ -150,6 +150,11 @@ pub mod agent_tool_provider;
 /// Authentication strategy types shared across providers.
 pub mod auth;
 
+/// Budget policy types, validation, and status assembly.
+///
+/// [`BudgetPolicyConfig`]: budget::BudgetPolicyConfig
+pub mod budget;
+
 /// [`GridNetwork`] for the grid itself, the top-level tenancy boundary.
 ///
 /// [`GridNetwork`]: grid_network::GridNetwork
