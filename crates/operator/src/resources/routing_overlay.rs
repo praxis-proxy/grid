@@ -3030,7 +3030,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact zero comparison for absent cost")]
     fn provider_to_backend_config_absent_cost_is_zero() {
         let p = test_provider_with_backend_kind("prov-i", "net", "local");
         let cfg = provider_to_backend_config(&p).unwrap_or_else(|| std::process::abort());
@@ -5131,7 +5130,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact equality for deterministic scoring")]
     fn no_metrics_map_preserves_static_ordering() {
         // Passing None for metrics must produce the same result as the current
         // static-only path (locality and cost only).
@@ -6640,7 +6638,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact boundary comparison for clamped signals")]
     fn crdt_metrics_ratio_signals_clamped_above_one() {
         // Out-of-range ratio values from a remote site with different schema must not
         // corrupt scoring; they must be clamped to [0.0, 1.0].
@@ -6665,7 +6662,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact boundary comparison for clamped signals")]
     fn crdt_metrics_ratio_signals_clamped_below_zero() {
         // Negative ratio values must be clamped to 0.0.
         let m = crdt::ProviderMetricsSnapshot {
@@ -6687,7 +6683,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact equality for deterministic neutral defaults")]
     fn crdt_metrics_non_finite_values_default_before_scoring() {
         // f64::clamp does not sanitize NaN, so CRDT values must be filtered before
         // clamping. Treat non-finite values like absent fields.

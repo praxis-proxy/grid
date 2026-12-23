@@ -7,7 +7,7 @@
 //! `status.discoveredTools`, `status.reason`, `status.observedGeneration`, and
 //! the `ToolsCut` condition.
 //!
-//! Structured exactly like [`inference_provider`](crate::controller::inference_provider):
+//! Structured exactly like [`inference_provider`]:
 //! static validation short-circuits first, then `GridNetwork`/site
 //! resolution, then the live probe outcome merges on top.
 //!
@@ -397,10 +397,6 @@ async fn probe_and_merge(
 #[expect(
     clippy::too_many_arguments,
     reason = "all parameters are distinct reconcile outputs plus telemetry sinks; no logical grouping reduces them"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async future with kube API types; mirrors grid_site.rs precedent"
 )]
 async fn update_status(
     provider: &AgentToolProvider,

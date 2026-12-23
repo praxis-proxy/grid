@@ -564,7 +564,6 @@ pub(crate) async fn collect_provider_metrics(
     clippy::cognitive_complexity,
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    clippy::large_stack_frames,
     reason = "sequential per-provider scrape loop with cache reuse, TLS resolution, and error handling"
 )]
 pub(crate) async fn collect_provider_metrics_with_refresh_interval(

@@ -132,10 +132,6 @@ pub(crate) async fn run() -> Result<(), BoxError> {
 }
 
 /// Generate or load the CA, then ensure the bundle and serving Secrets.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "one-shot init command; holds the large CaCert/Secret types, off any hot path"
-)]
 async fn bootstrap(args: &BootstrapArgs) -> Result<(), BoxError> {
     use k8s_openapi::api::core::v1::Secret;
     use kube::api::Api;
@@ -1216,10 +1212,6 @@ async fn write_opaque_secret(
 }
 
 /// Create the Secret, or replace it when it exists and `replace` is set.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "one-shot init command; holds the large k8s Secret type, off any hot path"
-)]
 async fn apply_secret(
     secrets: &kube::api::Api<k8s_openapi::api::core::v1::Secret>,
     name: &str,
