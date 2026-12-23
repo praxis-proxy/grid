@@ -5272,6 +5272,7 @@ version = "0.3.2"
 dependencies = [
  "certs",
  "clap",
+ "grid-signals",
  "hex",
  "pem",
  "prettyplease 0.3.0",

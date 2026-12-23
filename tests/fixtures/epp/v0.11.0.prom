@@ -1,0 +1,16 @@
+# HELP llm_d_epp_average_kv_cache_utilization [ALPHA] The average kv cache utilization for an inference server pool.
+# TYPE llm_d_epp_average_kv_cache_utilization gauge
+llm_d_epp_average_kv_cache_utilization{name="pool-a"} 0.25
+llm_d_epp_average_kv_cache_utilization{name="pool-b"} 0.75
+# HELP llm_d_epp_average_queue_size [ALPHA] The average number of requests pending in the model server queue.
+# TYPE llm_d_epp_average_queue_size gauge
+llm_d_epp_average_queue_size{name="pool-a"} 2
+llm_d_epp_average_queue_size{name="pool-b"} 6
+# HELP llm_d_epp_average_running_requests [ALPHA] The average number of running requests across model servers in the pool.
+# TYPE llm_d_epp_average_running_requests gauge
+llm_d_epp_average_running_requests{name="pool-a"} 4
+llm_d_epp_average_running_requests{name="pool-b"} 8
+# HELP llm_d_epp_ready_endpoints [ALPHA] The number of ready endpoints in the inference server pool.
+# TYPE llm_d_epp_ready_endpoints gauge
+llm_d_epp_ready_endpoints{name="pool-a"} 2
+llm_d_epp_ready_endpoints{name="pool-b"} 4
