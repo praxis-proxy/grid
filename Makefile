@@ -201,7 +201,10 @@ GRID_GIT_COMMIT ?= $(shell c=$$(git rev-parse HEAD 2>/dev/null | $(SAFE)); echo 
 GRID_GIT_VERSION ?= $(shell v=$$(git describe --tags --always 2>/dev/null | $(SAFE)); echo "$${v:-$(shell grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}")
 # Empty output is clean only when git status SUCCEEDED; a failed status also
 # prints nothing, and reading that as clean labels an unknown tree clean.
-GRID_GIT_TREE_STATE ?= $(shell s=$$(git status --porcelain 2>/dev/null) && { test -z "$$s" && echo clean || echo dirty; } || echo unknown)
+GRID_GIT_TREE_STATE ?= $(shell s=$$(git --no-optional-locks status --porcelain 2>/dev/null) && { test -z "$$s" && echo clean || echo dirty; } || echo unknown)
+# Give Cargo the same status as the image build. Its environment fingerprint
+# avoids rerunning the version build script on an unchanged tree.
+export GRID_GIT_TREE_STATE
 GRID_BUILD_DATE ?= $(shell date -u +%Y%m%d)
 BUILD_ARGS = --build-arg 'GRID_GIT_COMMIT=$(GRID_GIT_COMMIT)' \
 	--build-arg 'GRID_GIT_VERSION=$(GRID_GIT_VERSION)' \
