@@ -19,7 +19,7 @@ use super::kubectl;
 const GRID_SYSTEM_NS: &str = "grid-system";
 
 /// Pinned curl image for reproducible in-cluster requests.
-const CURL_IMAGE: &str = "curlimages/curl:8.12.1";
+const CURL_IMAGE: &str = "curlimages/curl:8.24.0";
 
 /// `ConfigMap` name for the request body fixture.
 const REQUEST_BODY_CM: &str = "workload-request-body";

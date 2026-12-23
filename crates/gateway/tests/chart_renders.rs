@@ -14,6 +14,7 @@ mod tests {
     };
 
     use praxis_core::config::{Config, ConfigFile, DEFAULT_CONFIG};
+    use serde::Deserialize as _;
 
     /// Values every case starts from: a rendered gateway config with no auth.
     const BASE: &[&str] = &[
@@ -162,6 +163,42 @@ mod tests {
             );
             load(&yaml).unwrap_or_else(|error| panic!("grid serving with site route tuning: {error}"));
         }
+    }
+
+    #[test]
+    fn the_prefix_capacity_example_changes_only_the_cluster_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(yaml) = render(&[
+            "--set=image.flavor=grid-gateway",
+            "--set=praxisConfig.render.gridServing.enabled=true",
+            "--set=praxisConfig.render.gridServing.networkName=grid",
+            "--set=gridIdentity.tlsSecretName=grid-site-identity",
+            "--set=gridIdentity.caSecretName=grid-ca",
+            concat!(
+                "--values=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/gateway/prefix-capacity.yaml"
+            ),
+        ]) else {
+            return Ok(());
+        };
+
+        load(&yaml)?;
+        let config: serde_yaml::Value = serde_yaml::from_str(&yaml)?;
+        let filters = config["filter_chains"][0]["filters"]
+            .as_sequence()
+            .ok_or("missing filters")?;
+        let route = filters
+            .iter()
+            .find(|filter| filter["filter"] == "grid_site_route")
+            .ok_or("missing route filter")?;
+        let affinity = route.get("prefix_affinity").ok_or("missing prefix affinity")?;
+        let settings = ai_grid_filters::AffinitySettings::deserialize(affinity)?;
+        assert_eq!(settings.capacity.get(), 65_536, "enough room for 65,280 distinct keys");
+        assert!(
+            affinity.as_mapping().is_some_and(|fields| fields.len() == 1),
+            "the example must leave other affinity options alone"
+        );
+        Ok(())
     }
 
     #[test]
