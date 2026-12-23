@@ -1,9 +1,14 @@
 //! Atomic provider batches and retained revision watermarks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound::{Included, Unbounded},
+};
+
+use dashmap::mapref::one::RefMut;
 
 use super::{
-    Dropped, Entry, Ingested, LoadStore, MAX_METRICS_PER_PROVIDER, MAX_PROVIDERS, Observation, Provider, ScrapeClock,
+    Dropped, Ingested, LoadStore, MAX_METRICS_PER_PROVIDER, MAX_PROVIDERS, Observation, Provider, ScrapeClock,
     exposition, parse_sample, push_observation, rebase_age,
 };
 use crate::revision::{self, Revision};
@@ -18,7 +23,36 @@ const MAX_RESPONSE_BYTES: usize = 8_388_608; // 8 MiB
 const MAX_RESPONSE_LINES: usize = 32_768;
 
 /// Bounded durable-in-process publication fences for attributed sites.
-pub(super) type Orders = BTreeMap<Box<str>, (u64, u64)>;
+type Orders = BTreeMap<Box<str>, (u64, u64)>;
+
+/// A site's retained providers and publication fence have independent lifetimes.
+/// A legacy provider may lack a fence, and a full store can still observe a fence.
+#[derive(Debug, Default)]
+pub(super) struct Publications {
+    /// Every admitted provider key, grouped by its attributed site.
+    keys: BTreeMap<Box<str>, Vec<Box<str>>>,
+    /// Highest publication seen for each site with valid control metadata.
+    orders: Orders,
+}
+
+impl Publications {
+    /// Include each retained provider once, even if it has no usable samples.
+    pub(super) fn register(&mut self, site: &str, key: &str) {
+        self.keys.entry(site.into()).or_default().push(key.into());
+    }
+
+    /// Direct responses own one site. The local aggregate owns the entire view.
+    fn scope(&self, scrape: &ScrapeClock<'_>) -> impl Iterator<Item = (&str, &[Box<str>])> {
+        let bounds = if scrape.local {
+            (Unbounded, Unbounded)
+        } else {
+            (Included(scrape.owner), Included(scrape.owner))
+        };
+        self.keys
+            .range::<str, _>(bounds)
+            .map(|(site, keys)| (site.as_ref(), keys.as_slice()))
+    }
+}
 
 /// Revision qualification before and after a multi-query signal read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,38 +91,65 @@ impl LoadStore {
 
     /// Stage the entire response before committing any provider publication.
     pub(super) fn ingest_guarded(&self, text: &str, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> Ingested {
-        let mut orders = self
-            .revision_orders
+        let mut publications = self
+            .publications
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let staged = stage(text, scrape);
-        let Some(incoming) = advance_orders(self, &mut orders, &staged.batches) else {
-            self.reject_response(scrape);
+        let Some(changes) = advance_orders(self, &mut publications.orders, &staged.batches) else {
+            self.reject_response(scrape, &publications);
             return Ingested {
                 capped: 1,
                 ..Ingested::default()
             };
         };
-        self.remember_fences(&staged.batches, &orders);
+        self.remember_fences(&staged.batches, &mut publications);
         if staged.invalid {
-            self.reject_response(scrape);
+            self.reject_response(scrape, &publications);
             return staged.rejected;
         }
-        self.invalidate_missing(&staged.batches, scrape, &incoming, &orders);
-        let mut tally = self.commit_response(staged.batches, scrape, max_age_ms, &orders);
+        self.invalidate_missing(&staged.batches, scrape, &changes, &publications);
+        let mut tally = self.commit_response(staged.batches, scrape, max_age_ms, &mut publications);
         tally.skewed = staged.rejected.skewed;
-        self.retire_superseded(&orders);
-        drop(orders);
+        if self.publications.is_poisoned() {
+            // A combining policy may have unwound after advancing another site's fence.
+            self.retire_superseded(&publications.orders, &publications);
+            self.publications.clear_poison();
+        } else {
+            self.retire_superseded(&changes, &publications);
+        }
+        drop(publications);
         tally
     }
 
     /// A parse failure without trustworthy attribution cannot partially commit.
-    fn reject_response(&self, scrape: &ScrapeClock<'_>) {
-        for mut held in self.providers.iter_mut() {
-            if scrape.local || held.key().split_once('/').is_some_and(|(site, _)| site == scrape.owner) {
-                held.reject();
+    fn reject_response(&self, scrape: &ScrapeClock<'_>, publications: &Publications) {
+        for (_, keys) in publications.scope(scrape) {
+            for key in keys {
+                if let Some(mut held) = self.providers.get_mut(key) {
+                    held.reject();
+                }
             }
         }
+    }
+
+    /// Both control records and unqualified payloads can admit a provider.
+    fn guarded_provider(
+        &self,
+        key: &str,
+        site: &str,
+        publications: &mut Publications,
+    ) -> Option<RefMut<'_, Box<str>, Provider>> {
+        if let Some(provider) = self.providers.get_mut(key) {
+            return Some(provider);
+        }
+
+        // The publication lock excludes other writers through admission and insertion.
+        if !self.admit_new_provider(site) {
+            return None;
+        }
+        publications.register(site, key);
+        Some(self.providers.entry(key.into()).or_default())
     }
 
     /// Only unique, semantically valid metadata can advance site authority.
@@ -105,40 +166,42 @@ impl LoadStore {
     }
 
     /// Valid control metadata fences old responses even if its payload is lost.
-    fn remember_fences(&self, batches: &BTreeMap<Box<str>, Batch<'_>>, orders: &BTreeMap<Box<str>, (u64, u64)>) {
+    fn remember_fences(&self, batches: &BTreeMap<Box<str>, Batch<'_>>, publications: &mut Publications) {
         for (key, batch) in batches {
             let Some(order) = self.publication_order(key, batch) else {
                 continue;
             };
-            if orders.get(batch.site.as_str()).is_some_and(|held| order < *held) {
+            if publications
+                .orders
+                .get(batch.site.as_str())
+                .is_some_and(|held| order < *held)
+            {
                 continue;
             }
             let Some(revision) = &batch.revision else { continue };
-            let mut provider = match self.providers.entry(key.clone()) {
-                Entry::Occupied(entry) => entry.into_ref(),
-                Entry::Vacant(entry) => {
-                    if !self.admit_new_provider(&batch.site) {
-                        continue;
-                    }
-                    entry.insert(Provider::default())
-                },
-            };
-            provider.observe(revision);
+            if let Some(mut provider) = self.guarded_provider(key, &batch.site, publications) {
+                provider.observe(revision);
+            }
         }
     }
 
     /// Old cached provider groups cannot retain authority from a prior site pass.
-    fn retire_superseded(&self, orders: &BTreeMap<Box<str>, (u64, u64)>) {
-        for mut held in self.providers.iter_mut() {
-            if held.guard.epoch.is_some()
-                && let Some(revision) = &held.guard.newest
-                && held
-                    .key()
-                    .split_once('/')
-                    .and_then(|(site, _)| orders.get(site))
-                    .is_some_and(|order| revision.order() < *order)
-            {
-                held.disqualify();
+    fn retire_superseded(&self, changes: &Orders, publications: &Publications) {
+        for (site, order) in changes {
+            if publications.orders.get(site) != Some(order) {
+                continue;
+            }
+            let Some(keys) = publications.keys.get(site) else {
+                continue;
+            };
+            for key in keys {
+                if let Some(mut held) = self.providers.get_mut(key)
+                    && held.guard.epoch.is_some()
+                    && let Some(revision) = &held.guard.newest
+                    && revision.order() < *order
+                {
+                    held.disqualify();
+                }
             }
         }
     }
@@ -149,7 +212,7 @@ impl LoadStore {
         batches: BTreeMap<Box<str>, Batch<'_>>,
         scrape: &ScrapeClock<'_>,
         max_age_ms: i64,
-        orders: &BTreeMap<Box<str>, (u64, u64)>,
+        publications: &mut Publications,
     ) -> Ingested {
         let mut tally = Ingested::default();
         for (key, batch) in batches {
@@ -158,14 +221,17 @@ impl LoadStore {
                 .unwrap_or(u64::MAX)
                 .saturating_add(u64::from(batch.revision.is_some()));
             let old = batch.revision.as_ref().is_some_and(|revision| {
-                orders
+                publications
+                    .orders
                     .get(batch.site.as_str())
                     .is_some_and(|order| revision.order() < *order)
             });
             let result = if old {
                 Commit::Rejected
+            } else if let Some(mut provider) = self.guarded_provider(&key, &batch.site, publications) {
+                self.commit(&mut provider, batch, scrape, max_age_ms)
             } else {
-                self.commit(key, batch, scrape, max_age_ms)
+                Commit::Capped
             };
             if skewed {
                 continue;
@@ -182,16 +248,7 @@ impl LoadStore {
     }
 
     /// Commit all validated rows while holding exactly one provider entry lock.
-    fn commit(&self, key: Box<str>, batch: Batch<'_>, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> Commit {
-        let mut provider = match self.providers.entry(key) {
-            Entry::Occupied(entry) => entry.into_ref(),
-            Entry::Vacant(entry) => {
-                if !self.admit_new_provider(&batch.site) {
-                    return Commit::Capped;
-                }
-                entry.insert(Provider::default())
-            },
-        };
+    fn commit(&self, provider: &mut Provider, batch: Batch<'_>, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> Commit {
         if provider.duplicate(&batch) {
             return Commit::Duplicate;
         }
@@ -207,9 +264,8 @@ impl LoadStore {
                 continue;
             };
             row.sample.at_ms = at_ms;
-            push_observation(&mut provider, &row, (self.combine)(row.metric), self.window);
+            push_observation(provider, &row, (self.combine)(row.metric), self.window);
         }
-        drop(provider);
         Commit::Accepted
     }
 
@@ -219,32 +275,33 @@ impl LoadStore {
         &self,
         batches: &BTreeMap<Box<str>, Batch<'_>>,
         scrape: &ScrapeClock<'_>,
-        incoming: &BTreeMap<Box<str>, (u64, u64)>,
-        orders: &BTreeMap<Box<str>, (u64, u64)>,
+        changes: &Orders,
+        publications: &Publications,
     ) {
-        for mut held in self.providers.iter_mut() {
-            let Some((site, _)) = held.key().split_once('/') else {
-                continue;
-            };
-            let owns = scrape.local || site == scrape.owner;
-            let outdated = incoming
+        for (site, keys) in publications.scope(scrape) {
+            if changes
                 .get(site)
-                .zip(orders.get(site))
-                .is_some_and(|(next, current)| next < current);
-            if owns && !outdated && !batches.contains_key(held.key()) {
-                held.disqualify();
+                .zip(publications.orders.get(site))
+                .is_some_and(|(next, current)| next < current)
+            {
+                continue;
+            }
+            for key in keys {
+                if !batches.contains_key(key)
+                    && let Some(mut held) = self.providers.get_mut(key)
+                {
+                    held.disqualify();
+                }
             }
         }
     }
 }
 
-/// Retain site-wide authority across omitted providers and never evict fences.
-fn advance_orders(
-    store: &LoadStore,
-    orders: &mut BTreeMap<Box<str>, (u64, u64)>,
-    batches: &BTreeMap<Box<str>, Batch<'_>>,
-) -> Option<Orders> {
-    let mut incoming = BTreeMap::<Box<str>, (u64, u64)>::new();
+/// Advance site fences and return only delayed or advancing publications.
+/// A delayed response cannot withdraw providers. Only a fence advance can
+/// supersede a still-present provider after commit.
+fn advance_orders(store: &LoadStore, orders: &mut Orders, batches: &BTreeMap<Box<str>, Batch<'_>>) -> Option<Orders> {
+    let mut incoming = Orders::new();
     for (key, batch) in batches {
         if let Some(order) = store.publication_order(key, batch) {
             incoming
@@ -253,6 +310,7 @@ fn advance_orders(
                 .or_insert(order);
         }
     }
+    incoming.retain(|site, order| orders.get(site) != Some(order));
     if orders
         .len()
         .saturating_add(incoming.keys().filter(|site| !orders.contains_key(*site)).count())
@@ -839,9 +897,10 @@ mod tests {
             store.ingest_at(&invalid, i64::MAX, i64::MAX, "b");
             assert_eq!(
                 store
-                    .revision_orders
+                    .publications
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .orders
                     .get("b"),
                 Some(&(1, 1)),
                 "neither a forged Date nor a distant local timeline authorizes a future epoch"
@@ -955,12 +1014,77 @@ mod tests {
     }
 
     #[test]
+    fn equal_order_replay_still_withdraws_a_missing_sibling() {
+        let store = store();
+        let current = batch("u1", 1, 1, 1, 1_000);
+        let sibling = current.replace("grid_provider=\"m\"", "grid_provider=\"n\"");
+        ingest(&store, &format!("{current}\n{sibling}"), 1_000);
+        let initial = state(&store, 1_000);
+        assert!(store.learning_state("b/n", 1_000, 10_000).epoch.is_some());
+
+        assert_eq!(store.ingest_at(&current, 2_000, 2_000, "b"), Ingested::default());
+        assert_eq!(state(&store, 2_000), initial);
+        assert_eq!(store.learning_state("b/n", 2_000, 10_000).epoch, None);
+        assert_eq!(store.newest_at("b/n"), Some(1_000));
+    }
+
+    #[test]
     fn empty_local_aggregate_invalidates_its_entire_view() {
         let store = store().with_local_site("home");
         store.ingest_at(&batch("u1", 1, 1, 1, 1_000), 1_000, 1_000, "home");
         assert!(state(&store, 1_000).epoch.is_some());
         store.ingest_at("", 1_000, 1_000, "home");
         assert_eq!(state(&store, 1_000).epoch, None);
+    }
+
+    #[test]
+    fn enabling_the_guard_indexes_retained_legacy_providers_once() {
+        let store = LoadStore::new(Duration::from_secs(60));
+        ingest(&store, &payload("queue", 1, 1_000), 1_000);
+        let store = store.with_revision_guard(20_000).with_revision_guard(10_000);
+        ingest(&store, "", 1_000);
+        assert_eq!(state(&store, 1_000).serial, 1, "one withdrawal per admitted key");
+        assert_eq!(store.newest_at("b/m"), Some(1_000));
+
+        ingest(&store, "malformed", 1_000);
+        assert_eq!(store.newest_at("b/m"), None);
+        ingest(&store, &batch("u1", 1, 1, 1, 2_000), 2_000);
+        assert!(state(&store, 2_000).epoch.is_some());
+        assert_eq!(store.provider_count(), 1);
+    }
+
+    #[test]
+    fn local_aggregate_handles_delayed_current_and_absent_sites_independently() {
+        let store = store().with_local_site("home");
+        let delayed = batch("u1", 1, 1, 1, 1_000);
+        let current = batch("u1", 1, 1, 2, 2_000);
+        let sibling = current.replace("grid_provider=\"m\"", "grid_provider=\"n\"");
+        let other = current.replace("grid_site=\"b\"", "grid_site=\"bb\"");
+        let absent = current.replace("grid_site=\"b\"", "grid_site=\"c\"");
+        let first = format!("{current}\n{sibling}\n{other}\n{absent}");
+        assert_eq!(store.ingest_at(&first, 2_000, 2_000, "home").kept, 8);
+        let held = store.learning_state("b/n", 2_000, 10_000);
+        assert!(held.epoch.is_some());
+
+        let fresh = batch("other", 1, 1, 3, 3_000)
+            .replace("grid_site=\"b\"", "grid_site=\"bb\"")
+            .replace("grid_provider=\"m\"", "grid_provider=\"n\"");
+        let next = format!("{delayed}\n{other}\n{fresh}");
+        let tally = store.ingest_at(&next, 3_000, 3_000, "home");
+        assert_eq!(tally.kept, 2);
+        assert_eq!(tally.unparsed, 4);
+        assert_eq!(store.learning_state("b/n", 3_000, 10_000), held);
+        assert_eq!(store.learning_state("bb/m", 3_000, 10_000).epoch, None);
+        assert!(store.learning_state("bb/n", 3_000, 10_000).epoch.is_some());
+        assert_eq!(store.learning_state("c/m", 3_000, 10_000).epoch, None);
+        assert_eq!(store.newest_at("c/m"), Some(2_000));
+
+        ingest(&store, "malformed", 3_000);
+        assert_eq!(store.newest_at("b/n"), None);
+        assert_eq!(store.newest_at("bb/n"), Some(3_000));
+        store.ingest_at("malformed", 3_000, 3_000, "home");
+        assert_eq!(store.newest_at("bb/n"), None);
+        assert_eq!(store.newest_at("c/m"), None);
     }
 
     #[test]
@@ -1102,6 +1226,39 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_publication_retires_superseded_siblings_on_the_next_successful_ingest() {
+        let store = Arc::new(
+            LoadStore::with_combine(Duration::from_secs(60), |metric| {
+                if metric == "interrupted" {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+                super::super::Combine::Max
+            })
+            .with_revision_guard(10_000),
+        );
+        let first = batch("old", 1, 1, 1, 1_000);
+        ingest(&store, &first, 1_000);
+        assert!(state(&store, 1_000).epoch.is_some());
+
+        let writer = Arc::clone(&store);
+        let interrupted = thread::spawn(move || {
+            let next = batch("new", 1, 1, 2, 2_000)
+                .replace("grid_provider=\"m\"", "grid_provider=\"n\"")
+                .replace("queue", "interrupted");
+            ingest(&writer, &format!("{first}\n{next}"), 2_000);
+        });
+        assert!(
+            interrupted.join().is_err(),
+            "the combining policy interrupted the commit"
+        );
+
+        store.ingest_at("", 2_000, 2_000, "other");
+        assert!(!store.publications.is_poisoned());
+        assert_eq!(state(&store, 2_000).epoch, None, "the cached sibling lost authority");
+        assert_eq!(store.newest_at("b/m"), Some(1_000));
+    }
+
+    #[test]
     fn complete_new_site_sequence_preserves_all_unchanged_learning_lifetimes() {
         let store = store();
         let mut lifetimes = Vec::new();
@@ -1133,6 +1290,71 @@ mod tests {
         let tally = store.ingest_at(&text, 1_000, 1_000, "b");
         assert_eq!(store.provider_count(), super::super::MAX_PROVIDERS_PER_OWNER);
         assert!(tally.capped > 0);
+        let replay = store.ingest_at(&text, 1_000, 1_000, "b");
+        assert_eq!(replay.capped, tally.capped);
+        assert_eq!(replay.kept, 0);
+
+        let publications = store
+            .publications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(publications.keys.get("b").map(Vec::len), Some(store.provider_count()));
+        drop(publications);
+    }
+
+    #[test]
+    fn full_store_keeps_site_fences_separate_from_admitted_keys() {
+        let store = store().with_local_site("home");
+        let rows = (0..MAX_PROVIDERS)
+            .map(|number| format!("queue{{grid_site=\"site{number}\",grid_provider=\"m\"}} 1 1000"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first = store.ingest_at(&rows, 1_000, 1_000, "home");
+        assert_eq!(usize::try_from(first.kept), Ok(MAX_PROVIDERS));
+        assert_eq!(store.provider_count(), MAX_PROVIDERS);
+
+        let refused = batch("u1", 1, 1, 2, 2_000);
+        for _ in 0..2 {
+            assert_eq!(store.ingest_at(&refused, 2_000, 2_000, "b").capped, 2);
+        }
+        let older = batch("u1", 1, 1, 1, 1_000);
+        assert_eq!(store.ingest_at(&older, 2_000, 2_000, "b").unparsed, 2);
+        assert_eq!(store.provider_count(), MAX_PROVIDERS);
+
+        store.ingest_at("malformed", 2_000, 2_000, "site1");
+        assert_eq!(store.newest_at("site1/m"), None);
+        assert_eq!(store.newest_at("site10/m"), Some(1_000));
+        let publications = store
+            .publications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(publications.keys.len(), MAX_PROVIDERS);
+        assert!(!publications.keys.contains_key("b"));
+        assert_eq!(publications.orders.get("b"), Some(&(1, 2)));
+        drop(publications);
+    }
+
+    #[test]
+    fn exhausted_site_order_budget_rejects_only_the_direct_owner() {
+        let mut store = store();
+        ingest(&store, &payload("queue", 1, 1_000), 1_000);
+        let other = payload("queue", 2, 1_000).replace("grid_site=\"b\"", "grid_site=\"bb\"");
+        assert_eq!(store.ingest_at(&other, 1_000, 1_000, "bb").kept, 1);
+        let publications = store
+            .publications
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for number in 0..MAX_PROVIDERS {
+            publications
+                .orders
+                .insert(format!("site{number}").into_boxed_str(), (1, 1));
+        }
+
+        let next = batch("u1", 1, 1, 1, 2_000);
+        assert_eq!(store.ingest_at(&next, 2_000, 2_000, "b").capped, 1);
+        assert_eq!(store.newest_at("b/m"), None);
+        assert_eq!(store.newest_at("bb/m"), Some(1_000));
+        assert_eq!(store.provider_count(), 2);
     }
 
     #[test]

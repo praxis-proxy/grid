@@ -18,6 +18,16 @@ use crate::{
     },
 };
 
+impl RegionalPolicyMode {
+    /// Bounded metric label for the policy mode.
+    pub(crate) const fn as_metric_label(self) -> &'static str {
+        match self {
+            Self::Affinity => "affinity",
+            Self::Locked => "locked",
+        }
+    }
+}
+
 /// Regional selection group assigned to a permitted candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RegionalPolicyGroup {
@@ -250,11 +260,11 @@ impl<'policy, 'site> RegionalPolicyEvaluator<'policy, 'site> {
         )
     }
 
-    /// Bounded metric label for the active policy mode.
-    pub(crate) const fn mode_label(&self) -> &'static str {
+    /// Active policy mode.
+    pub(crate) const fn mode(&self) -> RegionalPolicyMode {
         match &self.region_rule {
-            RegionalPolicyRegionRule::Affinity { .. } => "affinity",
-            RegionalPolicyRegionRule::Locked { .. } => "locked",
+            RegionalPolicyRegionRule::Affinity { .. } => RegionalPolicyMode::Affinity,
+            RegionalPolicyRegionRule::Locked { .. } => RegionalPolicyMode::Locked,
         }
     }
 

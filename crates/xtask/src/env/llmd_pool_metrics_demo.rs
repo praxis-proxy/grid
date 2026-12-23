@@ -166,7 +166,7 @@ const DEFAULT_VCR_IMAGE: &str = "ghcr.io/llm-d/llm-d-inference-sim:v0.10.2";
 const DEFAULT_OVERLAY_SYNC_IMAGE: &str = "ghcr.io/praxis-proxy/grid-overlay-sync:v0.1.4";
 
 /// Default nginx image for the metrics TLS reverse proxy sidecar.
-const DEFAULT_NGINX_IMAGE: &str = "docker.io/library/nginx:1.27.4-alpine";
+const DEFAULT_NGINX_IMAGE: &str = "docker.io/library/nginx:1.31.11-alpine";
 
 /// Metrics TLS CA common name (separate from gateway CA).
 const METRICS_CA_CN: &str = "Grid Metrics Test CA";
@@ -2552,7 +2552,7 @@ fn kubectl_exec_curl_raw(kube_context: &str, cmd: &str) -> Result<KubectlCurlOut
             kube_context,
             "run",
             &pod_name,
-            "--image=curlimages/curl:8.5.0",
+            "--image=curlimages/curl:8.24.0",
             "--restart=Never",
             "--attach=false",
             "-n",

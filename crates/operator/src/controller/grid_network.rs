@@ -3408,11 +3408,12 @@ fn publish_site_phases(sites: &[GridSite]) {
 
 /// Each site's name and the phase its printer column shows. No status yet is Pending,
 /// the phase a new `GridSite` starts in.
-fn site_phases(sites: &[GridSite]) -> impl Iterator<Item = (&str, &'static str)> {
+fn site_phases(sites: &[GridSite]) -> impl Iterator<Item = (&str, GridSitePhase)> {
     sites.iter().filter_map(|site| {
-        let phase = site.status.as_ref().map_or("Pending", |status| {
-            crate::controller::grid_site::phase_label(&status.phase)
-        });
+        let phase = site
+            .status
+            .as_ref()
+            .map_or(GridSitePhase::Pending, |status| status.phase.clone());
         Some((site.metadata.name.as_deref()?, phase))
     })
 }
@@ -4148,7 +4149,7 @@ fn gateway_dials(
     let sites: BTreeMap<&str, &str> = overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == routing_overlay::CANDIDATE_KIND)
+        .filter(|candidate| candidate.kind == routing_overlay::CandidateKind::InferenceModel)
         .map(|candidate| (candidate.cluster.as_str(), candidate.site.as_str()))
         .collect();
     let (mut dials, unrendered) = consumer_config::dial_specs(&endpoints, &sites, &overlay.local_site);
@@ -7343,7 +7344,7 @@ fn withdraw_refused(overlay: &mut routing_overlay::RoutingOverlay, refused: &[de
         return;
     }
     let (withdrawn, kept): (Vec<_>, Vec<_>) = overlay.candidates.drain(..).partition(|candidate| {
-        candidate.kind == routing_overlay::CANDIDATE_KIND
+        candidate.kind == routing_overlay::CandidateKind::InferenceModel
             && refused
                 .iter()
                 .any(|refusal| refusal.cluster == candidate.cluster && refusal.site == candidate.site)
@@ -10992,7 +10993,11 @@ mod tests {
         ];
         assert_eq!(
             site_phases(&sites).collect::<Vec<_>>(),
-            [("hub", "Active"), ("east", "Pending"), ("west", "Unreachable")]
+            [
+                ("hub", GridSitePhase::Active),
+                ("east", GridSitePhase::Pending),
+                ("west", GridSitePhase::Unreachable)
+            ]
         );
     }
 
@@ -13854,7 +13859,7 @@ mod tests {
         let local = |cluster: &str| {
             let mut local = topology_candidate(cluster, "site-a");
             local.stable_id = Some(crate::resources::geography::compute_stable_id(
-                routing_overlay::CANDIDATE_KIND,
+                routing_overlay::CandidateKind::InferenceModel.as_str(),
                 "model-x",
                 "site-a",
                 cluster,
@@ -13972,7 +13977,7 @@ mod tests {
         let mut gw = make_gw_ref("inference-gw", "praxis-system");
         gw.praxis_config = Some(make_consumer_config("praxis-consumer-config"));
         let mut tool = topology_candidate("prov-b", "site-b");
-        tool.kind = "mcp_tool".to_owned();
+        tool.kind = routing_overlay::CandidateKind::McpTool;
         let mut overlay = routing_overlay::RoutingOverlay {
             network: "net".to_owned(),
             local_site: "site-a".to_owned(),
@@ -15220,7 +15225,9 @@ mod tests {
             "the inactive-site provider carries tools so it would produce candidates if not filtered"
         );
         assert!(
-            excluded_candidates.iter().all(|c| c.kind == "mcp_tool"),
+            excluded_candidates
+                .iter()
+                .all(|c| c.kind == routing_overlay::CandidateKind::McpTool),
             "candidates from a tool provider must be mcp_tool kind"
         );
     }

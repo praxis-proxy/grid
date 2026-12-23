@@ -1,0 +1,8 @@
+# Optional Helm values for an existing grid-serving gateway. Budget 8 MiB
+# per backend cluster per replica before using this larger prefix index.
+praxisConfig:
+  render:
+    gridServing:
+      siteRoute:
+        prefixAffinity:
+          capacity: 65536

@@ -350,6 +350,19 @@ pub enum GridSitePhase {
 }
 
 impl GridSitePhase {
+    /// Bounded label for this phase in metrics.
+    #[must_use]
+    pub(crate) const fn as_metric_label(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Discovered => "Discovered",
+            Self::Connecting => "Connecting",
+            Self::Active => "Active",
+            Self::Unreachable => "Unreachable",
+            Self::Left => "Left",
+        }
+    }
+
     /// Whether this site's providers stay candidates. Under poll the gateway drops a silent
     /// site on signal staleness, so a verified site that loses its connection stays.
     #[must_use]

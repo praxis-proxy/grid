@@ -1,61 +1,24 @@
 //! The raw series an llm-d EPP exposes and the grid operator relays as they are. The gateway
 //! concludes in-flight from them here; a second provider is another file beside this one.
 
-use grid_signals::{Combine, LoadStore};
+use grid_signals::{
+    Combine, LoadStore,
+    llm_d::{
+        ENDPOINT_METRICS, KV_METRICS, LLM_D_FLOW_CONTROL_QUEUE, LLM_D_KV_CACHE_SPREAD, LLM_D_POOL_SATURATION,
+        PER_UNIT_QUEUE_METRICS, QUEUE_METRICS, RUNNING_METRICS,
+    },
+};
 
 use super::{Over, SiteReading, SiteSignals};
 
-/// Requests waiting per endpoint, averaged over the pool, current EPP name first. Orders
-/// candidates: lower is a better target.
-///
-/// The wire carries each backend's raw metric name, so the consumer maps every name it knows.
-pub(crate) const QUEUE_METRICS: [&str; 2] = ["llm_d_epp_average_queue_size", "inference_pool_average_queue_size"];
-
 /// The queue metric current llm-d EPPs export.
 #[cfg(test)]
-pub(crate) const QUEUE_METRIC: &str = QUEUE_METRICS[0];
-
-/// Requests running per endpoint, averaged over the pool, current EPP name first.
-const RUNNING_METRICS: [&str; 2] = [
-    "llm_d_epp_average_running_requests",
-    "inference_pool_average_running_requests",
-];
-
-/// Endpoints the EPP counts ready, current EPP name first. In-flight scales by the count taken
-/// with each running sample, and zero of them is a site that cannot serve.
-const ENDPOINT_METRICS: [&str; 2] = ["llm_d_epp_ready_endpoints", "inference_pool_ready_pods"];
-
-/// What fraction of the pool's KV cache is committed, averaged over its units, and how far
-/// apart the units are. Both come from the EPP's metrics logger, so both are published
-/// wherever the EPP runs, and the reading is a fraction rather than a percentage.
-const KV_METRICS: [&str; 2] = [
-    "llm_d_epp_average_kv_cache_utilization",
-    "inference_pool_average_kv_cache_utilization",
-];
-
-/// The deviation across the pool's units, the cheap bound on one hot unit behind a low mean.
-const KV_SPREAD_METRIC: &str = "llm_d_epp_std_dev_kv_cache_utilization";
-
-/// The EPP's own detector reading, the worst of its stage partitions: one line per stage
-/// (prefill, decode and their maximum, effective), so the store's maximum is `effective`. Set
-/// only with the flowControl gate on.
-const POOL_SATURATION_METRIC: &str = "llm_d_epp_flow_control_pool_saturation";
-
-/// Requests the EPP's flow control holds before scheduling: in flight, and a backlog. One
-/// series per priority and fairness partition, summed at each instant.
-const FLOW_CONTROL_QUEUE_METRIC: &str = "llm_d_epp_flow_control_queue_size";
-
-/// The engine queue per serving unit, one series per unit, the busiest kept at each
-/// instant. Its worst unit gates teaching: a scale-out dilutes the average below
-/// `queue_full` while the old units still hold the backlog. It also tells a live pool from
-/// a drained one: the EPP's pool gauges freeze at their last values once the pool has no
-/// units, while this series comes from a collector that simply stops reporting.
-const PER_UNIT_QUEUE_METRICS: [&str; 2] = ["inference_pool_per_pod_queue_size", "llm_d_epp_per_endpoint_queue_size"];
+pub(crate) const QUEUE_METRIC: &str = grid_signals::llm_d::LLM_D_QUEUE;
 
 /// How same-instant lines of one metric under different labels combine in the store: the
 /// flow-control hold is a count split across partitions, everything else is per unit.
 pub(crate) fn combine(metric: &str) -> Combine {
-    if metric == FLOW_CONTROL_QUEUE_METRIC {
+    if metric == LLM_D_FLOW_CONTROL_QUEUE {
         Combine::Sum
     } else {
         Combine::Max
@@ -128,11 +91,11 @@ impl Series {
         running: &RUNNING_METRICS,
         queued: &QUEUE_METRICS,
         endpoints: &ENDPOINT_METRICS,
-        held: FLOW_CONTROL_QUEUE_METRIC,
+        held: LLM_D_FLOW_CONTROL_QUEUE,
         per_unit_queue: &PER_UNIT_QUEUE_METRICS,
         saturation: &KV_METRICS,
-        saturation_spread: KV_SPREAD_METRIC,
-        pool_saturation: POOL_SATURATION_METRIC,
+        saturation_spread: LLM_D_KV_CACHE_SPREAD,
+        pool_saturation: LLM_D_POOL_SATURATION,
     };
 }
 

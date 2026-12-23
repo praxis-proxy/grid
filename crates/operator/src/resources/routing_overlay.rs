@@ -73,11 +73,26 @@ const MAX_K8S_NAME: usize = 63;
 /// Maximum prefix length for each component when a hash suffix is needed.
 const MAX_COMPONENT_PREFIX: usize = 20;
 
-/// Candidate kind identifier for inference model entries.
-pub(crate) const CANDIDATE_KIND: &str = "inference_model";
+/// Capability kind of a routing candidate.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateKind {
+    /// An inference model.
+    InferenceModel,
+    /// An MCP tool.
+    McpTool,
+}
 
-/// Candidate kind identifier for MCP tool entries.
-const CANDIDATE_KIND_MCP_TOOL: &str = "mcp_tool";
+impl CandidateKind {
+    /// Wire representation used by the Gateway contract.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InferenceModel => "inference_model",
+            Self::McpTool => "mcp_tool",
+        }
+    }
+}
 
 /// Maximum number of candidates accepted by the Grid/Praxis routing filters.
 pub(crate) const MAX_OVERLAY_CANDIDATES: usize = 1_024;
@@ -121,9 +136,9 @@ const DEFAULT_LOCALITY: f64 = 0.5;
 ///
 /// [`InferenceProvider`]: crate::crd::inference_provider::InferenceProvider
 pub(crate) fn backend_locality_score(backend_kind: &str) -> f64 {
-    let kind: Option<scoring::BackendKind> =
-        serde_json::from_value(serde_json::Value::String(backend_kind.to_owned())).ok();
-    kind.map_or(DEFAULT_LOCALITY, |k| scoring::locality_score(k, None, None))
+    backend_kind
+        .parse::<scoring::BackendKind>()
+        .map_or(DEFAULT_LOCALITY, |kind| scoring::locality_score(kind, None, None))
 }
 
 /// Return the routing identity for a provider.
@@ -176,11 +191,12 @@ pub(crate) fn routing_identity(provider: &InferenceProvider) -> Option<&str> {
 /// [`InferenceProvider`]: crate::crd::inference_provider::InferenceProvider
 pub(crate) fn provider_to_backend_config(provider: &InferenceProvider) -> Option<scoring::BackendConfig> {
     let name = routing_identity(provider)?.to_owned();
-    let kind: scoring::BackendKind =
-        serde_json::from_value(serde_json::Value::String(provider.spec.backend_kind.clone())).ok()?;
-    let provider_kind: scoring::ProviderKind =
-        serde_json::from_value(serde_json::Value::String(provider.spec.provider_kind.clone()))
-            .unwrap_or(scoring::ProviderKind::OpenAi);
+    let kind = provider.spec.backend_kind.parse::<scoring::BackendKind>().ok()?;
+    let provider_kind = provider
+        .spec
+        .provider_kind
+        .parse::<scoring::ProviderKind>()
+        .unwrap_or(scoring::ProviderKind::OpenAi);
     let cost_per_1k_input = provider
         .spec
         .cost
@@ -266,9 +282,9 @@ fn finite_or(value: Option<f64>, default: f64) -> f64 {
 /// [`candidates_from_tool_provider`] to avoid duplicating the
 /// [`RoutingCandidate`] field list.  Callers that need a different
 /// `capacity_weight` can override the field after construction.
-fn bare_candidate(kind: &str, name: &str, site: &str, cluster: &str, fresh: bool) -> RoutingCandidate {
+fn bare_candidate(kind: CandidateKind, name: &str, site: &str, cluster: &str, fresh: bool) -> RoutingCandidate {
     RoutingCandidate {
-        kind: kind.to_owned(),
+        kind,
         name: name.to_owned(),
         site: site.to_owned(),
         cluster: cluster.to_owned(),
@@ -330,7 +346,7 @@ fn static_remote_model_candidates(provider: &crdt::ProviderState, capacity_weigh
         .iter()
         .map(|model| {
             let mut candidate = bare_candidate(
-                CANDIDATE_KIND,
+                CandidateKind::InferenceModel,
                 model,
                 &provider.site_id,
                 &provider.routing_cluster,
@@ -364,7 +380,7 @@ fn inventory_remote_model_candidates(
         .iter()
         .map(|model| {
             let mut candidate = bare_candidate(
-                CANDIDATE_KIND,
+                CandidateKind::InferenceModel,
                 model,
                 &provider.site_id,
                 &provider.routing_cluster,
@@ -394,7 +410,7 @@ fn remote_tool_candidates(provider: &crdt::ProviderState, capacity_weight: u32) 
         .take(MAX_TOOLS_PER_PROVIDER)
         .map(|tool| {
             let mut candidate = bare_candidate(
-                CANDIDATE_KIND_MCP_TOOL,
+                CandidateKind::McpTool,
                 tool,
                 &provider.site_id,
                 &provider.routing_cluster,
@@ -488,9 +504,9 @@ pub(crate) fn remote_crdt_provider_to_backend_config(provider: &crdt::ProviderSt
     if provider.phase == crdt::ProviderPhase::Unavailable {
         return None;
     }
-    let kind = match provider.backend_kind.as_str() {
-        "cloud_managed" => scoring::BackendKind::CloudManaged,
-        "api_provider" => scoring::BackendKind::ApiProvider,
+    let kind = match provider.backend_kind.parse::<scoring::BackendKind>() {
+        Ok(scoring::BackendKind::CloudManaged) => scoring::BackendKind::CloudManaged,
+        Ok(scoring::BackendKind::ApiProvider) => scoring::BackendKind::ApiProvider,
         _ => scoring::BackendKind::Remote,
     };
     Some(scoring::BackendConfig::new(
@@ -975,9 +991,8 @@ pub struct ProjectedCredential {
     reason = "regional_policy_group is internal render state on an otherwise public wire candidate and must not become public API"
 )]
 pub struct RoutingCandidate {
-    /// Candidate kind.  `"inference_model"` for inference providers; other
-    /// variants (e.g. `"mcp_tool"`) are defined by Praxis `intelligent_route`.
-    pub kind: String,
+    /// Candidate capability kind.
+    pub kind: CandidateKind,
 
     /// Model name as declared in the [`InferenceProvider`] spec.
     ///
@@ -1217,7 +1232,10 @@ fn enrich_candidates(
 ) {
     for c in candidates.iter_mut() {
         c.stable_id = Some(super::geography::compute_stable_id(
-            &c.kind, &c.name, &c.site, &c.cluster,
+            c.kind.as_str(),
+            &c.name,
+            &c.site,
+            &c.cluster,
         ));
         c.selection_tier = Some(super::geography::derive_locality_tier(
             local_site,
@@ -1299,18 +1317,13 @@ fn apply_regional_policy(
             let metadata = resolve_regional_policy_site_metadata(&candidate.site, sites, network_name);
             evaluator.evaluate(metadata)
         });
+        crate::metrics::record_regional_policy_candidate(evaluator.mode(), decision);
         match decision {
             RegionalPolicyDecision::Permitted { group } => {
-                crate::metrics::record_regional_policy_candidate(evaluator.mode_label(), "permitted", group.as_label());
                 candidate.regional_policy_group = Some(group);
                 true
             },
             RegionalPolicyDecision::Excluded { reason } => {
-                crate::metrics::record_regional_policy_candidate(
-                    evaluator.mode_label(),
-                    "excluded",
-                    reason.as_metric_label(),
-                );
                 tracing::debug!(
                     network = network_name,
                     candidate_site = %candidate.site,
@@ -1361,9 +1374,9 @@ struct GroupState {
 
 /// Assign zero-based contiguous groups for each capability.
 fn assign_selection_groups(candidates: &mut [RoutingCandidate], policy: crate::crd::grid_network::RoutingPolicy) {
-    let mut last_by_capability: HashMap<(String, String), GroupState> = HashMap::new();
+    let mut last_by_capability: HashMap<(CandidateKind, String), GroupState> = HashMap::new();
     for candidate in candidates {
-        let key = (candidate.kind.clone(), candidate.name.clone());
+        let key = (candidate.kind, candidate.name.clone());
         let admission = candidate.admission_state.unwrap_or(AdmissionState::NewAndExisting);
         let tier = candidate.selection_tier.unwrap_or(LocalityTier::Unknown);
         let next = match last_by_capability.get(&key) {
@@ -1539,7 +1552,7 @@ fn admits_new_work(candidate: &RoutingCandidate) -> bool {
 
 /// Whether a candidate is an affinity fallback that can take new work.
 fn is_admitted_regional_fallback(candidate: &RoutingCandidate) -> bool {
-    candidate.kind == CANDIDATE_KIND
+    candidate.kind == CandidateKind::InferenceModel
         && candidate.regional_policy_group == Some(RegionalPolicyGroup::Fallback)
         && admits_new_work(candidate)
 }
@@ -1557,7 +1570,7 @@ fn reserve_admitted_regional_fallbacks(candidates: &[RoutingCandidate], retained
         }
         let new_work_survives = candidates.iter().zip(retained.iter()).any(|(candidate, retained)| {
             *retained
-                && candidate.kind == CANDIDATE_KIND
+                && candidate.kind == CandidateKind::InferenceModel
                 && candidate.name == fallback.name
                 && admits_new_work(candidate)
         });
@@ -1570,7 +1583,7 @@ fn reserve_admitted_regional_fallbacks(candidates: &[RoutingCandidate], retained
             .rev()
             .find(|(index, candidate)| {
                 retained.get(*index).copied().unwrap_or(false)
-                    && candidate.kind == CANDIDATE_KIND
+                    && candidate.kind == CandidateKind::InferenceModel
                     && candidate.name == fallback.name
                     && !admits_new_work(candidate)
             })
@@ -1598,7 +1611,7 @@ fn truncate_candidate_count(candidates: &mut Vec<RoutingCandidate>, network_name
     }
     let inference_count = candidates
         .iter()
-        .filter(|candidate| candidate.kind == CANDIDATE_KIND)
+        .filter(|candidate| candidate.kind == CandidateKind::InferenceModel)
         .count();
     tracing::warn!(
         network = network_name,
@@ -1612,7 +1625,7 @@ fn truncate_candidate_count(candidates: &mut Vec<RoutingCandidate>, network_name
     let mut retained = candidates
         .iter()
         .map(|candidate| {
-            let slots = if candidate.kind == CANDIDATE_KIND {
+            let slots = if candidate.kind == CandidateKind::InferenceModel {
                 &mut inference_slots
             } else {
                 &mut other_slots
@@ -2188,7 +2201,7 @@ fn candidates_from_inventory(
     for model in model_inventory.models() {
         for site in &sites {
             candidates.push(RoutingCandidate {
-                kind: CANDIDATE_KIND.to_owned(),
+                kind: CandidateKind::InferenceModel,
                 name: model.clone(),
                 site: (*site).to_owned(),
                 cluster: cluster.to_owned(),
@@ -2253,7 +2266,7 @@ fn candidates_from_tool_provider(provider: &AgentToolProvider, network_sites: &[
             let cluster = cluster.clone();
             tools
                 .iter()
-                .map(move |tool| bare_candidate(CANDIDATE_KIND_MCP_TOOL, tool.as_str(), site, cluster.as_str(), true))
+                .map(move |tool| bare_candidate(CandidateKind::McpTool, tool.as_str(), site, cluster.as_str(), true))
         })
         .collect()
 }
@@ -2504,7 +2517,7 @@ mod tests {
         score: f64,
     ) -> RoutingCandidate {
         RoutingCandidate {
-            kind: CANDIDATE_KIND.to_owned(),
+            kind: CandidateKind::InferenceModel,
             name: name.to_owned(),
             site: site.to_owned(),
             cluster: cluster.to_owned(),
@@ -3347,7 +3360,7 @@ mod tests {
         );
         // Candidate fields are correctly populated.
         let c0 = overlay.candidates.first().unwrap_or_else(|| std::process::abort());
-        assert_eq!(c0.kind, "inference_model", "kind must be inference_model");
+        assert_eq!(c0.kind, CandidateKind::InferenceModel, "kind must be inference_model");
         assert_eq!(
             c0.site, "provider-self-hosted",
             "site equals provider name (Phase 1 fallback)"
@@ -4460,10 +4473,11 @@ mod tests {
 
     #[test]
     fn gateway_without_expiry_support_receives_only_static_candidates() {
-        let mut dynamic_candidate = bare_candidate(CANDIDATE_KIND, "dynamic-model", "site", "cluster", true);
+        let mut dynamic_candidate =
+            bare_candidate(CandidateKind::InferenceModel, "dynamic-model", "site", "cluster", true);
         dynamic_candidate.expires_at = Some("2030-01-01T00:00:00Z".to_owned());
         let mut candidates = vec![
-            bare_candidate(CANDIDATE_KIND, "static-model", "site", "cluster", true),
+            bare_candidate(CandidateKind::InferenceModel, "static-model", "site", "cluster", true),
             dynamic_candidate.clone(),
         ];
         let mut excluded = vec![dynamic_candidate];
@@ -4487,7 +4501,7 @@ mod tests {
 
     #[test]
     fn gateway_with_expiry_support_receives_dynamic_candidates() {
-        let mut candidate = bare_candidate(CANDIDATE_KIND, "dynamic-model", "site", "cluster", true);
+        let mut candidate = bare_candidate(CandidateKind::InferenceModel, "dynamic-model", "site", "cluster", true);
         candidate.expires_at = Some("2030-01-01T00:00:00Z".to_owned());
         let mut candidates = vec![candidate];
         let mut excluded = Vec::new();
@@ -8443,9 +8457,21 @@ mod tests {
         let evaluator = RegionalPolicyEvaluator::for_gateway(policy, &gateway, &sites, "net")
             .unwrap_or_else(|_| std::process::abort());
         let mut candidates = vec![
-            bare_candidate(CANDIDATE_KIND, "local-model", "east-site", "local-cluster", true),
-            bare_candidate(CANDIDATE_KIND, "remote-model", "west-site", "remote-cluster", true),
-            bare_candidate(CANDIDATE_KIND_MCP_TOOL, "tool", "east-site", "tool-cluster", true),
+            bare_candidate(
+                CandidateKind::InferenceModel,
+                "local-model",
+                "east-site",
+                "local-cluster",
+                true,
+            ),
+            bare_candidate(
+                CandidateKind::InferenceModel,
+                "remote-model",
+                "west-site",
+                "remote-cluster",
+                true,
+            ),
+            bare_candidate(CandidateKind::McpTool, "tool", "east-site", "tool-cluster", true),
         ];
 
         apply_regional_policy(&mut candidates, &evaluator, &sites, "net");
@@ -9630,7 +9656,7 @@ mod tests {
         )
         .unwrap_or_else(|_| std::process::abort());
         assert_eq!(overlay.candidates.len(), 1);
-        assert_eq!(overlay.candidates[0].kind, CANDIDATE_KIND_MCP_TOOL);
+        assert_eq!(overlay.candidates[0].kind, CandidateKind::McpTool);
         assert_eq!(overlay.candidates[0].name, "remote-search");
         assert_eq!(overlay.candidates[0].site, "site-remote");
     }
@@ -9681,7 +9707,7 @@ mod tests {
         let mut candidates = (0..MAX_OVERLAY_CANDIDATES)
             .map(|index| {
                 bare_candidate(
-                    CANDIDATE_KIND_MCP_TOOL,
+                    CandidateKind::McpTool,
                     &format!("tool-{index:04}"),
                     "site-a",
                     "tool/provider",
@@ -9690,7 +9716,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         candidates.push(bare_candidate(
-            CANDIDATE_KIND,
+            CandidateKind::InferenceModel,
             "model-last-before-cap",
             "site-z",
             "inference-provider",
@@ -9703,7 +9729,7 @@ mod tests {
         assert_eq!(
             candidates
                 .iter()
-                .filter(|candidate| candidate.kind == CANDIDATE_KIND_MCP_TOOL)
+                .filter(|candidate| candidate.kind == CandidateKind::McpTool)
                 .count(),
             MAX_OVERLAY_CANDIDATES - 1
         );
@@ -9722,7 +9748,7 @@ mod tests {
             candidates
                 .last()
                 .map(|candidate| (candidate.kind.as_str(), candidate.name.as_str())),
-            Some((CANDIDATE_KIND, "model-last-before-cap")),
+            Some((CandidateKind::InferenceModel.as_str(), "model-last-before-cap")),
             "a bounded MCP catalog must not evict an inference candidate"
         );
     }
@@ -9732,7 +9758,7 @@ mod tests {
         let mut candidates = (0..MAX_OVERLAY_CANDIDATES)
             .map(|index| {
                 let mut candidate = bare_candidate(
-                    CANDIDATE_KIND,
+                    CandidateKind::InferenceModel,
                     "llama",
                     "site-preferred",
                     &format!("preferred-{index:04}"),
@@ -9743,7 +9769,13 @@ mod tests {
                 candidate
             })
             .collect::<Vec<_>>();
-        let mut fallback = bare_candidate(CANDIDATE_KIND, "llama", "site-fallback", "fallback", true);
+        let mut fallback = bare_candidate(
+            CandidateKind::InferenceModel,
+            "llama",
+            "site-fallback",
+            "fallback",
+            true,
+        );
         fallback.admission_state = Some(AdmissionState::NewAndExisting);
         fallback.regional_policy_group = Some(RegionalPolicyGroup::Fallback);
         candidates.push(fallback);
@@ -9829,9 +9861,9 @@ mod tests {
 
     #[test]
     fn bare_candidate_sets_default_capacity_weight_to_one() {
-        let c = bare_candidate("mcp_tool", "search", "site-a", "cluster-a", true);
+        let c = bare_candidate(CandidateKind::McpTool, "search", "site-a", "cluster-a", true);
         assert_eq!(c.capacity_weight, 1, "bare_candidate must default to capacity_weight=1");
-        assert_eq!(c.kind, "mcp_tool");
+        assert_eq!(c.kind, CandidateKind::McpTool);
         assert_eq!(c.name, "search");
         assert_eq!(c.site, "site-a");
         assert_eq!(c.cluster, "cluster-a");

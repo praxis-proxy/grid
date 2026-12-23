@@ -270,8 +270,8 @@ static PROCESS_TIMELINE: OnceLock<Timeline> = OnceLock::new();
 /// ([`Self::key`]), a small `Box<str>` per lookup.
 #[derive(Debug)]
 pub struct LoadStore {
-    /// Site publication fences, serialized only during guarded ingestion.
-    revision_orders: Mutex<guarded::Orders>,
+    /// Site publication fences and membership, serialized only during guarded ingestion.
+    publications: Mutex<guarded::Publications>,
     /// Maximum revision age at ingestion; `None` retains legacy ingestion.
     revision_max_age_ms: Option<i64>,
     /// Provider key to its series.
@@ -318,7 +318,7 @@ impl LoadStore {
     #[must_use]
     pub fn with_combine(window: Duration, combine: CombinePolicy) -> Self {
         Self {
-            revision_orders: Mutex::new(guarded::Orders::new()),
+            publications: Mutex::new(guarded::Publications::default()),
             revision_max_age_ms: None,
             providers: DashMap::new(),
             owner_providers: DashMap::new(),
@@ -333,6 +333,24 @@ impl LoadStore {
 
     /// Name this gateway's own site, so rows from its local operator are
     /// attributed by the site label that operator stamped.
+    ///
+    /// With [`Self::with_revision_guard`], an unattributable parse failure
+    /// rejects the local operator's full view, including earlier samples.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use grid_signals::LoadStore;
+    ///
+    /// let store = LoadStore::new(Duration::from_secs(30)).with_local_site("hub");
+    /// let row = r#"queue{grid_site="east",grid_provider="pool"} 2 1000"#;
+    /// assert_eq!(store.ingest_at(row, 1000, 1000, "hub").kept, 1);
+    /// let store = store.with_revision_guard(10_000);
+    /// assert_eq!(store.ingest_at(row, 1000, 1000, "west").mismatched, 1);
+    /// assert_eq!(store.newest_at("east/pool"), Some(1000));
+    /// assert_eq!(store.ingest_at("invalid", 1000, 1000, "hub").unparsed, 1);
+    /// assert_eq!(store.newest_at("east/pool"), None);
+    /// ```
     #[must_use]
     pub fn with_local_site(mut self, local_site: &str) -> Self {
         self.local_site = Some(local_site.into());
@@ -344,8 +362,47 @@ impl LoadStore {
     /// `max_age_ms` bounds revision freshness at ingestion. Readers may impose a
     /// shorter bound through [`Self::learning_state`]. Missing identity never
     /// restores legacy learning; its fresh payload remains usable as pressure.
+    ///
+    /// Direct responses withdraw absent providers only at the verified site.
+    /// A missing provider loses learning eligibility but keeps its pressure.
+    /// Withdrawal skips a site if its newest valid revision metadata in the
+    /// response carries an order older than the one retained for that site.
+    /// An unattributable parse failure also clears pressure for the affected site.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use grid_signals::{LoadStore, revision};
+    ///
+    /// let store = LoadStore::new(Duration::from_secs(30)).with_revision_guard(10_000);
+    /// let labels = r#"grid_site="east",grid_provider="pool""#;
+    /// let body = format!(
+    ///     "{}{{{labels},provider_uid=\"a\",publisher_epoch=\"1\",batch_sequence=\"1\",batch_samples=\"1\"}} 1 1000\n\
+    ///      queue{{{labels}}} 2 1000",
+    ///     revision::METRIC
+    /// );
+    /// assert_eq!(store.ingest_at(&body, 1000, 1000, "east").kept, 2);
+    /// store.ingest_at("", 1000, 1000, "west");
+    /// assert!(store.learning_state("east/pool", 1000, 10_000).epoch.is_some());
+    /// store.ingest_at("", 1000, 1000, "east");
+    /// assert_eq!(store.newest_at("east/pool"), Some(1000));
+    /// assert_eq!(store.ingest_at(&body, 1000, 1000, "east").kept, 0);
+    /// assert_eq!(store.learning_state("east/pool", 1000, 10_000).epoch, None);
+    /// assert_eq!(store.ingest_at("invalid", 1000, 1000, "east").unparsed, 1);
+    /// assert_eq!(store.newest_at("east/pool"), None);
+    /// ```
     #[must_use]
     pub fn with_revision_guard(mut self, max_age_ms: i64) -> Self {
+        if self.revision_max_age_ms.is_none() && *self.admitted.get_mut() != 0 {
+            let publications = self
+                .publications
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for provider in &self.providers {
+                if let Some((site, _)) = provider.key().split_once('/') {
+                    publications.register(site, provider.key());
+                }
+            }
+        }
         self.revision_max_age_ms = Some(max_age_ms.max(0));
         self
     }

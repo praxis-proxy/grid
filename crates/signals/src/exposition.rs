@@ -2,11 +2,10 @@
 //!
 //! The operator produces exposition when it serves signals; the gateway filter
 //! consumes it. Both need the same quote- and escape-aware label scanning, so it
-//! lives in this plane-neutral crate that either plane may depend on. The gateway
-//! filter consumes it here; the operator producer keeps its own copy for now. This
-//! module tokenizes a line into a metric name, a lazily iterated label set, a
-//! finite value, and an optional timestamp. It does not interpret the grid labels;
-//! that is the caller's job.
+//! lives in this plane-neutral crate that either plane may depend on. The operator
+//! producer and gateway filter consume it here. This module tokenizes a line into
+//! a metric name, a lazily iterated label set, a finite value, and an optional
+//! timestamp. It does not interpret the grid labels; that is the caller's job.
 
 use std::borrow::Cow;
 

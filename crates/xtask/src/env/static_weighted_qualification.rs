@@ -615,7 +615,7 @@ fn client_pod_overrides() -> String {
             },
             "containers": [{
                 "name": STATIC_CLIENT_POD,
-                "image": "curlimages/curl:8.12.1",
+                "image": "curlimages/curl:8.24.0",
                 "command": ["sleep", "3600"],
                 "securityContext": {
                     "runAsUser": 100,
@@ -652,7 +652,7 @@ fn ensure_client_pod(context: &str) -> Result<(), Box<dyn std::error::Error>> {
                 GRID_SYSTEM_NS,
                 "run",
                 STATIC_CLIENT_POD,
-                "--image=curlimages/curl:8.12.1",
+                "--image=curlimages/curl:8.24.0",
                 "--restart=Never",
                 "--overrides",
                 &overrides,

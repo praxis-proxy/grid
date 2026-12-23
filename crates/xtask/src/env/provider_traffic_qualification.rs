@@ -476,7 +476,7 @@ fn curl_pod_overrides(pod_name: &str, curl_args: &[&str]) -> String {
             },
             "containers": [{
                 "name": pod_name,
-                "image": "curlimages/curl:8.12.1",
+                "image": "curlimages/curl:8.24.0",
                 "command": ["curl"],
                 "args": args,
                 "securityContext": {
@@ -742,7 +742,7 @@ fn run_curl_probe_until(
         &create_timeout,
         "run",
         &unique_pod_name,
-        "--image=curlimages/curl:8.12.1",
+        "--image=curlimages/curl:8.24.0",
         "--context",
         context,
         "-n",
@@ -7856,7 +7856,7 @@ mod tests {
                     },
                     "containers": [{
                         "name": "test-probe",
-                        "image": "curlimages/curl:8.12.1",
+                        "image": "curlimages/curl:8.24.0",
                         "command": ["curl"],
                         "args": ["--fail", "http://example.test"],
                         "securityContext": {

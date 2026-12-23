@@ -273,7 +273,7 @@ impl PollOutcome {
     fn failure_reason(&self) -> Option<&'static str> {
         match self {
             Self::Served(..) => None,
-            Self::Failed(error) => Some(error.as_reason()),
+            Self::Failed(error) => Some(error.as_reason().as_str()),
         }
     }
 }
@@ -693,6 +693,40 @@ async fn patch_discovery_status(
 // Poll
 // ---------------------------------------------------------------------------
 
+/// Closed reason set for `grid_model_discovery_total` failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModelDiscoveryFailureReason {
+    /// The provider credential could not be read.
+    Credential,
+    /// The provider TLS material could not be used.
+    Tls,
+    /// The discovery source configuration is invalid.
+    Config,
+    /// The discovery endpoint could not be reached.
+    Unreachable,
+    /// The discovery request timed out.
+    Timeout,
+    /// The discovery endpoint returned a non-success HTTP status.
+    HttpStatus,
+    /// The discovery response was malformed or exceeded its bounds.
+    InvalidResponse,
+}
+
+impl ModelDiscoveryFailureReason {
+    /// Prometheus label value.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Credential => "credential",
+            Self::Tls => "tls",
+            Self::Config => "config",
+            Self::Unreachable => "unreachable",
+            Self::Timeout => "timeout",
+            Self::HttpStatus => "http_status",
+            Self::InvalidResponse => "invalid_response",
+        }
+    }
+}
+
 /// Why one provider poll failed.
 #[derive(Debug, thiserror::Error)]
 enum PollError {
@@ -710,18 +744,18 @@ enum PollError {
 }
 
 impl PollError {
-    /// Bounded reason string for metrics labels.
-    fn as_reason(&self) -> &'static str {
+    /// Bounded reason for metrics labels.
+    fn as_reason(&self) -> ModelDiscoveryFailureReason {
         match self {
-            Self::Credential(_) => "credential",
-            Self::Tls(_) => "tls",
-            Self::Source(DiscoveryError::Config(_)) => "config",
-            Self::Source(DiscoveryError::Transport(_)) => "unreachable",
-            Self::Source(DiscoveryError::Timeout(_)) => "timeout",
-            Self::Source(DiscoveryError::Status(_)) => "http_status",
+            Self::Credential(_) => ModelDiscoveryFailureReason::Credential,
+            Self::Tls(_) => ModelDiscoveryFailureReason::Tls,
+            Self::Source(DiscoveryError::Config(_)) => ModelDiscoveryFailureReason::Config,
+            Self::Source(DiscoveryError::Transport(_)) => ModelDiscoveryFailureReason::Unreachable,
+            Self::Source(DiscoveryError::Timeout(_)) => ModelDiscoveryFailureReason::Timeout,
+            Self::Source(DiscoveryError::Status(_)) => ModelDiscoveryFailureReason::HttpStatus,
             Self::Source(
                 DiscoveryError::BodyTooLarge(_) | DiscoveryError::Malformed(_) | DiscoveryError::InvalidModels(_),
-            ) => "invalid_response",
+            ) => ModelDiscoveryFailureReason::InvalidResponse,
         }
     }
 }
@@ -1070,17 +1104,17 @@ mod tests {
     fn failures_map_to_reasons() {
         assert_eq!(
             PollError::Credential(String::new()).as_reason(),
-            "credential",
+            ModelDiscoveryFailureReason::Credential,
             "credential"
         );
         assert_eq!(
             PollError::from(DiscoveryError::Status(http::StatusCode::UNAUTHORIZED)).as_reason(),
-            "http_status",
+            ModelDiscoveryFailureReason::HttpStatus,
             "status"
         );
         assert_eq!(
             PollError::from(DiscoveryError::InvalidModels(ServedModelsError::TooMany)).as_reason(),
-            "invalid_response",
+            ModelDiscoveryFailureReason::InvalidResponse,
             "invalid models"
         );
     }

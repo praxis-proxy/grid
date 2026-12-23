@@ -16,12 +16,12 @@ use crate::{
 };
 
 /// Metric names that count a pool's ready endpoints, preferred first.
-pub(crate) const DEFAULT_READY_ENDPOINTS: [&str; 2] = ["llm_d_epp_ready_endpoints", "inference_pool_ready_pods"];
+pub(crate) const DEFAULT_READY_ENDPOINTS: [&str; 2] = grid_signals::llm_d::ENDPOINT_METRICS;
 
 /// The EPP's per-unit queue series, one per serving unit. They come from a collector that
 /// stops reporting when the pool has no units, while the pool gauges freeze at their last
 /// values, so their absence tells a drained pool from a live one.
-pub(crate) const PER_UNIT_QUEUE: [&str; 2] = ["inference_pool_per_pod_queue_size", "llm_d_epp_per_endpoint_queue_size"];
+pub(crate) const PER_UNIT_QUEUE: [&str; 2] = grid_signals::llm_d::PER_UNIT_QUEUE_METRICS;
 
 /// Consecutive scrapes reading zero ready endpoints before a provider is not ready,
 /// and reading some before it is ready again.
@@ -58,16 +58,10 @@ pub const READY_ENDPOINTS_SIGNAL: &str = "grid_provider_ready_endpoints";
 const EPP_IN_FLIGHT: &str = "llm_d_epp_inflight_requests";
 
 /// Requests the EPP's flow control holds before scheduling, labeled by `inference_pool`.
-const EPP_FLOW_CONTROL_QUEUE: &str = "llm_d_epp_flow_control_queue_size";
+const EPP_FLOW_CONTROL_QUEUE: &str = grid_signals::llm_d::LLM_D_FLOW_CONTROL_QUEUE;
 
 /// Pool averages that stand in when the EPP runs no inflight-load-producer.
-const EPP_AVERAGES: [[&str; 2]; 2] = [
-    [
-        "llm_d_epp_average_running_requests",
-        "inference_pool_average_running_requests",
-    ],
-    ["llm_d_epp_average_queue_size", "inference_pool_average_queue_size"],
-];
+const EPP_AVERAGES: [[&str; 2]; 2] = [grid_signals::llm_d::RUNNING_METRICS, grid_signals::llm_d::QUEUE_METRICS];
 
 /// The `Ready` condition's status and reason for one provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
