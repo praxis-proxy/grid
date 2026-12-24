@@ -44,7 +44,8 @@ scoring model, and auth framework. See
 
 ## Requirements
 
-- Rust stable 1.96+ (edition 2024, resolver 3)
+- Rust 1.100.1 for development and release builds (minimum 1.96,
+  edition 2024, resolver 3)
 - Rust nightly (for `rustfmt` - `group_imports` and
   `imports_granularity` are nightly-only)
 - `cargo-audit`, `cargo-deny` (supply chain safety)

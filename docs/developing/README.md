@@ -23,7 +23,8 @@ To run a local two-site grid on kind, follow the
 
 ## Requirements
 
-- Rust stable 1.96+; edition 2024 and resolver 3.
+- Rust 1.100.1 for development and release builds. The minimum supported Rust
+  version is 1.96. Grid uses edition 2024 and resolver 3.
 - `nightly-2026-03-28` with rustfmt, matching `NIGHTLY_RUSTFMT` in the Makefile.
 - Clippy, `cargo-machete`, `cargo-audit`, and `cargo-deny` for the Rust gates.
 - `typos`, `taplo`, `shellcheck`, and `actionlint` for `make lint-extra`.

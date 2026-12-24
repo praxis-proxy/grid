@@ -16,10 +16,8 @@ rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-praxis-proxy = { version = "0.8.0", default-features = false }
 praxis-core = { version = "0.8.0", package = "praxis-proxy-core", default-features = false }
 praxis-filter = { version = "0.8.0", package = "praxis-proxy-filter", default-features = false }
-praxis-protocol = { version = "0.8.0", package = "praxis-proxy-protocol", default-features = false }
 praxis-tls = { version = "0.8.0", package = "praxis-proxy-tls", default-features = false }
 httpdate = "1.0.3"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -107,7 +105,6 @@ cloned_instead_of_copied = "deny"
 explicit_into_iter_loop = "deny"
 explicit_iter_loop = "deny"
 flat_map_option = "deny"
-from_iter_instead_of_collect = "deny"
 manual_assert = "deny"
 manual_instant_elapsed = "deny"
 manual_let_else = "deny"

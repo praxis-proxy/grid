@@ -1689,7 +1689,7 @@ mod tests {
                         .is_err(),
                     "old pins cannot authorize a rebound grid"
                 );
-                node.pin_origin_for_grid("grid-a", "site-a".to_owned(), vec![public_key.clone()])?;
+                node.pin_origin_for_grid("grid-a", "site-a".to_owned(), vec![public_key])?;
                 node.publish_state_broadcast(&signed_grid_provider("grid-a", "replacement", 1, &private_key)?)?;
                 assert_eq!(
                     node.state_snapshot()

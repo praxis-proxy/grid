@@ -110,7 +110,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact literal round-trip")]
     fn healthy_default_values() {
         let metrics = BackendMetrics::healthy_default();
         assert!(metrics.healthy, "default should be healthy");
@@ -122,7 +121,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact literal round-trip")]
     fn custom_metrics() {
         let metrics = BackendMetrics::new(0.05, true, 0.6, 150.0, 0.8, 0.3);
         assert!(metrics.healthy, "should be healthy");

@@ -201,7 +201,6 @@ fn hub_from(hub: HubYaml) -> Hub {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
-#[expect(clippy::float_cmp, reason = "exact values read back from the file")]
 mod tests {
     use std::path::{Path, PathBuf};
 
