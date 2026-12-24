@@ -49,6 +49,13 @@ command -v oc >/dev/null 2>&1 || die "oc not found in PATH"
 require_yq
 
 hub() { oc --kubeconfig "$HUB_KUBECONFIG" "$@"; }
+spoke() { oc --kubeconfig "$SPOKE_KUBECONFIG" "$@"; }
+
+if [[ -n "$SPOKE_KUBECONFIG" ]]; then
+  # Resolve the selected context locally before changing the hub registry.
+  spoke_server=$(spoke config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
+  [[ -n "$spoke_server" ]] || die "spoke context has no API server"
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -73,8 +80,7 @@ log "Deleting Secret site-$SITE"
 hub -n "$HUB_NS" delete secret "site-$SITE" --ignore-not-found
 
 if [[ -n "$SPOKE_KUBECONFIG" ]]; then
-  spoke() { oc --kubeconfig "$SPOKE_KUBECONFIG" "$@"; }
-  log "Deleting metrics reader resources on the spoke $(spoke whoami --show-server)"
+  log "Deleting metrics reader resources on the spoke $spoke_server"
   spoke delete clusterrolebinding "$SPOKE_CRB" --ignore-not-found
   spoke delete namespace "$SPOKE_NS" --ignore-not-found --wait=false
 fi
