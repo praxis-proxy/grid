@@ -43,22 +43,28 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$SITE" ]] || { usage >&2; die "site name is required"; }
-[[ -n "$HUB_KUBECONFIG" && -r "$HUB_KUBECONFIG" ]] || die "--hub-kubeconfig is required and must be readable"
+[[ -n "$HUB_KUBECONFIG" && -r "$HUB_KUBECONFIG" && -f "$HUB_KUBECONFIG" ]] || die "--hub-kubeconfig is required and must be readable"
+[[ -z "$SPOKE_KUBECONFIG" || -r "$SPOKE_KUBECONFIG" && -f "$SPOKE_KUBECONFIG" ]] || die "--spoke-kubeconfig must be a readable file"
 command -v oc >/dev/null 2>&1 || die "oc not found in PATH"
 require_yq
 
 hub() { oc --kubeconfig "$HUB_KUBECONFIG" "$@"; }
+spoke() { oc --kubeconfig "$SPOKE_KUBECONFIG" "$@"; }
+
+if [[ -n "$SPOKE_KUBECONFIG" ]]; then
+  # Resolve the selected context locally before changing the hub registry.
+  spoke_server=$(spoke config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
+  [[ -n "$spoke_server" ]] || die "spoke context has no API server"
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-KEY_JSONPATH="{.data.${KEY//./\\.}}"
-if hub -n "$HUB_NS" get configmap "$CM" >/dev/null 2>&1; then
-  # A ConfigMap missing this key has no registry data to edit; patching it
-  # anyway would write data[KEY]="" and create the key with an empty value.
-  HAS_KEY=$(hub -n "$HUB_NS" get configmap "$CM" -o json | KEY="$KEY" yq '(.data // {}) | has(strenv(KEY))')
+hub -n "$HUB_NS" get configmap "$CM" --ignore-not-found -o json >"$tmp/configmap.json"
+if [[ -s "$tmp/configmap.json" ]]; then
+  HAS_KEY=$(KEY="$KEY" yq '(.data // {}) | has(strenv(KEY))' "$tmp/configmap.json")
   if [[ "$HAS_KEY" == "true" ]]; then
-    hub -n "$HUB_NS" get configmap "$CM" -o jsonpath="$KEY_JSONPATH" >"$tmp/clusters.yaml"
+    KEY="$KEY" yq -r '.data[strenv(KEY)]' "$tmp/configmap.json" >"$tmp/clusters.yaml"
     remove_site_entry "$tmp/clusters.yaml" "$SITE"
     KEY="$KEY" FILE="$tmp/clusters.yaml" yq -n -o=json '.data[strenv(KEY)] = load_str(strenv(FILE))' >"$tmp/patch.json"
     log "Removing $SITE from ConfigMap $CM"
@@ -74,9 +80,7 @@ log "Deleting Secret site-$SITE"
 hub -n "$HUB_NS" delete secret "site-$SITE" --ignore-not-found
 
 if [[ -n "$SPOKE_KUBECONFIG" ]]; then
-  [[ -r "$SPOKE_KUBECONFIG" ]] || die "--spoke-kubeconfig is not readable"
-  spoke() { oc --kubeconfig "$SPOKE_KUBECONFIG" "$@"; }
-  log "Deleting metrics reader resources on the spoke $(spoke whoami --show-server)"
+  log "Deleting metrics reader resources on the spoke $spoke_server"
   spoke delete clusterrolebinding "$SPOKE_CRB" --ignore-not-found
   spoke delete namespace "$SPOKE_NS" --ignore-not-found --wait=false
 fi
