@@ -228,8 +228,8 @@ fn record_scrape(
         units_reporting(&parsed, pool),
         Instant::now(),
     );
-    let in_flight = in_flight_observation(&parsed, ready, pool, plan.identity);
-    let latency = readiness.record_latency(key, &parsed, Instant::now());
+    let in_flight = in_flight_observation(&parsed, ready, pool, plan);
+    let latency = readiness.record_latency(key, &parsed, plan.ready_names(), Instant::now());
     let observations: Vec<_> = raw_observations
         .into_iter()
         .chain(in_flight)
@@ -322,11 +322,11 @@ fn in_flight_observation(
     parsed: &[crate::signals::Observation],
     ready: Option<f64>,
     pool: Option<&str>,
-    identity: &str,
+    plan: &SignalScrapePlan<'_>,
 ) -> Option<crate::signals::Observation> {
-    let (value, source) = crate::readiness::in_flight(parsed, ready, pool)?;
+    let (value, source) = crate::readiness::in_flight(parsed, ready, pool, plan.ready_names())?;
     tracing::debug!(
-        provider = identity,
+        provider = plan.identity,
         in_flight = value,
         ?source,
         "signals: provider in-flight resolved"
@@ -1282,6 +1282,49 @@ llm_d_epp_request_error_total{{{l},error_code="503"}} {errors}
                         .iter()
                         .any(|sample| sample.metric == "llm_d_epp_average_queue_size"),
                     "other gauges must survive an invalid KV alias"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pool_attribution_uses_effective_readiness_names() {
+        for name in ["llm_d_epp_ready_endpoints", "custom_ready"] {
+            for shared in [false, true] {
+                let store = crate::readiness::ReadinessStore::default();
+                let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+                metrics.pool_name = Some("a".to_owned());
+                metrics.signal_names.ready_endpoints = (name == "custom_ready").then(|| name.to_owned());
+                let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+                let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+                for requests in [0, 100] {
+                    let mut body = format!(
+                        r#"{name}{{name="a",namespace="ns"}} 2
+llm_d_epp_inflight_requests{{namespace="ns",endpoint_name="pod"}} 50
+llm_d_epp_average_running_requests{{name="a"}} 3
+llm_d_epp_average_queue_size{{name="a"}} 1
+llm_d_epp_request_total {requests}
+llm_d_epp_request_error_total 0
+"#
+                    );
+                    if shared {
+                        use std::fmt::Write as _;
+                        writeln!(body, r#"{name}{{name="b",namespace="ns"}} 1"#)
+                            .unwrap_or_else(|_| std::process::abort());
+                    }
+                    assert!(!record_scrape(&store, "net/p", &provider, &plan, &body));
+                }
+                let samples = store.take_fresh("net/p").unwrap_or_default();
+                let value = |metric| samples.iter().find(|s| s.metric == metric).map(|s| s.value);
+                assert_eq!(
+                    value(crate::readiness::IN_FLIGHT_SIGNAL),
+                    Some(if shared { 8.0 } else { 50.0 }),
+                    "{name}, shared={shared}"
+                );
+                assert_eq!(
+                    value(crate::latency::ERROR_RATIO_SIGNAL).is_some(),
+                    !shared,
+                    "{name}, shared={shared}"
                 );
             }
         }
