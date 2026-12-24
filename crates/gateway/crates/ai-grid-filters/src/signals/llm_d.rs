@@ -2,7 +2,7 @@
 //! concludes in-flight from them here; a second provider is another file beside this one.
 
 use grid_signals::{
-    Combine, LoadStore,
+    Combine, LoadStore, Sample,
     llm_d::{
         ENDPOINT_METRICS, KV_METRICS, LLM_D_FLOW_CONTROL_QUEUE, LLM_D_KV_CACHE_SPREAD, LLM_D_POOL_SATURATION,
         PER_UNIT_QUEUE_METRICS, QUEUE_METRICS, RUNNING_METRICS,
@@ -66,15 +66,15 @@ fn joined_share(share: Option<f64>, spread: Option<f64>) -> Option<f64> {
 /// from these, so no operator conclusion is read back as an input.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Series {
-    /// Requests running per serving unit, averaged, first name found wins.
+    /// Requests running per serving unit, averaged, first name wins at equal timestamps.
     pub(crate) running: &'static [&'static str],
-    /// Requests waiting per serving unit, averaged, first name found wins.
+    /// Requests waiting per serving unit, averaged, first name wins at equal timestamps.
     pub(crate) queued: &'static [&'static str],
-    /// Serving units ready to take requests, first name found wins.
+    /// Serving units ready to take requests, first name wins at equal timestamps.
     pub(crate) endpoints: &'static [&'static str],
     /// Work held before scheduling, a count for the whole site.
     pub(crate) held: &'static str,
-    /// Work waiting at each serving unit, first name found wins. Present only while the
+    /// Work waiting at each serving unit, first name wins at equal timestamps. Present only while the
     /// site has units.
     pub(crate) per_unit_queue: &'static [&'static str],
     /// The share of the KV cache committed, averaged over the pool's units.
@@ -133,12 +133,7 @@ impl SiteSignals for Mapped<'_> {
     fn read(&self, site: &str, cluster: &str, over: Over) -> SiteReading {
         let key = LoadStore::key(site, cluster);
         let sampled_at = self.store.newest_at(&key);
-        let queue_sampled_at = self
-            .series
-            .queued
-            .iter()
-            .filter_map(|metric| self.store.latest(&key, metric).map(|sample| sample.at_ms))
-            .max();
+        let queue_sampled_at = self.latest(&key, self.series.queued).map(|sample| sample.at_ms);
         // A pool whose per-unit series stopped while its gauges kept stamping has no units:
         // the gauges are frozen, so the site is unready and nothing it says is measured.
         if self.drained(&key, over.horizon_ms) {
@@ -179,15 +174,15 @@ impl SiteSignals for Mapped<'_> {
     /// Running over KV share at queue-free instants, the least in the window.
     fn implied_capacity(&self, site: &str, cluster: &str, over: Over) -> Option<f64> {
         let key = LoadStore::key(site, cluster);
-        self.store.window_worst_of(
+        self.store.window_worst_of_aliases(
             &key,
             [
-                self.published(&key, self.series.saturation),
-                self.series.saturation_spread,
-                self.published(&key, self.series.running),
-                self.published(&key, self.series.queued),
-                self.published(&key, self.series.endpoints),
-                self.series.held,
+                self.series.saturation,
+                std::slice::from_ref(&self.series.saturation_spread),
+                self.series.running,
+                self.series.queued,
+                self.series.endpoints,
+                std::slice::from_ref(&self.series.held),
             ],
             over.now_ms,
             over.horizon_ms,
@@ -219,7 +214,11 @@ impl Mapped<'_> {
                 .window_worst(key, metric, now_ms, window_ms, LOWER_IS_BETTER)
                 .and_then(as_count)
         };
-        let first = |metrics: &[&str]| metrics.iter().find_map(|metric| worst(metric));
+        let worst_alias = |metrics: &[&str]| {
+            self.store
+                .window_worst_of_aliases(key, [metrics], now_ms, window_ms, LOWER_IS_BETTER, |[value]| value)
+                .and_then(as_count)
+        };
         let backlog = |queued: Option<f64>, held: Option<f64>| {
             queued.is_some_and(|queued| queued >= queue_full) || held.is_some_and(|held| held >= 1.0)
         };
@@ -227,10 +226,10 @@ impl Mapped<'_> {
         SiteReading {
             in_flight: self.in_flight(key, now_ms, window_ms, |_, _| true),
             congested_in_flight: self.in_flight(key, now_ms, window_ms, backlog),
-            queued: first(self.series.queued),
+            queued: worst_alias(self.series.queued),
             queue_sampled_at,
             held: worst(self.series.held),
-            deepest_queue: first(self.series.per_unit_queue),
+            deepest_queue: worst_alias(self.series.per_unit_queue),
             backlogged_at: sampled_at.filter(|at| self.in_flight(key, *at, 0, backlog).is_some()),
             unready: self.unready(key, sampled_at),
             sampled_at,
@@ -254,12 +253,12 @@ impl Mapped<'_> {
         window_ms: i64,
         at: impl Fn(Option<f64>, Option<f64>) -> bool,
     ) -> Option<f64> {
-        self.store.window_worst_of(
+        self.store.window_worst_of_aliases(
             key,
             [
-                self.series.pool_saturation,
-                self.published(key, self.series.queued),
-                self.series.held,
+                std::slice::from_ref(&self.series.pool_saturation),
+                self.series.queued,
+                std::slice::from_ref(&self.series.held),
             ],
             now_ms,
             window_ms,
@@ -281,14 +280,14 @@ impl Mapped<'_> {
         window_ms: i64,
         at: impl Fn(Option<f64>, Option<f64>) -> bool,
     ) -> Option<f64> {
-        self.store.window_worst_of(
+        self.store.window_worst_of_aliases(
             key,
             [
-                self.published(key, self.series.saturation),
-                self.series.saturation_spread,
-                self.published(key, self.series.queued),
-                self.published(key, self.series.endpoints),
-                self.series.held,
+                self.series.saturation,
+                std::slice::from_ref(&self.series.saturation_spread),
+                self.series.queued,
+                self.series.endpoints,
+                std::slice::from_ref(&self.series.held),
             ],
             now_ms,
             window_ms,
@@ -309,10 +308,7 @@ impl Mapped<'_> {
 
     /// The site's latest ready-unit count, at any age.
     fn units(&self, key: &str) -> Option<f64> {
-        self.series
-            .endpoints
-            .iter()
-            .find_map(|metric| self.store.latest(key, metric))
+        self.latest(key, self.series.endpoints)
             .map(|ready| ready.value)
             .and_then(as_count)
     }
@@ -329,13 +325,13 @@ impl Mapped<'_> {
         window_ms: i64,
         at: impl Fn(Option<f64>, Option<f64>) -> bool,
     ) -> Option<f64> {
-        self.store.window_worst_of(
+        self.store.window_worst_of_aliases(
             key,
             [
-                self.published(key, self.series.running),
-                self.published(key, self.series.queued),
-                self.published(key, self.series.endpoints),
-                self.series.held,
+                self.series.running,
+                self.series.queued,
+                self.series.endpoints,
+                std::slice::from_ref(&self.series.held),
             ],
             now_ms,
             window_ms,
@@ -358,31 +354,28 @@ impl Mapped<'_> {
     /// units left. One exposition stamps every line alike, so the bound only tolerates a
     /// collector that lags by a scrape or two, not one that stopped.
     fn drained(&self, key: &str, lag_ms: i64) -> bool {
-        let latest = |metrics: &[&str]| metrics.iter().find_map(|metric| self.store.latest(key, metric));
-        match (latest(self.series.per_unit_queue), latest(self.series.endpoints)) {
+        match (
+            self.latest(key, self.series.per_unit_queue),
+            self.latest(key, self.series.endpoints),
+        ) {
             (Some(units), Some(ready)) => ready.at_ms.saturating_sub(units.at_ms) > lag_ms,
             _ => false,
         }
     }
 
-    /// The first of `metrics` the site publishes at all, else the first name, so a site that
-    /// publishes none joins nothing under it.
-    fn published(&self, key: &str, metrics: &'static [&'static str]) -> &'static str {
+    /// Most recent observation across spellings, breaking ties in the declared order.
+    fn latest(&self, key: &str, metrics: &[&str]) -> Option<Sample> {
         metrics
             .iter()
-            .copied()
-            .find(|metric| self.store.latest(key, metric).is_some())
-            .or_else(|| metrics.first().copied())
-            .unwrap_or("")
+            .rev()
+            .filter_map(|metric| self.store.latest(key, metric))
+            .max_by_key(|sample| sample.at_ms)
     }
 
     /// Whether the latest ready-unit count, at any age, is zero: it stands until something
     /// newer arrives for the site.
     fn unready(&self, key: &str, sampled_at: Option<i64>) -> bool {
-        self.series
-            .endpoints
-            .iter()
-            .find_map(|metric| self.store.latest(key, metric))
+        self.latest(key, self.series.endpoints)
             .is_some_and(|ready| ready.value < 1.0 && sampled_at.is_none_or(|newest| newest <= ready.at_ms))
     }
 }
@@ -496,6 +489,67 @@ mod tests {
                 ..SiteReading::default()
             }
         );
+    }
+
+    #[test]
+    fn endpoint_aliases_follow_observation_time_in_one_store() {
+        let store = LoadStore::new(Duration::from_secs(60));
+        let labels = r#"{grid_site="a",grid_provider="pool-a"}"#;
+        let observe = |metric, value, at| {
+            store.ingest_at(&format!("{metric}{labels} {value} {at}"), at, at, "a");
+        };
+        let read = |at| store.read("a", "pool-a", over(at, 30_000, 1.0));
+        observe(ENDPOINT_METRICS[0], 2, 1000);
+        assert_eq!(read(1000).units, Some(2.0));
+        observe(ENDPOINT_METRICS[1], 0, 2000);
+        let drained = read(2000);
+        assert_eq!(drained.units, Some(0.0));
+        assert!(drained.unready);
+        observe(ENDPOINT_METRICS[0], 3, 3000);
+        observe(ENDPOINT_METRICS[1], 0, 3000);
+        assert_eq!(read(3000).units, Some(3.0), "preferred alias wins a tie");
+        assert!(!read(3000).unready);
+        observe(ENDPOINT_METRICS[1], 0, 4000);
+        observe(ENDPOINT_METRICS[0], 4, 5000);
+        assert_eq!(read(5000).units, Some(4.0), "modern alias takes over again");
+    }
+
+    #[test]
+    fn a_new_per_unit_alias_recovers_a_drained_pool() {
+        let store = LoadStore::new(Duration::from_secs(60));
+        let labels = r#"{grid_site="a",grid_provider="pool-a"}"#;
+        let observe = |metric, value, at| {
+            store.ingest_at(&format!("{metric}{labels} {value} {at}"), at, at, "a");
+        };
+        observe(PER_UNIT_QUEUE_METRICS[0], 1, 1_000);
+        observe(ENDPOINT_METRICS[0], 2, 5_000);
+        let read = || store.read("a", "pool-a", over(5_000, 1_000, 1.0));
+        assert!(read().unready, "the per-unit readings stopped");
+        observe(PER_UNIT_QUEUE_METRICS[1], 2, 5_000);
+        assert!(!read().unready, "the new per-unit spelling resumed");
+        assert_eq!(read().deepest_queue, Some(2.0));
+    }
+
+    #[test]
+    fn aliased_counts_are_joined_only_within_the_same_observation() {
+        let store = LoadStore::new(Duration::from_secs(60));
+        let labels = r#"{grid_site="a",grid_provider="pool-a"}"#;
+        for (at, running, units, queue) in [
+            (1_000, RUNNING_METRICS[0], ENDPOINT_METRICS[0], QUEUE_METRICS[0]),
+            (2_000, RUNNING_METRICS[1], ENDPOINT_METRICS[1], QUEUE_METRICS[1]),
+        ] {
+            let body = format!("{running}{labels} 4 {at}\n{units}{labels} 2 {at}\n{queue}{labels} 1 {at}");
+            store.ingest_at(&body, at, at, "a");
+        }
+        // Both spellings exist now. A queue present only in the older observation
+        // must not be multiplied by the latest endpoint count.
+        let body = format!(
+            "{}{labels} 1 3000\n{}{labels} 3 3000",
+            RUNNING_METRICS[1], ENDPOINT_METRICS[0]
+        );
+        store.ingest_at(&body, 3_000, 3_000, "a");
+        assert_eq!(store.read("a", "pool-a", over(3_000, 0, 1.0)).in_flight, Some(3.0));
+        assert_eq!(store.read("a", "pool-a", over(3_000, 3_000, 1.0)).in_flight, Some(10.0));
     }
 
     #[test]
