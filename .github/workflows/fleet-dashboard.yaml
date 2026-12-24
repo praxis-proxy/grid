@@ -57,6 +57,11 @@ jobs:
           version: v3.17.3
       - name: Lint
         run: helm lint crates/fleet-dashboard/charts/grid-fleet-dashboard --strict
+      - name: Check fleet registry helpers
+        run: |
+          yq --version
+          crates/fleet-dashboard/hack/test-register-site.sh
+          crates/fleet-dashboard/hack/test-unregister-site.sh
       - name: Golden templates
         run: crates/fleet-dashboard/hack/helm-template-test.sh
 

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Exercise the unregister command with a simulated Kubernetes API.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export OC_LOG="$tmp/calls" PATH="$tmp:$PATH"
+touch "$tmp/hub"
+cat >"$tmp/oc" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$OC_LOG"
+case " $* " in
+  *" get configmap "*)
+    if [[ $MODE == error ]]; then echo 'ServiceUnavailable' >&2; exit 1; fi
+    [[ " $* " == *" --ignore-not-found "* ]] || exit 1
+    if [[ $MODE == no-key ]]; then echo '{"metadata":{"resourceVersion":"1"},"data":{"other":"keep"}}'; fi
+    ;;
+  *" delete secret site-east --ignore-not-found "*) ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$tmp/oc"
+run() { "$here/unregister-site.sh" east --hub-kubeconfig "$tmp/hub" "$@"; }
+export MODE=error
+if run >"$tmp/out" 2>&1 || grep -q ' delete ' "$OC_LOG"; then
+  echo "registry read failure must stop unregister before deletion" >&2; cat "$OC_LOG" >&2; exit 1
+fi
+grep -q 'ServiceUnavailable' "$tmp/out"
+export MODE=absent
+: >"$OC_LOG"
+if run --spoke-kubeconfig "$tmp/missing" >"$tmp/out" 2>&1 || [[ -s "$OC_LOG" ]]; then
+  echo "invalid spoke input must stop unregister before hub access" >&2; exit 1
+fi
+run
+run
+[[ $(grep -c ' delete secret site-east --ignore-not-found' "$OC_LOG") == 2 ]]
+
+# A registry ConfigMap with unrelated data also has no site entry to remove.
+export MODE=no-key
+: >"$OC_LOG"
+run
+[[ $(grep -c ' delete secret site-east --ignore-not-found' "$OC_LOG") == 1 ]]
+! grep -q ' patch ' "$OC_LOG"
