@@ -5925,24 +5925,63 @@ pub(crate) fn run(forge_config: &Path, options: &GlbDemoOptions) -> Result<(), B
         cleanup_status: "pending".to_owned(),
     };
 
-    // Persist functional evidence before cleanup begins.
     let evidence_file = evidence_dir.join("results.json");
-    write_evidence(&evidence_file, &evidence)?;
+    let cleanup = setup_ctx
+        .as_ref()
+        .ok()
+        .map(|context| move || teardown_environment(context));
+    let outcome = finish_qualification(
+        &evidence_file,
+        &mut evidence,
+        run_error,
+        TeardownPolicy {
+            requested: options.teardown,
+            keep_on_failure: options.keep_on_failure,
+        },
+        cleanup,
+    );
 
-    if options.teardown && !should_preserve_after_failure(options.keep_on_failure, run_error.is_some()) {
-        if let Ok(context) = &setup_ctx {
-            match teardown_environment(context) {
+    eprintln!();
+    eprintln!("{OUTPUT_RULE}");
+    eprintln!("Demo completed in {:.1}s", wall_start.elapsed().as_secs_f64());
+    eprintln!("Evidence: {}", evidence_file.display());
+    eprintln!("{OUTPUT_RULE}");
+
+    outcome
+}
+
+/// Lifecycle choices shared by successful and failed qualifications.
+#[derive(Clone, Copy)]
+struct TeardownPolicy {
+    /// Whether the caller requested environment cleanup.
+    requested: bool,
+    /// Whether to retain the environment for a failed run.
+    keep_on_failure: bool,
+}
+
+/// Preserve both write failures and the teardown outcome, even when the
+/// evidence directory becomes unavailable after deployment.
+fn finish_qualification(
+    evidence_file: &Path,
+    evidence: &mut Evidence,
+    run_error: Option<String>,
+    policy: TeardownPolicy,
+    cleanup: Option<impl FnOnce() -> Result<(), Box<dyn std::error::Error>>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut failures: Vec<String> = run_error.into_iter().collect();
+    if let Err(error) = write_evidence(evidence_file, evidence) {
+        failures.push(format!("initial evidence write failed: {error}"));
+    }
+    if policy.requested && !should_preserve_after_failure(policy.keep_on_failure, !failures.is_empty()) {
+        if let Some(cleanup) = cleanup {
+            match cleanup() {
                 Ok(()) => {
                     evidence.teardown_success = true;
                     "PASS".clone_into(&mut evidence.cleanup_status);
                 },
                 Err(error) => {
-                    eprintln!("[WARN]  Teardown failed: {error}");
                     evidence.cleanup_status = format!("FAIL: {error}");
-                    run_error = Some(match run_error {
-                        Some(previous) => format!("{previous}; teardown failed: {error}"),
-                        None => format!("teardown failed: {error}"),
-                    });
+                    failures.push(format!("teardown failed: {error}"));
                 },
             }
         } else {
@@ -5951,17 +5990,13 @@ pub(crate) fn run(forge_config: &Path, options: &GlbDemoOptions) -> Result<(), B
     } else {
         "not-requested".clone_into(&mut evidence.cleanup_status);
     }
-    write_evidence(&evidence_file, &evidence)?;
-
-    eprintln!();
-    eprintln!("{OUTPUT_RULE}");
-    eprintln!("Demo completed in {:.1}s", wall_start.elapsed().as_secs_f64());
-    eprintln!("Evidence: {}", evidence_file.display());
-    eprintln!("{OUTPUT_RULE}");
-
-    match run_error {
-        Some(error) => Err(error.into()),
-        None => Ok(()),
+    if let Err(error) = write_evidence(evidence_file, evidence) {
+        failures.push(format!("final evidence write failed: {error}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join(", ").into())
     }
 }
 
@@ -6119,8 +6154,38 @@ mod tests {
     }
 
     #[test]
-    fn evidence_serialization() {
-        let evidence = Evidence {
+    fn failed_evidence_write_preserves_teardown_policy_and_all_failures() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("missing/results.json");
+        for keep in [false, true] {
+            let mut evidence = sample_evidence();
+            let mut attempted = false;
+            let result = finish_qualification(
+                &path,
+                &mut evidence,
+                None,
+                TeardownPolicy {
+                    requested: true,
+                    keep_on_failure: keep,
+                },
+                Some(|| {
+                    attempted = true;
+                    Err("down failed".into())
+                }),
+            );
+            assert_eq!(attempted, !keep);
+            assert!(result.is_err_and(|error| {
+                let message = error.to_string();
+                message.contains("initial evidence")
+                    && message.contains("final evidence")
+                    && message.contains("down failed") != keep
+            }));
+        }
+        Ok(())
+    }
+
+    fn sample_evidence() -> Evidence {
+        Evidence {
             schema_version: "test".to_owned(),
             mode: "quick".to_owned(),
             topology: "static-weighted".to_owned(),
@@ -6157,8 +6222,12 @@ mod tests {
             teardown_success: true,
             functional_status: "PASS".to_owned(),
             cleanup_status: "PASS".to_owned(),
-        };
+        }
+    }
 
+    #[test]
+    fn evidence_serialization() {
+        let evidence = sample_evidence();
         let Ok(json) = serde_json::to_string(&evidence) else {
             std::process::abort();
         };
