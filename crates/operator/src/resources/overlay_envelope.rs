@@ -194,7 +194,25 @@ pub fn compute_semantic_digest(overlay: &RoutingOverlay) -> Result<String, serde
         object.insert("selection_policy".to_owned(), serde_json::to_value(policy)?);
     }
 
-    let canonical = serde_json_canonicalizer::to_vec(&semantic_payload).map_err(serde_json::Error::custom)?;
+    digest_payload(&semantic_payload)
+}
+
+/// Digest the exact candidate and selection fields visible to overlay-sync,
+/// including any additive fields unknown to this operator.
+pub(crate) fn stored_digest(mut overlay: serde_json::Value) -> Option<String> {
+    let fields = overlay.as_object_mut()?;
+    fields.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "network" | "local_site" | "candidates" | "selection_policy"
+        )
+    });
+    digest_payload(&overlay).ok()
+}
+
+/// Compute the canonical digest of a projected semantic payload.
+fn digest_payload(semantic_payload: &serde_json::Value) -> Result<String, serde_json::Error> {
+    let canonical = serde_json_canonicalizer::to_vec(semantic_payload).map_err(serde_json::Error::custom)?;
 
     let digest: [u8; 32] = Sha256::digest(&canonical).into();
     Ok(hex_encode(&digest))

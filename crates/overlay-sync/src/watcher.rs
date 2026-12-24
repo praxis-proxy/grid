@@ -59,7 +59,9 @@ enum ProcessOutcome {
     Written,
     /// The source is valid and already installed.
     Unchanged,
-    /// The source or local write was rejected.
+    /// A valid revision needs a new delivery attempt.
+    WriteFailed,
+    /// The source was invalid.
     Rejected,
 }
 
@@ -209,14 +211,23 @@ pub(crate) async fn run_watch_loop(
 async fn run_single_watch(api: &Api<ConfigMap>, config: &WatcherConfig, status: &SharedStatus, metrics: &Arc<Metrics>) {
     let field_selector = format!("metadata.name={}", config.config_map_name);
     // Keep the Kubernetes watch state on the heap as its dependency types grow.
-    let w = watcher::watcher(api.clone(), watcher::Config::default().fields(&field_selector)).boxed();
-
-    let result = w
-        .try_for_each(|event| {
-            handle_event(event, config, status, metrics);
-            futures::future::ready(Ok(()))
-        })
-        .await;
+    let mut stream = watcher::watcher(api.clone(), watcher::Config::default().fields(&field_selector)).boxed();
+    let mut listed = false;
+    let result = loop {
+        match stream.try_next().await {
+            Ok(Some(event)) => {
+                if handle_event(event, &mut listed, config, status, metrics) {
+                    metrics
+                        .watch_reconnects_total
+                        .with_label_values(&["write_failed"])
+                        .inc();
+                    return;
+                }
+            },
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
 
     record_stream_outcome(&result, status, metrics);
 }
@@ -247,29 +258,37 @@ fn record_stream_outcome(result: &Result<(), watcher::Error>, status: &SharedSta
 // Event handling
 // ---------------------------------------------------------------------------
 
-/// Handle a single watcher event.
-fn handle_event(event: Event<ConfigMap>, config: &WatcherConfig, status: &SharedStatus, metrics: &Arc<Metrics>) {
+/// Return true when delivery needs a fresh list after backoff. Relisting
+/// retries a failed write against the latest source, including any withdrawal.
+fn handle_event(
+    event: Event<ConfigMap>,
+    listed: &mut bool,
+    config: &WatcherConfig,
+    status: &SharedStatus,
+    metrics: &Arc<Metrics>,
+) -> bool {
     match event {
         Event::Apply(cm) | Event::InitApply(cm) => {
-            if !matches!(
-                process_configmap(&cm, config, status, metrics),
-                ProcessOutcome::Rejected
-            ) {
-                status.clear_degraded();
-                metrics.degraded.set(0);
+            *listed = true;
+            match process_configmap(&cm, config, status, metrics) {
+                ProcessOutcome::Written | ProcessOutcome::Unchanged => {
+                    status.clear_degraded();
+                    metrics.degraded.set(0);
+                },
+                ProcessOutcome::Rejected => {},
+                ProcessOutcome::WriteFailed => return true,
             }
         },
-        Event::Delete(cm) => {
-            let name = cm.metadata.name.as_deref().unwrap_or("<unknown>");
-            tracing::warn!(config_map = %name, "overlay_source_deleted: retaining last-known-good");
+        Event::Init => *listed = false,
+        Event::InitDone if *listed => {},
+        Event::Delete(_) | Event::InitDone => {
+            tracing::warn!(config_map = %config.config_map_name, "overlay_source_deleted: retaining last-known-good");
             status.mark_degraded("deleted");
             metrics.degraded.set(1);
             metrics.events_total.with_label_values(&["deleted", "deleted"]).inc();
         },
-        Event::Init | Event::InitDone => {
-            tracing::debug!("watch init event");
-        },
     }
+    false
 }
 
 /// Process a `ConfigMap`: extract, validate, and write the overlay.
@@ -307,7 +326,7 @@ fn process_configmap(
             if handle_validated(validated, config, status, metrics) {
                 ProcessOutcome::Written
             } else {
-                ProcessOutcome::Rejected
+                ProcessOutcome::WriteFailed
             }
         },
         Err(e) => {
@@ -784,7 +803,7 @@ mod tests {
         metrics.degraded.set(1);
 
         let event = Event::Apply(cm);
-        handle_event(event, &config, &status, &metrics);
+        assert!(!handle_event(event, &mut false, &config, &status, &metrics));
 
         assert!(status.is_ready(), "status must be ready after unchanged apply");
         assert_eq!(metrics.degraded.get(), 0, "degraded must clear on valid event");
@@ -814,7 +833,13 @@ mod tests {
             data: Some(bad_data),
             ..Default::default()
         };
-        handle_event(Event::Apply(bad_cm), &config, &status, &metrics);
+        assert!(!handle_event(
+            Event::Apply(bad_cm),
+            &mut false,
+            &config,
+            &status,
+            &metrics
+        ));
 
         assert!(status.is_ready(), "still ready from earlier valid write");
         assert_eq!(metrics.degraded.get(), 1, "degraded must be set for malformed event");
@@ -839,11 +864,88 @@ mod tests {
         let written_rev = status.written_revision();
         assert!(written_rev.is_some());
 
-        handle_event(Event::Delete(cm), &config, &status, &metrics);
+        assert!(!handle_event(Event::Delete(cm), &mut false, &config, &status, &metrics));
 
         assert_eq!(status.written_revision(), written_rev);
         assert!(out.exists(), "file must be retained after delete");
         assert_eq!(metrics.degraded.get(), 1);
+    }
+
+    #[test]
+    fn empty_relist_keeps_the_file_and_reports_absence_until_recreation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path().join("overlay.json"));
+        let json = valid_envelope_json(&config.expected_scope);
+        let source = ConfigMap {
+            data: Some(BTreeMap::from([(config.data_key.clone(), json.clone())])),
+            ..Default::default()
+        };
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let mut listed = false;
+        let mut send = |event| assert!(!handle_event(event, &mut listed, &config, &status, &metrics));
+
+        send(Event::Init);
+        send(Event::InitApply(source.clone()));
+        send(Event::InitDone);
+        let revision = status.written_revision();
+        assert!(revision.is_some());
+        assert_eq!(metrics.degraded.get(), 0);
+        send(Event::Init);
+        assert_eq!(metrics.degraded.get(), 0);
+        send(Event::InitDone);
+        assert_eq!(metrics.degraded.get(), 1);
+        assert!(status.is_ready());
+        assert_eq!(status.written_revision(), revision);
+        assert_eq!(std::fs::read_to_string(&config.output_path).unwrap(), json);
+        send(Event::Apply(source));
+        assert_eq!(metrics.degraded.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn watch_relists_after_storage_recovers_without_source_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("volume");
+        let config = test_config(parent.join("overlay.json"));
+        let json = valid_empty_envelope_json(&config.expected_scope);
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let response = serde_json::json!({
+            "apiVersion": "v1", "kind": "ConfigMapList", "metadata": {"resourceVersion": "3"},
+            "items": [{"metadata":{"name":"cm","namespace":"ns","resourceVersion":"3"},
+                       "data":{"routing-overlay.json":json}}]
+        })
+        .to_string();
+        let watching = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&watching);
+        let calls = AtomicUsize::new(0);
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let watch = request.uri().query().is_some_and(|query| query.contains("watch=true"));
+            if watch {
+                notify.notify_one();
+            } else if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::create_dir(&parent).unwrap();
+            }
+            let bytes = response.clone().into_bytes();
+            async move {
+                if watch {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(bytes)))
+            }
+        });
+        let client = Client::new(service, "ns");
+        let ready = tokio::time::timeout(Duration::from_secs(10), watching.notified());
+        let resumed = tokio::select! {
+            () = run_watch_loop(&client, &config, &status, &metrics) => false,
+            result = ready => result.is_ok(),
+        };
+        assert!(resumed, "watch did not resume after a fresh list");
+        assert_eq!(metrics.file_writes_total.with_label_values(&["failure"]).get(), 1);
+        assert_eq!(metrics.degraded.get(), 0);
+        assert_eq!(std::fs::read_to_string(&config.output_path).unwrap(), json);
     }
 
     // -- backoff jitter --------------------------------------------------------
