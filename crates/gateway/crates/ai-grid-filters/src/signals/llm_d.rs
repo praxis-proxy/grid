@@ -216,8 +216,9 @@ impl Mapped<'_> {
         };
         let worst_alias = |metrics: &[&str]| {
             self.store
-                .window_worst_of_aliases(key, [metrics], now_ms, window_ms, LOWER_IS_BETTER, |[value]| value)
-                .and_then(as_count)
+                .window_worst_of_aliases(key, [metrics], now_ms, window_ms, LOWER_IS_BETTER, |[value]| {
+                    value.and_then(as_count)
+                })
         };
         let backlog = |queued: Option<f64>, held: Option<f64>| {
             queued.is_some_and(|queued| queued >= queue_full) || held.is_some_and(|held| held >= 1.0)
@@ -512,6 +513,25 @@ mod tests {
         observe(ENDPOINT_METRICS[1], 0, 4000);
         observe(ENDPOINT_METRICS[0], 4, 5000);
         assert_eq!(read(5000).units, Some(4.0), "modern alias takes over again");
+    }
+
+    #[test]
+    fn an_out_of_range_alias_sample_does_not_erase_a_valid_queue_peak() {
+        let store = LoadStore::new(Duration::from_secs(60));
+        let labels = r#"{grid_site="a",grid_provider="pool-a"}"#;
+        for (queue, per_unit, value, time) in [
+            (QUEUE_METRICS[0], PER_UNIT_QUEUE_METRICS[0], 7.0, 1_000),
+            (QUEUE_METRICS[1], PER_UNIT_QUEUE_METRICS[1], MAX_COUNT + 1.0, 2_000),
+        ] {
+            let body = format!("{queue}{labels} {value} {time}\n{per_unit}{labels} {value} {time}");
+            store.ingest_at(&body, time, time, "a");
+        }
+        let both = store.read("a", "pool-a", over(2_000, 2_000, 1.0));
+        assert_eq!(both.queued, Some(7.0));
+        assert_eq!(both.deepest_queue, Some(7.0));
+        let only_invalid = store.read("a", "pool-a", over(2_000, 0, 1.0));
+        assert_eq!(only_invalid.queued, None);
+        assert_eq!(only_invalid.deepest_queue, None);
     }
 
     #[test]
