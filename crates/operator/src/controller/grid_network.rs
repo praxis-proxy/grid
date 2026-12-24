@@ -2228,6 +2228,9 @@ async fn reconcile_deleting_grid_network(
         patch_withdrawal_finalizer(network, &ctx.client, false).await?;
         return Ok(Action::await_change());
     };
+    if ctx.membership_hold().is_some() && ctx.swim().is_none() {
+        return Ok(Action::requeue(WITHDRAWAL_RETRY_REQUEUE));
+    }
     let Some(swim) = ctx.swim() else {
         tracing::info!(network = name, "SWIM is disabled; removing withdrawal finalizer");
         patch_withdrawal_finalizer(network, &ctx.client, false).await?;
@@ -3153,14 +3156,7 @@ async fn announce_crd_seeds(
         );
     }
 
-    if seeds.is_empty() {
-        last_seeds
-            .lock()
-            .unwrap_or_else(|e| {
-                tracing::warn!("last_seeds lock poisoned, recovering");
-                e.into_inner()
-            })
-            .insert(name.to_owned(), seeds);
+    if seeds.is_empty() && prev.is_empty() {
         return;
     }
 
@@ -3169,7 +3165,7 @@ async fn announce_crd_seeds(
         seeds = seeds.len(),
         "announcing CRD seeds to SWIM runtime"
     );
-    if let Err(e) = swim.announce_seeds(seeds.clone()) {
+    if let Err(e) = swim.replace_seeds(seeds.clone()) {
         // Channel-full or closed: log and continue. Seeds will be re-queued on
         // the next reconcile cycle (REQUEUE_INTERVAL = 300 s by default).
         tracing::warn!(network = name, error = %e, "failed to queue CRD seeds for SWIM announcement; will retry on next reconcile");
@@ -10877,7 +10873,7 @@ mod tests {
         publish_signed_site_cert(&network, &ctx.client, &swim, "grid-a", "net").await;
 
         for reconcile in ["first", "second"] {
-            let bootstrap = runtime.broadcasts.try_recv().expect(reconcile);
+            let bootstrap = runtime.next_broadcast().expect(reconcile);
             assert_eq!(
                 bootstrap.grid_id.as_deref(),
                 Some("grid-a"),
@@ -10925,6 +10921,45 @@ mod tests {
             vec![None],
             "the grid still enforces, keeping the pins it has"
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_network_waits_for_the_runtime_during_startup() -> Result<(), OperatorError> {
+        let mut network = network_with_endpoint_transport("plaintext", None);
+        network.metadata.finalizers = Some(vec![GRID_NETWORK_WITHDRAWAL_FINALIZER.to_owned()]);
+        let client = crate::resources::test_doubles::mock_kube_client_with_grid_networks(HashMap::from([(
+            "glb-demo",
+            network.clone(),
+        )]));
+        let ctx = OperatorCtx::new(client, None, SignalMode::default()).hold_membership();
+        let pending = reconcile_deleting_grid_network(&network, &ctx, "glb-demo").await;
+        assert_eq!(pending?, Action::requeue(WITHDRAWAL_RETRY_REQUEUE));
+        let (swim, mut runtime) = SwimHandle::detached("site-a");
+        assert!(ctx.set_swim(Arc::new(swim)));
+        let (action, withdrawn) = tokio::join!(
+            reconcile_deleting_grid_network(&network, &ctx, "glb-demo"),
+            runtime.publish_withdrawal()
+        );
+        assert_eq!(action?, Action::await_change());
+        assert_eq!(withdrawn.as_deref(), Some("id"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_crd_seed_clears_the_runtime_retry_set_once() {
+        let network = network_with_endpoint_transport("plaintext", None);
+        let (swim, mut runtime) = SwimHandle::detached("site-a");
+        let previous = std::sync::Mutex::new(HashMap::from([(
+            network.metadata.name.clone().unwrap_or_default(),
+            vec![SocketAddr::from(([192, 0, 2, 1], 7946))],
+        )]));
+        announce_crd_seeds(&network, &swim, &previous).await;
+        assert_eq!(runtime.seeds.try_recv().ok(), Some(Vec::new()));
+        announce_crd_seeds(&network, &swim, &previous).await;
+        assert!(matches!(
+            runtime.seeds.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
