@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 
 use crate::{
     metrics::{Matrix, MatrixSeries, MetricsError, Sample, SeriesPoint, Vector, Window},
+    model::LocationSource,
     queries::Query,
     registry::Site,
 };
@@ -114,6 +115,7 @@ pub fn sites() -> Vec<Site> {
             cluster_value: metro.name.to_owned(),
             lat: Some(metro.latitude),
             lng: Some(metro.longitude),
+            location_source: Some(LocationSource::Simulated),
             ..Site::default()
         })
         .collect()

@@ -12,8 +12,8 @@ export interface MapToolsProps {
 /** Top-right map toolbar: link mode, label mode, and "Fit" to re-frame the fleet. */
 export default function MapTools({ links, onLinksChange, labels, onLabelsChange, onFit }: MapToolsProps) {
   return (
-    <div role="toolbar" aria-label="Map tools" className="flex items-center gap-3 rounded-md border border-line bg-surface/95 px-2 py-1">
-      <Segmented label="Links" prefix="Links" options={LINK_MODES} value={links} onChange={onLinksChange} />
+    <div role="toolbar" aria-label="Map tools" className="flex max-sm:flex-col max-sm:items-end items-center gap-3 rounded-md border border-line bg-surface/95 px-2 py-1">
+      <Segmented label="Links" prefix="Topology" options={LINK_MODES} value={links} onChange={onLinksChange} />
       <Segmented label="Labels" prefix="Labels" options={LABEL_MODES} value={labels} onChange={onLabelsChange} />
       <button
         type="button"

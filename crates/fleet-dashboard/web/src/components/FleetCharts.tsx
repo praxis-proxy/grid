@@ -95,7 +95,7 @@ function FleetCharts({ series, range, error, onRangeChange, gpuUtilWarn }: Fleet
   const data = useMemo(() => (series ? seriesToChartData(series.points) : []), [series])
   const ticks = useMemo(() => timeTicks(data), [data])
   return (
-    <section aria-label="Fleet over time" className="flex min-h-0 flex-col">
+    <section aria-label="Fleet over time" className="flex min-h-0 min-w-0 flex-col max-md:min-h-[220px]">
       <div className="flex items-center justify-between pb-1">
         <span className="text-xs font-medium text-ink">{series ? `Fleet over time · step ${series.step} s` : 'Fleet over time'}</span>
         <Segmented label="Time range" options={RANGES} value={range} onChange={onRangeChange} size="md" />

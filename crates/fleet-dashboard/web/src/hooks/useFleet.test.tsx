@@ -25,7 +25,7 @@ describe('useFleet', () => {
     expect(result.current.snapshot).toBeNull()
     await waitFor(() => expect(result.current.snapshot?.generatedAt).toBe(snap.generatedAt))
     expect(FakeEventSource.instances).toHaveLength(1)
-    expect(FakeEventSource.instances[0].url).toBe('/api/v1/stream')
+    expect(FakeEventSource.instances[0].url).toBe('/api/v1/stream?freshness=true')
     act(() => FakeEventSource.instances[0].emitOpen())
     expect(result.current.status).toBe('live')
     expect(result.current.lastUpdate).not.toBeNull()

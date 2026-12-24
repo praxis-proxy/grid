@@ -5,7 +5,7 @@ import RosterRail from './RosterRail'
 
 const ohio = makeSite({ name: 'ohio', displayName: 'Ohio', region: 'us-east-2', health: 'green', gpus: { total: 64, utilPct: 67 } })
 const london = makeSite({ name: 'london', displayName: 'London', region: 'eu-west-2', health: 'yellow', reasons: ['GPU utilization 91% >= 90%'], gpus: { total: 16, utilPct: 91 } })
-const lima = makeSite({ name: 'lima', displayName: 'Lima', region: 'sa-east-1', health: 'red', reasons: ['metrics unreachable'], gpus: { total: 4, utilPct: null }, lastSeen: '2026-09-06T11:59:15Z' })
+const lima = makeSite({ name: 'lima', displayName: 'Lima', region: 'sa-east-1', health: 'red', metricsReachable: false, reasons: ['metrics unreachable'], gpus: { total: 4, utilPct: null }, lastSeen: '2026-09-06T11:59:15Z' })
 const lab = makeSite({ name: 'aigrid-lab', displayName: 'Lab rack', region: 'unknown-lab', dc: 'onprem', placed: false, lat: null, lng: null, gpus: { total: 2, utilPct: 20 }, models: [{ name: 'mistral-7b', running: 1 }] })
 const sites = [ohio, london, lima, lab]
 
@@ -58,7 +58,7 @@ describe('RosterRail', () => {
     expect(optionNames()).toEqual(['Lima', 'London', 'Ohio', 'Lab rack'])
     const limaRow = screen.getByRole('option', { name: /Lima/ })
     expect(limaRow).toHaveTextContent('4 GPU')
-    expect(limaRow).toHaveTextContent('unreachable · last seen 45s ago')
+    expect(limaRow).toHaveTextContent('metrics unreachable · last responding poll 45s ago')
     expect(within(limaRow).getByRole('img', { name: 'Down' })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: /London/ })).toHaveTextContent('GPU utilization 91% >= 90%')
     expect(screen.getByRole('option', { name: /Ohio/ })).toHaveTextContent('67%')
@@ -147,6 +147,7 @@ describe('RosterRail', () => {
   it('shows No sites match only when a filter emptied a non-empty roster', () => {
     renderRail({ sites: [] })
     expect(screen.queryByText('No sites match')).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('No sites are registered in the hub inventory.')
   })
 
   it('shows dashes in the footer counts before the first snapshot arrives', () => {

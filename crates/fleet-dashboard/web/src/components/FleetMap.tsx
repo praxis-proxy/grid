@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import type { FeatureCollection } from 'geojson'
 import type { Hub, Route, Site } from '../api/types'
-import type { SelectionSource } from '../hooks/useSelectedSite'
-import { placedPoints, planFit } from '../lib/bounds'
+import { hubSelectionKey, type SelectionSource } from '../hooks/useSelectedSite'
+import { fitKey, placedPoints, planFit } from '../lib/bounds'
 import { GRATICULE_COLOR, graticuleLines } from '../lib/graticule'
 import { COAST_COLOR, LAND_COLOR } from '../lib/health'
 import type { LabelMode, LinkMode } from '../lib/mapModes'
@@ -33,10 +33,6 @@ const FIT_MAX_ZOOM = 6
 // Drawn on the basemap pane before the world loads, so land covers it and only the ocean shows the grid.
 const GRATICULE_STYLE: L.PolylineOptions = { color: GRATICULE_COLOR, weight: 1, opacity: 1, interactive: false, pane: BASEMAP_PANE }
 
-function fitKey(sites: Site[], hub: Hub | null): string {
-  return [...sites.map((s) => s.name), hub?.name ?? ''].sort().join('|')
-}
-
 /** Frame every placed site and the hub. No-op when nothing is placed. */
 function fitView(map: L.Map, sites: Site[], hub: Hub | null): void {
   const plan = planFit(placedPoints(sites, hub))
@@ -47,11 +43,13 @@ function fitView(map: L.Map, sites: Site[], hub: Hub | null): void {
   }
 }
 
-export default function FleetMap({ sites, hub, routes, selected, selectedSource, onSelect }: FleetMapProps) {
+export default function FleetMap({ sites, hub: configuredHub, routes, selected, selectedSource, onSelect }: FleetMapProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [map, setMap] = useState<L.Map | null>(null)
-  const [links, setLinks] = useState<LinkMode>('all')
+  const [links, setLinks] = useState<LinkMode>('none')
+  const hub = links === 'none' ? null : configuredHub
   const [labels, setLabels] = useState<LabelMode>('unhealthy')
+  const topology = links === 'none' ? undefined : routes.length > 0 ? 'Configured links' : 'Inferred hub-to-site links'
   const fitKeyRef = useRef('')
   const handledRef = useRef<string | null>(null)
 
@@ -60,7 +58,7 @@ export default function FleetMap({ sites, hub, routes, selected, selectedSource,
     const el = containerRef.current
     if (!el) return
     // No tile layer means nothing to attribute; the vector world is bundled (Natural Earth, public domain).
-    const created = L.map(el, { zoomControl: false, attributionControl: false, minZoom: 2, maxZoom: 12, worldCopyJump: true })
+    const created = L.map(el, { zoomControl: false, attributionControl: false, minZoom: 1, maxZoom: 12, worldCopyJump: true })
     // The base world map is a vector layer; give it a pane below the default
     // overlayPane (z-index 400) so hub->spoke lines drawn there render above the
     // country fills instead of being hidden by them. Markers sit higher still.
@@ -145,14 +143,17 @@ export default function FleetMap({ sites, hub, routes, selected, selectedSource,
   return (
     <div className="relative h-full w-full bg-bg">
       <div ref={containerRef} className="h-full w-full bg-bg" role="region" aria-label="Fleet map" />
-      <LinkLayer map={map} sites={sites} hub={hub} routes={routes} mode={links} selected={selected} />
+      <LinkLayer map={map} sites={sites} hub={hub} routes={routes} mode={links} selected={hub && selected === hubSelectionKey(hub.name) ? hub.name : selected} />
       <NodeLayer map={map} sites={sites} hub={hub} selected={selected} onSelect={onSelect} labels={labels} />
       {/* Overlays sit above Leaflet's controls (z-index 1000). */}
       <div className="absolute top-3 right-3 z-[1001]">
         <MapTools links={links} onLinksChange={setLinks} labels={labels} onLabelsChange={setLabels} onFit={fit} />
       </div>
-      <div className="absolute bottom-3 left-3 z-[1001]">
-        <MapLegend />
+      <div className="absolute bottom-3 left-3 z-[1001] hidden sm:block">
+        <MapLegend topology={topology} />
+      </div>
+      <div className="absolute bottom-3 left-3 z-[1001] sm:hidden">
+        <MapLegend compact topology={topology} />
       </div>
     </div>
   )

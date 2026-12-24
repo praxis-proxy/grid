@@ -36,6 +36,8 @@ pub struct Options {
     pub queries: QuerySet,
     /// When a site turns yellow or red.
     pub thresholds: Thresholds,
+    /// Maximum age of samples used to derive site health.
+    pub sample_stale_after_seconds: u64,
     /// The hub glyph, when configured.
     pub hub: Option<Hub>,
     /// How often every site is polled.
@@ -73,6 +75,8 @@ pub struct Collector {
     pub(super) queries: QuerySet,
     /// When a site turns yellow or red.
     thresholds: Thresholds,
+    /// Maximum age of samples used to derive site health.
+    sample_stale_after_seconds: u64,
     /// The hub glyph, when configured.
     hub: Option<Hub>,
     /// How often every site is polled.
@@ -98,6 +102,7 @@ impl Collector {
             source,
             queries,
             thresholds,
+            sample_stale_after_seconds,
             hub,
             interval,
             site_timeout,
@@ -110,6 +115,7 @@ impl Collector {
             source,
             queries,
             thresholds,
+            sample_stale_after_seconds,
             hub,
             interval,
             site_timeout,
@@ -151,7 +157,7 @@ impl Collector {
         let poller = SitePoller {
             source: &self.source,
             queries: &self.queries,
-            timeout: self.site_timeout,
+            timeout: self.site_timeout.min(self.interval),
             metrics: &self.metrics,
         };
         let collected = join_all(sites.iter().map(|site| poller.collect(site, at))).await;
@@ -237,8 +243,17 @@ impl Collector {
     /// Records reachability, derives health, and assembles the wire view.
     fn build_site(&self, state: &mut State, site: &Site, metrics: SiteMetrics, at: OffsetDateTime) -> model::Site {
         let failures = self.record_reachability(state, site, &metrics, at);
-        let verdict = health::derive(&inputs(&metrics, failures), &self.thresholds);
-        view(site, metrics, verdict, state.last_seen.get(&site.name).copied())
+        let verdict = health::derive(
+            &inputs(&metrics, failures, at, self.sample_stale_after_seconds),
+            &self.thresholds,
+        );
+        view(
+            site,
+            self.source.source_origin(site),
+            metrics,
+            verdict,
+            state.last_seen.get(&site.name).copied(),
+        )
     }
 
     /// Updates the failure counter, last-seen time, and gauge; returns the
@@ -306,21 +321,37 @@ fn point_of(snapshot: &FleetSnapshot, name: &str) -> Option<model::Point> {
 }
 
 /// What health derivation needs from one poll.
-fn inputs(metrics: &SiteMetrics, consecutive_failures: u32) -> Inputs {
+fn inputs(metrics: &SiteMetrics, consecutive_failures: u32, at: OffsetDateTime, stale_after: u64) -> Inputs {
+    let current = |key: &str, value: Option<f64>| {
+        let Some(evidence) = metrics.metric_freshness.get(key) else {
+            // Custom queries without a timestamp contract and synthetic demo values.
+            return value;
+        };
+        let elapsed = at
+            .unix_timestamp_nanos()
+            .saturating_sub(evidence.sample_at?.unix_timestamp_nanos());
+        let age = u64::try_from(elapsed.div_euclid(1_000_000_000)).ok()?;
+        value.filter(|_| !evidence.query_failed && age <= stale_after)
+    };
     Inputs {
         reachable: metrics.reachable,
         consecutive_failures,
-        ready_endpoints: metrics.ready_endpoints,
-        gpu_util: metrics.gpu_util,
-        queue_depth: metrics.queue_depth,
-        replicas_down: metrics.replicas_down,
-        p50_latency_ms: metrics.p50_latency_ms,
-        missing: metrics.missing.clone(),
+        ready_endpoints: current("readyEndpoints", metrics.ready_endpoints),
+        gpu_util: current("gpuUtil", metrics.gpu_util),
+        queue_depth: current("queueDepth", metrics.queue_depth),
+        replicas_down: current("replicasDown", metrics.replicas_down),
+        p50_latency_ms: current("p50LatencyMs", metrics.p50_latency_ms),
     }
 }
 
 /// The wire view of one site.
-fn view(site: &Site, metrics: SiteMetrics, verdict: Verdict, last_seen: Option<OffsetDateTime>) -> model::Site {
+fn view(
+    site: &Site,
+    metrics_source: String,
+    metrics: SiteMetrics,
+    verdict: Verdict,
+    last_seen: Option<OffsetDateTime>,
+) -> model::Site {
     model::Site {
         name: site.name.clone(),
         display_name: site.display_name.clone(),
@@ -329,19 +360,28 @@ fn view(site: &Site, metrics: SiteMetrics, verdict: Verdict, last_seen: Option<O
         lat: site.lat,
         lng: site.lng,
         placed: site.lat.is_some() && site.lng.is_some(),
+        location_source: site.location_source,
         address: site.address.clone(),
+        metrics_source,
+        metrics_reachable: metrics.reachable,
+        ready_endpoints: metrics.ready_endpoints,
+        missing_metrics: metrics.missing_metrics,
+        failed_queries: metrics.failed_queries,
+        metric_freshness: metrics.metric_freshness,
         health: verdict.health,
         reasons: verdict.reasons,
         gpus: model::Gpus {
-            total: metrics.gpu_total.unwrap_or_default(),
+            total: metrics.gpu_total,
             util_pct: metrics.gpu_util,
         },
         models: metrics.models,
+        models_reported: metrics.models_reported,
         rps: metrics.rps,
         p50_latency_ms: metrics.p50_latency_ms,
         tokens_per_sec: metrics.tokens_per_sec,
         queue_depth: metrics.queue_depth,
         tenants: metrics.tenants,
+        tenants_reported: metrics.tenants_reported,
         last_seen,
         last_error: metrics.err,
     }
@@ -352,32 +392,51 @@ fn view(site: &Site, metrics: SiteMetrics, verdict: Verdict, last_seen: Option<O
 /// and not the mean.
 fn summarize(sites: &[model::Site]) -> Summary {
     let mut summary = Summary::default();
-    let (mut weighted, mut weighted_gpus) = (0.0_f64, 0.0_f64);
     let mut models = BTreeSet::new();
     let mut tenants = BTreeSet::new();
     for site in sites {
-        summary.gpu_total += site.gpus.total;
-        if let Some(util) = site.gpus.util_pct {
-            weighted += util * site.gpus.total;
-            weighted_gpus += site.gpus.total;
-        }
-        summary.tokens_per_sec += site.tokens_per_sec.unwrap_or_default();
-        summary.rps += site.rps.unwrap_or_default();
         models.extend(site.models.iter().map(|model| model.name.as_str()));
         tenants.extend(site.tenants.iter().map(|tenant| tenant.name.as_str()));
         count_health(&mut summary, site.health);
     }
-    if weighted_gpus > 0.0 {
-        summary.gpu_util_pct = weighted / weighted_gpus;
+    summary.gpu_total = complete_sum(sites, |site| site.gpus.total);
+    summary.tokens_per_sec = complete_sum(sites, |site| site.tokens_per_sec);
+    summary.rps = complete_sum(sites, |site| site.rps);
+    if sites
+        .iter()
+        .all(|site| site.gpus.total.is_some() && (site.gpus.total == Some(0.0) || site.gpus.util_pct.is_some()))
+    {
+        let (weighted, weighted_gpus) = sites.iter().fold((0.0, 0.0), |(sum, total), site| {
+            let gpus = site.gpus.total.unwrap_or_default();
+            let util = site.gpus.util_pct.unwrap_or_default();
+            (sum + util * gpus, total + gpus)
+        });
+        if weighted_gpus > 0.0 {
+            summary.gpu_util_pct = Some(weighted / weighted_gpus);
+        }
     }
-    summary.active_models = models.len();
-    summary.active_tenants = tenants.len();
+    if sites.iter().all(|site| site.models_reported) {
+        summary.active_models = Some(models.len());
+    }
+    if sites.iter().all(|site| site.tenants_reported) {
+        summary.active_tenants = Some(tenants.len());
+    }
     summary
+}
+
+/// Sums a metric only when every registered site has reported it.
+fn complete_sum(sites: &[model::Site], value: impl Fn(&model::Site) -> Option<f64>) -> Option<f64> {
+    sites
+        .iter()
+        .map(value)
+        .collect::<Option<Vec<_>>>()
+        .map(|values| values.into_iter().sum())
 }
 
 /// Adds one site to its health bucket.
 fn count_health(summary: &mut Summary, health: Health) {
     match health {
+        Health::Unknown => summary.sites_unknown = summary.sites_unknown.saturating_add(1),
         Health::Green => summary.sites_green = summary.sites_green.saturating_add(1),
         Health::Yellow => summary.sites_yellow = summary.sites_yellow.saturating_add(1),
         Health::Red => summary.sites_red = summary.sites_red.saturating_add(1),
@@ -423,7 +482,14 @@ mod tests {
         let shape = (ohio.name.as_str(), ohio.health, ohio.display_name.as_str(), ohio.placed);
         assert_eq!(shape, ("spoke1", Health::Green, "Ohio", true), "{ohio:?}");
         assert!(ohio.last_seen.is_some(), "a reachable site records lastSeen");
-        assert_eq!(ohio.gpus.total, 2.0, "gpuTotal is copied");
+        assert_eq!(ohio.gpus.total, Some(2.0), "gpuTotal is copied");
+        assert!(ohio.metrics_reachable, "the metrics source answered this poll");
+        assert_eq!(ohio.ready_endpoints, Some(2.0), "ready endpoint count is exposed");
+        assert!(
+            ohio.metrics_source.starts_with("http://127.0.0.1:"),
+            "{}",
+            ohio.metrics_source
+        );
         let oregon = &snapshot.sites[1];
         assert_eq!(
             (oregon.health, oregon.reasons[0].as_str()),
@@ -432,25 +498,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_readiness_is_counted_as_unknown_not_degraded() {
+        let queries = QuerySet::defaults().unwrap();
+        let mut answers = healthy_answers();
+        answers.insert("readyEndpoints", (200, EMPTY.to_owned()));
+        let base = fake_for(&queries, &answers).serve().await;
+        let site = spoke("spoke1", "Ohio", "us-east-2", &base);
+        let (collector, _sites) = fleet(vec![site], queries, INTERVAL, TIMEOUT);
+        let snapshot = collector.poll().await;
+
+        assert_eq!(snapshot.sites[0].health, Health::Unknown, "{:?}", snapshot.sites[0]);
+        assert_eq!(snapshot.sites[0].reasons, ["No inference telemetry"]);
+        assert_eq!(snapshot.summary.sites_unknown, 1);
+        assert_eq!(snapshot.summary.sites_yellow, 0);
+    }
+
+    #[tokio::test]
     async fn the_summary_totals_and_weights_gpu_utilization_by_gpu_count() {
         let (collector, _sites) = two_site_fleet(INTERVAL).await;
         let summary = collector.poll().await.summary.clone();
         assert_eq!(
             (summary.gpu_total, summary.tokens_per_sec, summary.active_models),
-            (6.0, 2930.0, 2),
+            (Some(6.0), Some(2930.0), Some(2)),
             "{summary:?}"
         );
         assert_eq!(
-            (summary.sites_green, summary.sites_yellow, summary.sites_red),
-            (1, 1, 0),
+            (
+                summary.sites_green,
+                summary.sites_unknown,
+                summary.sites_yellow,
+                summary.sites_red,
+            ),
+            (1, 0, 1, 0),
             "{summary:?}"
         );
-        let mean = summary.gpu_util_pct;
+        let mean = summary.gpu_util_pct.unwrap_or_default();
         assert!((77.1..77.2).contains(&mean), "(41.5*2 + 95*4) / 6 = 77.17, got {mean}");
     }
 
     #[tokio::test]
-    async fn the_summary_excludes_sites_without_utilization_from_the_mean() {
+    async fn fleet_utilization_is_unknown_when_one_site_has_no_series() {
         let no_fallback = BTreeMap::from([("gpuUtilFallback".to_owned(), String::new())]);
         let queries = QuerySet::defaults().unwrap().with(&no_fallback);
         let mut answers = healthy_answers();
@@ -473,14 +560,11 @@ mod tests {
         let summary = &snapshot.summary;
         assert_eq!(
             (summary.gpu_total, summary.gpu_util_pct),
-            (6.0, 41.5),
-            "GPUs without a reading count toward the total only"
+            (Some(6.0), None),
+            "the fleet mean is withheld when a site's utilization is missing"
         );
         let oregon = &snapshot.sites[1];
-        assert_eq!(
-            (oregon.health, oregon.reasons[0].as_str()),
-            (Health::Yellow, "no data for gpuUtil")
-        );
+        assert_eq!((oregon.health, oregon.reasons.len()), (Health::Green, 0));
     }
 
     #[tokio::test]
@@ -610,6 +694,88 @@ mod tests {
         }
         let points = collector.site_detail("spoke1").unwrap().series.points.len();
         assert_eq!(points, 80, "history keeps the last 80 polls");
+    }
+
+    #[tokio::test]
+    async fn gpu_fallback_and_a_healthy_sibling_survive_slow_freshness_queries() {
+        let queries = QuerySet::defaults().unwrap();
+        let mut answers = healthy_answers();
+        answers.insert("gpuUtil", (200, EMPTY.to_owned()));
+        answers.insert("gpuUtilFallback", (200, one(63.0)));
+        let delayed = fake_for(&queries, &answers)
+            .delay(queries.query("gpuUtil").paired_promql().unwrap())
+            .delay(queries.query("gpuUtilFallback").paired_promql().unwrap())
+            .serve()
+            .await;
+        let healthy = fake_for(&queries, &healthy_answers()).serve().await;
+        let sites = vec![
+            spoke("spoke1", "Ohio", "", &delayed),
+            spoke("spoke2", "Oregon", "", &healthy),
+        ];
+        let (collector, _registry) = fleet(sites, queries, Duration::from_secs(1), TIMEOUT);
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), collector.poll())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.sites[0].gpus.util_pct, Some(63.0));
+        assert!(snapshot.sites[0].metric_freshness["gpuUtil"].query_failed);
+        assert_eq!(snapshot.sites[1].gpus.util_pct, Some(41.5));
+        assert!(snapshot.sites[1].metric_freshness["gpuUtil"].sample_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn retained_readiness_and_queue_values_age_out_of_health_and_recover() {
+        let (collector, sites) = two_site_fleet(INTERVAL).await;
+        let site = &sites.borrow().as_ref()[0].clone();
+        let start = time::OffsetDateTime::UNIX_EPOCH;
+        let mut metrics = crate::collector::SiteMetrics {
+            reachable: true,
+            ready_endpoints: Some(0.0),
+            queue_depth: Some(75.0),
+            ..Default::default()
+        };
+        for key in ["readyEndpoints", "queueDepth"] {
+            metrics.metric_freshness.insert(
+                key.to_owned(),
+                crate::model::MetricFreshness {
+                    sample_at: Some(start),
+                    query_failed: false,
+                },
+            );
+        }
+        let publish = |observation, age| {
+            collector.publish(
+                std::slice::from_ref(site),
+                vec![observation],
+                start.saturating_add(time::Duration::seconds(age)),
+            )
+        };
+        let boundary = publish(metrics.clone(), 45);
+        assert_eq!(boundary.sites[0].health, Health::Red);
+        assert!(
+            boundary.sites[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("queue depth"))
+        );
+        let stale = publish(metrics.clone(), 46);
+        assert_eq!(stale.sites[0].health, Health::Unknown);
+        assert_eq!(stale.sites[0].ready_endpoints, Some(0.0));
+        assert_eq!(stale.sites[0].queue_depth, Some(75.0));
+        metrics
+            .metric_freshness
+            .values_mut()
+            .for_each(|entry| entry.sample_at = Some(stale.generated_at));
+        metrics.p50_latency_ms = Some(9_000.0);
+        metrics
+            .metric_freshness
+            .insert("p50LatencyMs".to_owned(), crate::model::MetricFreshness::default());
+        assert!(
+            super::inputs(&metrics, 0, stale.generated_at, 45)
+                .p50_latency_ms
+                .is_none()
+        );
+        metrics.ready_endpoints = Some(1.0);
+        assert_eq!(publish(metrics, 47).sites[0].health, Health::Yellow);
     }
 
     #[tokio::test]

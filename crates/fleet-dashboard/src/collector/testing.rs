@@ -18,9 +18,9 @@ use crate::{
     geocode,
     metrics::{
         PerSiteSource, Source,
-        testing::{TOKEN, install_provider, secrets},
+        testing::{SAMPLE_TIME, TOKEN, install_provider, secrets},
     },
-    model::Hub,
+    model::{Hub, LocationSource},
     queries::{QuerySet, Thresholds},
     registry::{Site, SiteList},
 };
@@ -51,6 +51,7 @@ pub(crate) fn spoke(name: &str, display: &str, region: &str, base: &str) -> Site
         cluster_value: name.to_owned(),
         lat: placed.map(|at| at.latitude),
         lng: placed.map(|at| at.longitude),
+        location_source: placed.map(|_| LocationSource::RegionEstimate),
         ..Site::default()
     }
 }
@@ -60,7 +61,7 @@ pub(crate) fn ticking_clock() -> Clock {
     let ticks = AtomicI64::new(0);
     Arc::new(move || {
         let tick = ticks.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        OffsetDateTime::from_unix_timestamp(1_788_696_000_i64.saturating_add(tick.saturating_mul(15))).unwrap()
+        OffsetDateTime::from_unix_timestamp(i64::from(SAMPLE_TIME).saturating_add(tick.saturating_mul(15))).unwrap()
     })
 }
 
@@ -79,12 +80,14 @@ pub(crate) fn fleet(
         region: "us-east-1".to_owned(),
         lat: Some(38.95),
         lng: Some(-77.45),
+        location_source: Some(LocationSource::ExplicitCoordinates),
     };
     let collector = Collector::new(Options {
         sites: receiver,
         source: Source::PerSite(PerSiteSource::new(secrets(&SECRETS), site_timeout)),
         queries,
         thresholds: Thresholds::default(),
+        sample_stale_after_seconds: 45,
         hub: Some(hub),
         interval,
         site_timeout,

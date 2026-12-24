@@ -16,7 +16,7 @@ use prometheus::{Encoder as _, TextEncoder};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::{Assets, assets, sse};
+use super::{Assets, assets, representation::Representation, sse};
 use crate::{collector::Collector, model::Config};
 
 /// What every handler can reach.
@@ -75,17 +75,20 @@ async fn config_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
 }
 
 /// The latest snapshot, or 503 until the first poll completes.
-async fn fleet(State(state): State<AppState>) -> Response {
+async fn fleet(State(state): State<AppState>, Query(view): Query<Representation>) -> Response {
     match state.collector.snapshot() {
-        Some(snapshot) => json(StatusCode::OK, &*snapshot),
+        Some(snapshot) => json(StatusCode::OK, &*view.fleet(&snapshot)),
         None => error(StatusCode::SERVICE_UNAVAILABLE, "first poll not complete"),
     }
 }
 
 /// One site with its sparkline.
-async fn site(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+async fn site(State(state): State<AppState>, Path(name): Path<String>, Query(view): Query<Representation>) -> Response {
     match state.collector.site_detail(&name) {
-        Some(detail) => json(StatusCode::OK, &detail),
+        Some(mut detail) => {
+            view.site(&mut detail.site);
+            json(StatusCode::OK, &detail)
+        },
         None => error(StatusCode::NOT_FOUND, "site not found"),
     }
 }

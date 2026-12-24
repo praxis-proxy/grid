@@ -2,6 +2,7 @@
 //! embedded SPA.
 
 mod assets;
+mod representation;
 mod routes;
 mod sse;
 #[cfg(test)]

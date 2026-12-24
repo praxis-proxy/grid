@@ -12,6 +12,7 @@ const summary: FleetSummary = {
   activeModels: 7,
   activeTenants: 12,
   sitesGreen: 5,
+  sitesUnknown: 2,
   sitesYellow: 1,
   sitesRed: 1,
 }
@@ -27,6 +28,7 @@ describe('SummaryTiles', () => {
     render(<SummaryTiles summary={summary} sites={sites} hourly={makeSeries('1h')} />)
     expect(tile('GPUs').getByText('1.9k')).toBeInTheDocument()
     expect(screen.getByRole('group', { name: 'GPUs' })).toHaveTextContent('5')
+    expect(screen.getByRole('group', { name: 'GPUs' })).toHaveTextContent('2')
     expect(screen.getByRole('group', { name: 'GPUs' })).toHaveTextContent('1')
     expect(tile('Utilization').getByText('67%')).toBeInTheDocument()
     expect(tile('Utilization').getByText('+6 pts')).toBeInTheDocument()
@@ -58,5 +60,39 @@ describe('SummaryTiles', () => {
     expect(screen.getByRole('list', { name: 'Loading fleet summary' })).toHaveAttribute('aria-busy', 'true')
     expect(screen.getAllByRole('listitem')).toHaveLength(8)
     expect(screen.queryAllByRole('group')).toHaveLength(0)
+  })
+
+  it('names missing site data and disabled metrics separately', () => {
+    const incompleteSummary: FleetSummary = {
+      gpuTotal: null,
+      gpuUtilPct: null,
+      tokensPerSec: null,
+      rps: null,
+      activeModels: null,
+      activeTenants: null,
+      sitesGreen: 0,
+      sitesUnknown: 0,
+      sitesYellow: 1,
+      sitesRed: 0,
+    }
+    const incompleteSite = makeSite({
+      gpus: { total: null, utilPct: null },
+      tokensPerSec: null,
+      rps: null,
+      p50LatencyMs: null,
+      queueDepth: null,
+      models: [],
+      modelsReported: false,
+      tenants: [],
+      tenantsReported: false,
+      missingMetrics: ['gpuTotal', 'tokensPerSec', 'rps', 'queueDepth', 'models'],
+    })
+    render(<SummaryTiles summary={incompleteSummary} sites={[incompleteSite]} hourly={null} />)
+    expect(tile('Utilization').getByText('site data missing')).toBeInTheDocument()
+    expect(tile('Tokens/s').getByText('site data missing')).toBeInTheDocument()
+    expect(tile('Requests/s').getByText('site data missing')).toBeInTheDocument()
+    expect(tile('Queue depth').getByText('site data missing')).toBeInTheDocument()
+    expect(tile('Models').getByText('site data missing')).toBeInTheDocument()
+    expect(tile('Tenants').getByText('not configured')).toBeInTheDocument()
   })
 })

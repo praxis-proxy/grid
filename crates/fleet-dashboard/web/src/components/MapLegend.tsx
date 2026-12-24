@@ -1,6 +1,6 @@
 import type { Health } from '../api/types'
-import { arcPath, gaugeRadius, hexagonPoints, ringRadius } from '../lib/glyph'
-import { GAUGE_TRACK_COLOR, HEALTH_ORDER, HUB_COLOR, healthColor, healthWord } from '../lib/health'
+import { arcPath, gaugeRadius, ringRadius } from '../lib/glyph'
+import { GAUGE_TRACK_COLOR, HEALTH_ORDER, healthColor, healthWord } from '../lib/health'
 import HealthShape from './HealthShape'
 
 const SAMPLE_GPUS = [4, 16, 64]
@@ -57,7 +57,28 @@ function Row({ children, text }: { children: React.ReactNode; text: string }) {
 }
 
 /** Always-visible key for the map glyphs (bottom left of the map). */
-export default function MapLegend() {
+export default function MapLegend({ compact = false, topology }: { compact?: boolean; topology?: string }) {
+  if (compact) {
+    return (
+      <aside aria-label="Map legend" className="w-fit max-w-[calc(100vw-5rem)] rounded-md border border-line bg-surface/95 px-2 py-1 text-[10px] leading-tight">
+        <div className="flex items-center gap-2">
+          <SampleRings />
+          <span className="text-ink-2">Size · GPUs</span>
+        </div>
+        <div className="mt-0.5 flex items-center gap-2">
+          <SampleArc />
+          <span className="text-ink-3">Arc · utilization</span>
+          <span className="flex items-center gap-0.5">
+            {HEALTHS.map((health) => (
+              <HealthShape key={health} health={health} label={healthWord(health)} />
+            ))}
+          </span>
+          <span className="text-ink-3">health</span>
+        </div>
+        {topology && <p>Inventory hub · {topology}</p>}
+      </aside>
+    )
+  }
   return (
     <aside aria-label="Map legend" className="flex flex-col gap-1.5 rounded-md border border-line bg-surface/95 px-2.5 py-2 text-xs">
       <Row text={`ring size = GPUs (${SAMPLE_GPUS.join(' · ')})`}>
@@ -73,16 +94,7 @@ export default function MapLegend() {
           ))}
         </span>
       </Row>
-      <Row text="hub">
-        <svg width={16} height={16} viewBox="0 0 16 16" aria-hidden="true">
-          <polygon points={hexagonPoints(8, 8, 7)} fill={HUB_COLOR} fillOpacity={0.35} stroke={HUB_COLOR} strokeWidth={1.5} />
-        </svg>
-      </Row>
-      <Row text="registered route hub → site">
-        <svg width={40} height={8} viewBox="0 0 40 8" aria-hidden="true">
-          <line x1={0} y1={4} x2={40} y2={4} stroke={HUB_COLOR} strokeWidth={1.5} strokeDasharray="2 6" />
-        </svg>
-      </Row>
+      {topology && <p>Hexagon · inventory hub<br />{topology}</p>}
     </aside>
   )
 }

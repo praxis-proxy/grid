@@ -13,15 +13,25 @@ export interface RosterRowProps {
   onSelect: (name: string) => void
 }
 
-const BAR_TONE: Record<Site['health'], string> = { green: 'bg-accent', yellow: 'bg-degraded', red: 'bg-down' }
-const TEXT_TONE: Record<Site['health'], string> = { green: 'text-ink-2', yellow: 'text-degraded', red: 'text-down' }
+const BAR_TONE: Record<Site['health'], string> = {
+  unknown: 'bg-unknown',
+  green: 'bg-accent',
+  yellow: 'bg-degraded',
+  red: 'bg-down',
+}
+const TEXT_TONE: Record<Site['health'], string> = {
+  unknown: 'text-ink-2',
+  green: 'text-ink-2',
+  yellow: 'text-degraded',
+  red: 'text-down',
+}
 
 function statusLine(site: Site, now: number): string | null {
-  if (site.health === 'red') {
+  if (site.metricsReachable === false) {
     const age = ageSeconds(site.lastSeen, now)
-    return `unreachable · ${age === null ? 'never seen' : `last seen ${formatAge(age)}`}`
+    return `metrics unreachable · ${age === null ? 'never responded' : `last responding poll ${formatAge(age)}`}`
   }
-  if (site.health === 'yellow') return site.reasons[0] ?? 'degraded'
+  if (site.health !== 'green') return site.reasons[0] ?? site.health
   return null
 }
 
@@ -41,7 +51,7 @@ export default function RosterRow({ site, selected, active, now, onSelect }: Ros
       <div className="flex items-center gap-2">
         <HealthShape health={site.health} size={9} />
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink">{site.displayName || site.name}</span>
-        <span className="shrink-0 tabular-nums text-ink-2">{site.gpus.total} GPU</span>
+        <span className="shrink-0 tabular-nums text-ink-2">{site.gpus.total === null ? '-- GPU' : `${site.gpus.total} GPU`}</span>
       </div>
       <div className="mt-0.5 flex items-center gap-2 pl-[17px] text-ink-2">
         <span className="truncate">{site.region}</span>

@@ -40,6 +40,16 @@ pub enum Source {
 }
 
 impl Source {
+    /// Describes the configured Prometheus origin without exposing credentials, paths, or query parameters.
+    #[must_use]
+    pub fn source_origin(&self, site: &Site) -> String {
+        match self {
+            Self::PerSite(_) => sanitized_origin(&site.metrics_url),
+            Self::Central(source) => source.client.origin(),
+            Self::Demo => "Synthetic demo data".to_owned(),
+        }
+    }
+
     /// Evaluates `query` for `site` at `at`.
     ///
     /// # Errors
@@ -64,6 +74,36 @@ impl Source {
             Self::Central(source) => source.client.query_range(&source.scoped(site, query)?, window).await,
             Self::Demo => demo::query_range(site, query, window),
         }
+    }
+}
+
+/// The origin only, excluding user info, path, query, and fragment.
+fn sanitized_origin(value: &str) -> String {
+    reqwest::Url::parse(value)
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
+        .filter(|origin| origin != "null")
+        .unwrap_or_else(|| "Prometheus endpoint not configured".to_owned())
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::sanitized_origin;
+
+    #[test]
+    fn source_labels_hide_credentials_paths_and_query_parameters() {
+        assert_eq!(
+            sanitized_origin("https://reader:secret@prom.example:9443/api/v1?token=hidden"),
+            "https://prom.example:9443"
+        );
+    }
+
+    #[test]
+    fn invalid_source_urls_are_not_echoed() {
+        assert_eq!(
+            sanitized_origin("not a url?credential=hidden"),
+            "Prometheus endpoint not configured"
+        );
     }
 }
 
@@ -297,6 +337,7 @@ mod tests {
         Query {
             key: "k".to_owned(),
             promql: promql.to_owned(),
+            sample_time_promql: String::new(),
         }
     }
 
