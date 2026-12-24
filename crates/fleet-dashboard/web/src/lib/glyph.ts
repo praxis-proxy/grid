@@ -98,7 +98,7 @@ export function escapeHtml(s: string): string {
 /** The two label lines under a glyph: name, then "N GPU · U%" or, when down, "unreachable · last seen 45s". */
 export function glyphLabel(site: GlyphSite, now: number): [string, string] {
   const name = site.displayName || site.name
-  if (!site.metricsReachable) {
+  if (site.metricsReachable === false) {
     const age = ageSeconds(site.lastSeen, now)
     return [name, age === null ? 'metrics unreachable · never responded' : `metrics unreachable · last responding poll ${formatAgeShort(age)}`]
   }
@@ -185,7 +185,7 @@ export function hubGlyph(name: string): Glyph {
     `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">` +
     `<polygon points="${hexagonPoints(c, c, HUB_RADIUS)}" fill="${HUB_COLOR}" fill-opacity="0.35" stroke="${HUB_COLOR}" stroke-width="2"/>` +
     `</svg>`
-  const label: [string, string] = [name, 'hub']
+  const label: [string, string] = [name, 'inventory hub']
   return { size, html: svg + labelMarkup(label), className: 'fleet-node fleet-node--hub fleet-node--labelled', svg, label }
 }
 

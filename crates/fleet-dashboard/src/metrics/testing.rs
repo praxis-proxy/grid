@@ -42,6 +42,8 @@ pub(crate) struct FakePrometheus {
     answers: HashMap<(String, String), (u16, String)>,
     /// Sleep before every answer, to exercise timeouts.
     hang: bool,
+    /// Individual expressions to stall while other requests keep answering.
+    delayed: std::collections::HashSet<String>,
     /// Requests received, including rejected ones.
     hits: Arc<AtomicUsize>,
 }
@@ -72,6 +74,12 @@ impl FakePrometheus {
     /// Makes every request stall far longer than any client timeout.
     pub(crate) fn hang(mut self) -> Self {
         self.hang = true;
+        self
+    }
+
+    /// Stalls just one expression to exercise partial timeout handling.
+    pub(crate) fn delay(mut self, expression: String) -> Self {
+        self.delayed.insert(expression);
         self
     }
 
@@ -125,7 +133,7 @@ async fn respond(
     Query(params): Query<HashMap<String, String>>,
 ) -> (StatusCode, String) {
     fake.hits.fetch_add(1, Ordering::Relaxed);
-    if fake.hang {
+    if fake.hang || params.get("query").is_some_and(|query| fake.delayed.contains(query)) {
         tokio::time::sleep(HANG).await;
     }
     let auth = headers.get("authorization").and_then(|value| value.to_str().ok());
@@ -249,17 +257,30 @@ pub(crate) fn fake_for(queries: &QuerySet, answers: &BTreeMap<&str, (u16, String
             let query = queries.query(key);
             let (status, body) = answers.get(key).cloned().unwrap_or_else(|| (200, EMPTY.to_owned()));
             let fake = fake.answer("/api/v1/query", &query.promql, status, &body);
-            if query.sample_time_promql.is_empty() {
-                fake
+            if let Some(expression) = query.paired_promql() {
+                let body = if status == 200 {
+                    paired(&body, f64::from(SAMPLE_TIME))
+                } else {
+                    body
+                };
+                fake.answer("/api/v1/query", &expression, status, &body)
             } else {
-                fake.answer(
-                    "/api/v1/query",
-                    &query.sample_time_promql,
-                    200,
-                    &one(f64::from(SAMPLE_TIME)),
-                )
+                fake
             }
         })
+}
+
+/// Adds a tagged timestamp series to the value vector, as the paired query does.
+pub(crate) fn paired(body: &str, seconds: f64) -> String {
+    let mut response: serde_json::Value = serde_json::from_str(body).expect("test vector");
+    response
+        .pointer_mut("/data/result")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("result vector")
+        .push(serde_json::json!({
+            "metric": {(crate::queries::TIME_LABEL): "1"}, "value": [0, seconds.to_string()]
+        }));
+    response.to_string()
 }
 
 /// A range-query answer with one unlabeled series sampled every `step`

@@ -14,10 +14,11 @@ export function metricFreshnessStatus(
   now: number,
   staleAfterSeconds: number,
 ): MetricFreshnessStatus {
-  if (!site.metricsReachable) return { state: 'error', label: 'Metrics API unreachable · no last-known value displayed' }
+  if (site.metricsReachable === false) return { state: 'error', label: 'Metrics API unreachable · no last-known value displayed' }
   if (!valuePresent && (site.failedQueries.includes(key) || (key === 'gpuUtil' && site.failedQueries.includes('gpuUtilFallback')))) {
     return { state: 'error', label: 'Query failed · no last-known value displayed' }
   }
+  if (!valuePresent && site.metricsReachable === null) return { state: 'unknown', label: 'Query status unavailable' }
   if (!valuePresent) {
     return site.missingMetrics.includes(key)
       ? { state: 'missing', label: 'No Prometheus sample' }

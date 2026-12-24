@@ -165,7 +165,7 @@ describe('hubGlyph', () => {
     const g = hubGlyph('aigrid-ds-hub')
     expect(g.html).toContain('<polygon')
     expect(g.html).toContain('stroke="#2fc4d1"')
-    expect(g.html).toContain('<span>aigrid-ds-hub</span><span>hub</span>')
+    expect(g.html).toContain('<span>aigrid-ds-hub</span><span>inventory hub</span>')
     expect(g.className).toBe('fleet-node fleet-node--hub fleet-node--labelled')
     expect(g.size).toBe(28)
   })

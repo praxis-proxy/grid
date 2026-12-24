@@ -12,18 +12,22 @@ queries:
   replicasDown: sum(kube_deployment_spec_replicas{deployment=~".*vllm.*"}) - sum(kube_deployment_status_replicas_available{deployment=~".*vllm.*"})
   tenants: ""
 # timestamp() returns the original source sample timestamp as a value.
-# Timestamp the oldest latest raw source sample among the input series. This
-# measures input freshness for aggregations and rate windows without calling
-# the expected historical rate window stale. Custom queries need a matching
-# entry or freshness stays unknown.
+# For rates, take the oldest timestamp among contributing series. Withhold it
+# if any contributor still has samples in the range but no current observation.
 sampleTimes:
   readyEndpoints: min(timestamp(llm_d_epp_ready_endpoints))
   gpuTotal: min(timestamp(kube_node_status_allocatable{resource="nvidia_com_gpu"}))
   gpuUtil: min(timestamp(DCGM_FI_DEV_GPU_UTIL))
   gpuUtilFallback: min(timestamp(vllm:gpu_cache_usage_perc))
   models: min(timestamp(vllm:num_requests_running))
-  rps: min(timestamp(vllm:request_success_total))
-  p50LatencyMs: min(timestamp(vllm:e2e_request_latency_seconds_bucket))
-  tokensPerSec: min(timestamp(vllm:generation_tokens_total))
   queueDepth: min(timestamp(vllm:num_requests_waiting))
   replicasDown: min(timestamp(kube_deployment_spec_replicas{deployment=~".*vllm.*"}) or label_replace(timestamp(kube_deployment_status_replicas_available{deployment=~".*vllm.*"}), "grid_sample_source", "available", "deployment", ".*"))
+  rps: >-
+    min(timestamp(vllm:request_success_total) and rate(vllm:request_success_total[1m]))
+    unless on() (rate(vllm:request_success_total[1m]) unless timestamp(vllm:request_success_total))
+  p50LatencyMs: >-
+    min(timestamp(vllm:e2e_request_latency_seconds_bucket) and rate(vllm:e2e_request_latency_seconds_bucket[5m]))
+    unless on() (rate(vllm:e2e_request_latency_seconds_bucket[5m]) unless timestamp(vllm:e2e_request_latency_seconds_bucket))
+  tokensPerSec: >-
+    min(timestamp(vllm:generation_tokens_total) and rate(vllm:generation_tokens_total[1m]))
+    unless on() (rate(vllm:generation_tokens_total[1m]) unless timestamp(vllm:generation_tokens_total))

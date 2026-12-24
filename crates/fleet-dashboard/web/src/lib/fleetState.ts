@@ -1,3 +1,4 @@
+import { normalizeSnapshot } from '../api/compat'
 import type { FleetSnapshot } from '../api/types'
 
 export type StreamStatus = 'live' | 'reconnecting' | 'stale'
@@ -80,7 +81,7 @@ export function parseSnapshot(data: unknown): FleetSnapshot | null {
   try {
     const obj = JSON.parse(data) as Partial<FleetSnapshot> | null
     if (obj && typeof obj.generatedAt === 'string' && Array.isArray(obj.sites) && obj.summary) {
-      return obj as FleetSnapshot
+      return normalizeSnapshot(obj as FleetSnapshot)
     }
     return null
   } catch {

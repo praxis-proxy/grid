@@ -27,7 +27,8 @@ export const TILE_LABELS = ['GPUs', 'Utilization', 'Tokens/s', 'Requests/s', 'Qu
 
 function unavailableHint(sites: readonly Site[], keys: readonly string[]): string {
   const hasMissingSeries = sites.some((site) => keys.some((key) => site.missingMetrics.includes(key) || site.failedQueries.includes(key)))
-  return hasMissingSeries ? 'site data missing' : 'not configured'
+  if (hasMissingSeries) return 'site data missing'
+  return sites.some((site) => site.metricsReachable === null) ? 'query status unavailable' : 'not configured'
 }
 
 function SiteCounts({ summary }: { summary: FleetSummary }) {
@@ -80,7 +81,7 @@ export default function SummaryTiles({ summary, sites, hourly, loading = false }
         label="Utilization"
         value={formatPct(summary?.gpuUtilPct ?? null)}
         delta={util?.delta === null || util === null ? undefined : formatPointsDelta(util.delta)}
-        sub={summary?.gpuUtilPct === null ? unavailableHint(sites, ['gpuUtil', 'gpuUtilFallback']) : util?.delta === null || util === null ? 'GPU-weighted mean' : 'vs 1h ago'}
+        sub={summary?.gpuUtilPct === null ? unavailableHint(sites, ['gpuTotal', 'gpuUtil', 'gpuUtilFallback']) : util?.delta === null || util === null ? 'GPU-weighted mean' : 'vs 1h ago'}
       />
       <SummaryTile
         label="Tokens/s"

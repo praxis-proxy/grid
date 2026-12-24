@@ -27,7 +27,7 @@ const TEXT_TONE: Record<Site['health'], string> = {
 }
 
 function statusLine(site: Site, now: number): string | null {
-  if (!site.metricsReachable) {
+  if (site.metricsReachable === false) {
     const age = ageSeconds(site.lastSeen, now)
     return `metrics unreachable · ${age === null ? 'never responded' : `last responding poll ${formatAge(age)}`}`
   }

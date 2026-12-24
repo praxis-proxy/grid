@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { makeSite } from '../test/fixtures'
 
@@ -110,7 +110,7 @@ vi.mock('leaflet.markercluster', () => ({}))
 import FleetMap from './FleetMap'
 
 function renderMap(sites = [makeSite()]) {
-  return render(<FleetMap sites={sites} selected={null} selectedSource={null} onSelect={() => {}} />)
+  return render(<FleetMap hub={null} routes={[]} sites={sites} selected={null} selectedSource={null} onSelect={() => {}} />)
 }
 
 describe('FleetMap', () => {
@@ -138,25 +138,25 @@ describe('FleetMap', () => {
 
   it('pans to a site selected from the roster only when it is off screen, never for map clicks', () => {
     const sites = [makeSite({ lat: 40, lng: -82 }), makeSite({ name: 'b', lat: 51, lng: 0 })]
-    const { rerender } = render(<FleetMap sites={sites} selected={null} selectedSource={null} onSelect={() => {}} />)
+    const { rerender } = render(<FleetMap hub={null} routes={[]} sites={sites} selected={null} selectedSource={null} onSelect={() => {}} />)
     leaflet.bounds.contains.mockReturnValue(false)
-    rerender(<FleetMap sites={sites} selected="b" selectedSource="roster" onSelect={() => {}} />)
+    rerender(<FleetMap hub={null} routes={[]} sites={sites} selected="b" selectedSource="roster" onSelect={() => {}} />)
     expect(leaflet.map.panTo).toHaveBeenCalledWith({ lat: 51, lng: 0 })
-    rerender(<FleetMap sites={sites} selected="aigrid-ds-spoke1" selectedSource="map" onSelect={() => {}} />)
+    rerender(<FleetMap hub={null} routes={[]} sites={sites} selected="aigrid-ds-spoke1" selectedSource="map" onSelect={() => {}} />)
     expect(leaflet.map.panTo).toHaveBeenCalledTimes(1)
     leaflet.bounds.contains.mockReturnValue(true)
-    rerender(<FleetMap sites={sites} selected="b" selectedSource="url" onSelect={() => {}} />)
+    rerender(<FleetMap hub={null} routes={[]} sites={sites} selected="b" selectedSource="url" onSelect={() => {}} />)
     expect(leaflet.map.panTo).toHaveBeenCalledTimes(1)
   })
 
   it('does not re-pan on every snapshot once a roster/URL selection has been handled', () => {
     const sites = [makeSite({ lat: 40, lng: -82 }), makeSite({ name: 'b', lat: 51, lng: 0 })]
     leaflet.bounds.contains.mockReturnValue(false)
-    const { rerender } = render(<FleetMap sites={sites} selected="b" selectedSource="roster" onSelect={() => {}} />)
+    const { rerender } = render(<FleetMap hub={null} routes={[]} sites={sites} selected="b" selectedSource="roster" onSelect={() => {}} />)
     expect(leaflet.map.panTo).toHaveBeenCalledTimes(1)
-    rerender(<FleetMap sites={[...sites]} selected="b" selectedSource="roster" onSelect={() => {}} />)
+    rerender(<FleetMap hub={null} routes={[]} sites={[...sites]} selected="b" selectedSource="roster" onSelect={() => {}} />)
     expect(leaflet.map.panTo).toHaveBeenCalledTimes(1)
-    rerender(<FleetMap sites={[...sites]} selected="aigrid-ds-spoke1" selectedSource="roster" onSelect={() => {}} />)
+    rerender(<FleetMap hub={null} routes={[]} sites={[...sites]} selected="aigrid-ds-spoke1" selectedSource="roster" onSelect={() => {}} />)
     expect(leaflet.map.panTo).toHaveBeenCalledTimes(2)
   })
 
@@ -207,7 +207,7 @@ describe('FleetMap', () => {
     expect(leaflet.api.control.zoom).toHaveBeenCalledWith({ position: 'bottomright' })
     expect(screen.getByRole('toolbar', { name: 'Map tools' })).toBeInTheDocument()
     expect(screen.getByRole('group', { name: 'Labels' })).toBeInTheDocument()
-    expect(screen.queryByRole('group', { name: 'Links' })).not.toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Links' })).toBeInTheDocument()
     expect(screen.getAllByRole('complementary', { name: 'Map legend' })).toHaveLength(2)
   })
 
@@ -218,13 +218,21 @@ describe('FleetMap', () => {
     expect(leaflet.map.fitBounds).toHaveBeenCalledTimes(2)
   })
 
-  it('does not draw topology links when sites are selected', () => {
-    const sites = [makeSite({ lat: 40, lng: -82 }), makeSite({ name: 'b', lat: 51, lng: 0 })]
-    const { rerender } = render(<FleetMap sites={sites} selected={null} selectedSource={null} onSelect={() => {}} />)
+  it('shows the inventory hub and distinguishes inferred and configured links when topology is enabled', () => {
+    const props = {
+      sites: [makeSite({ name: 'ohio', lat: 40, lng: -82 })],
+      hub: { name: 'inventory', region: '', lat: 10, lng: 30 },
+      routes: [],
+      selected: null, selectedSource: null, onSelect: vi.fn(),
+    }
+    const { rerender } = render(<FleetMap {...props} />)
     expect(leaflet.api.polyline).toHaveBeenCalledTimes(1)
-    rerender(<FleetMap sites={sites} selected="b" selectedSource="roster" onSelect={() => {}} />)
-    expect(leaflet.api.polyline).toHaveBeenCalledTimes(1)
-    expect(screen.queryByRole('group', { name: 'Links' })).not.toBeInTheDocument()
+    fireEvent.click(within(screen.getByRole('group', { name: 'Links' })).getByRole('button', { name: 'all' }))
+    expect(leaflet.api.marker).toHaveBeenCalledWith([10, 30], expect.objectContaining({ title: 'inventory' }))
+    expect(leaflet.api.latLngBounds).toHaveBeenCalledWith([10, -82], [40, 30])
+    expect(leaflet.api.polyline).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ dashArray: '2 6' }))
+    rerender(<FleetMap {...props} routes={[{ from: 'ohio', to: 'inventory' }]} />)
+    expect(leaflet.api.polyline).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ dashArray: '8 4' }))
   })
 
   it('centers at zoom 4 on a single point', () => {
@@ -236,7 +244,7 @@ describe('FleetMap', () => {
     const { rerender } = renderMap([makeSite({ lat: 40, lng: -82 }), makeSite({ name: 'b', lat: 51, lng: 0 })])
     expect(leaflet.map.fitBounds).toHaveBeenCalledTimes(1)
     rerender(
-      <FleetMap
+      <FleetMap hub={null} routes={[]}
         sites={[makeSite({ lat: 40, lng: -82, gpus: { total: 64, utilPct: 70 } }), makeSite({ name: 'b', lat: 51, lng: 0 })]}
         selected={null}
         selectedSource={null}

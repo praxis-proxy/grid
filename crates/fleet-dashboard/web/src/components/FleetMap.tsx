@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import type { FeatureCollection } from 'geojson'
-import type { Site } from '../api/types'
-import type { SelectionSource } from '../hooks/useSelectedSite'
+import type { Hub, Route, Site } from '../api/types'
+import { hubSelectionKey, type SelectionSource } from '../hooks/useSelectedSite'
 import { fitKey, placedPoints, planFit } from '../lib/bounds'
 import { GRATICULE_COLOR, graticuleLines } from '../lib/graticule'
 import { COAST_COLOR, LAND_COLOR } from '../lib/health'
-import type { LabelMode } from '../lib/mapModes'
+import type { LabelMode, LinkMode } from '../lib/mapModes'
+import LinkLayer from './LinkLayer'
 import MapLegend from './MapLegend'
 import MapTools from './MapTools'
 import NodeLayer from './NodeLayer'
@@ -14,6 +15,9 @@ import NodeLayer from './NodeLayer'
 export interface FleetMapProps {
   /** Only sites with placed === true; unplaced sites live in the roster with a "no position" tag. */
   sites: Site[]
+  hub: Hub | null
+  /** Registered routes from the snapshot (empty in v1); non-empty routes replace the hub-to-site links. */
+  routes: Route[]
   selected: string | null
   /** Where the selection came from; the map pans to it unless it made the selection itself. */
   selectedSource: SelectionSource | null
@@ -29,9 +33,9 @@ const FIT_MAX_ZOOM = 6
 // Drawn on the basemap pane before the world loads, so land covers it and only the ocean shows the grid.
 const GRATICULE_STYLE: L.PolylineOptions = { color: GRATICULE_COLOR, weight: 1, opacity: 1, interactive: false, pane: BASEMAP_PANE }
 
-/** Frame every placed serving site. No-op when none are placed. */
-function fitView(map: L.Map, sites: Site[]): void {
-  const plan = planFit(placedPoints(sites, null))
+/** Frame every placed site and the hub. No-op when nothing is placed. */
+function fitView(map: L.Map, sites: Site[], hub: Hub | null): void {
+  const plan = planFit(placedPoints(sites, hub))
   if (plan.kind === 'single') {
     map.setView(plan.center, plan.zoom)
   } else if (plan.kind === 'bounds') {
@@ -39,10 +43,13 @@ function fitView(map: L.Map, sites: Site[]): void {
   }
 }
 
-export default function FleetMap({ sites, selected, selectedSource, onSelect }: FleetMapProps) {
+export default function FleetMap({ sites, hub: configuredHub, routes, selected, selectedSource, onSelect }: FleetMapProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [map, setMap] = useState<L.Map | null>(null)
+  const [links, setLinks] = useState<LinkMode>('none')
+  const hub = links === 'none' ? null : configuredHub
   const [labels, setLabels] = useState<LabelMode>('unhealthy')
+  const topology = links === 'none' ? undefined : routes.length > 0 ? 'Configured links' : 'Inferred hub-to-site links'
   const fitKeyRef = useRef('')
   const handledRef = useRef<string | null>(null)
 
@@ -51,9 +58,10 @@ export default function FleetMap({ sites, selected, selectedSource, onSelect }: 
     const el = containerRef.current
     if (!el) return
     // No tile layer means nothing to attribute; the vector world is bundled (Natural Earth, public domain).
-    // Keep one lower zoom level available so Fit can frame city fleets behind the mobile site rail.
     const created = L.map(el, { zoomControl: false, attributionControl: false, minZoom: 1, maxZoom: 12, worldCopyJump: true })
-    // The base world map is a vector layer beneath the site markers.
+    // The base world map is a vector layer; give it a pane below the default
+    // overlayPane (z-index 400) so hub->spoke lines drawn there render above the
+    // country fills instead of being hidden by them. Markers sit higher still.
     created.createPane(BASEMAP_PANE)
     const basePane = created.getPane(BASEMAP_PANE)
     if (basePane) basePane.style.zIndex = '250'
@@ -99,14 +107,14 @@ export default function FleetMap({ sites, selected, selectedSource, onSelect }: 
     }
   }, [map])
 
-  // Fit the view when the set of placed sites changes, not on every metric update.
+  // Fit the view when the set of placed sites (or the hub) changes, not on every metric update.
   useEffect(() => {
     if (!map) return
-    const key = fitKey(sites, null)
-    if (key === fitKeyRef.current || placedPoints(sites, null).length === 0) return
+    const key = fitKey(sites, hub)
+    if (key === fitKeyRef.current || placedPoints(sites, hub).length === 0) return
     fitKeyRef.current = key
-    fitView(map, sites)
-  }, [map, sites])
+    fitView(map, sites, hub)
+  }, [map, sites, hub])
 
   // Bring a site picked elsewhere (roster, attention strip, deep link) into view when it is off screen.
   // Keyed on selected+selectedSource so a rebuilt `sites` array from the next SSE
@@ -129,22 +137,23 @@ export default function FleetMap({ sites, selected, selectedSource, onSelect }: 
   }, [map, sites, selected, selectedSource])
 
   const fit = useCallback(() => {
-    if (map) fitView(map, sites)
-  }, [map, sites])
+    if (map) fitView(map, sites, hub)
+  }, [map, sites, hub])
 
   return (
     <div className="relative h-full w-full bg-bg">
       <div ref={containerRef} className="h-full w-full bg-bg" role="region" aria-label="Fleet map" />
-      <NodeLayer map={map} sites={sites} hub={null} selected={selected} onSelect={onSelect} labels={labels} />
+      <LinkLayer map={map} sites={sites} hub={hub} routes={routes} mode={links} selected={hub && selected === hubSelectionKey(hub.name) ? hub.name : selected} />
+      <NodeLayer map={map} sites={sites} hub={hub} selected={selected} onSelect={onSelect} labels={labels} />
       {/* Overlays sit above Leaflet's controls (z-index 1000). */}
       <div className="absolute top-3 right-3 z-[1001]">
-        <MapTools labels={labels} onLabelsChange={setLabels} onFit={fit} />
+        <MapTools links={links} onLinksChange={setLinks} labels={labels} onLabelsChange={setLabels} onFit={fit} />
       </div>
       <div className="absolute bottom-3 left-3 z-[1001] hidden sm:block">
-        <MapLegend />
+        <MapLegend topology={topology} />
       </div>
-      <div className="absolute top-14 left-3 z-[1001] sm:hidden">
-        <MapLegend compact />
+      <div className="absolute bottom-3 left-3 z-[1001] sm:hidden">
+        <MapLegend compact topology={topology} />
       </div>
     </div>
   )

@@ -157,7 +157,7 @@ impl Collector {
         let poller = SitePoller {
             source: &self.source,
             queries: &self.queries,
-            timeout: self.site_timeout,
+            timeout: self.site_timeout.min(self.interval),
             metrics: &self.metrics,
         };
         let collected = join_all(sites.iter().map(|site| poller.collect(site, at))).await;
@@ -322,19 +322,16 @@ fn point_of(snapshot: &FleetSnapshot, name: &str) -> Option<model::Point> {
 
 /// What health derivation needs from one poll.
 fn inputs(metrics: &SiteMetrics, consecutive_failures: u32, at: OffsetDateTime, stale_after: u64) -> Inputs {
-    let current = |key: &str, value| {
-        let stale = metrics
-            .metric_freshness
-            .get(key)
-            .and_then(|evidence| evidence.sample_at)
-            .and_then(|sample_at| {
-                let elapsed = at
-                    .unix_timestamp_nanos()
-                    .saturating_sub(sample_at.unix_timestamp_nanos());
-                u64::try_from(elapsed.div_euclid(1_000_000_000)).ok()
-            })
-            .is_some_and(|age| age > stale_after);
-        if stale { None } else { value }
+    let current = |key: &str, value: Option<f64>| {
+        let Some(evidence) = metrics.metric_freshness.get(key) else {
+            // Custom queries without a timestamp contract and synthetic demo values.
+            return value;
+        };
+        let elapsed = at
+            .unix_timestamp_nanos()
+            .saturating_sub(evidence.sample_at?.unix_timestamp_nanos());
+        let age = u64::try_from(elapsed.div_euclid(1_000_000_000)).ok()?;
+        value.filter(|_| !evidence.query_failed && age <= stale_after)
     };
     Inputs {
         reachable: metrics.reachable,
@@ -697,6 +694,88 @@ mod tests {
         }
         let points = collector.site_detail("spoke1").unwrap().series.points.len();
         assert_eq!(points, 80, "history keeps the last 80 polls");
+    }
+
+    #[tokio::test]
+    async fn gpu_fallback_and_a_healthy_sibling_survive_slow_freshness_queries() {
+        let queries = QuerySet::defaults().unwrap();
+        let mut answers = healthy_answers();
+        answers.insert("gpuUtil", (200, EMPTY.to_owned()));
+        answers.insert("gpuUtilFallback", (200, one(63.0)));
+        let delayed = fake_for(&queries, &answers)
+            .delay(queries.query("gpuUtil").paired_promql().unwrap())
+            .delay(queries.query("gpuUtilFallback").paired_promql().unwrap())
+            .serve()
+            .await;
+        let healthy = fake_for(&queries, &healthy_answers()).serve().await;
+        let sites = vec![
+            spoke("spoke1", "Ohio", "", &delayed),
+            spoke("spoke2", "Oregon", "", &healthy),
+        ];
+        let (collector, _registry) = fleet(sites, queries, Duration::from_secs(1), TIMEOUT);
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), collector.poll())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.sites[0].gpus.util_pct, Some(63.0));
+        assert!(snapshot.sites[0].metric_freshness["gpuUtil"].query_failed);
+        assert_eq!(snapshot.sites[1].gpus.util_pct, Some(41.5));
+        assert!(snapshot.sites[1].metric_freshness["gpuUtil"].sample_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn retained_readiness_and_queue_values_age_out_of_health_and_recover() {
+        let (collector, sites) = two_site_fleet(INTERVAL).await;
+        let site = &sites.borrow().as_ref()[0].clone();
+        let start = time::OffsetDateTime::UNIX_EPOCH;
+        let mut metrics = crate::collector::SiteMetrics {
+            reachable: true,
+            ready_endpoints: Some(0.0),
+            queue_depth: Some(75.0),
+            ..Default::default()
+        };
+        for key in ["readyEndpoints", "queueDepth"] {
+            metrics.metric_freshness.insert(
+                key.to_owned(),
+                crate::model::MetricFreshness {
+                    sample_at: Some(start),
+                    query_failed: false,
+                },
+            );
+        }
+        let publish = |observation, age| {
+            collector.publish(
+                std::slice::from_ref(site),
+                vec![observation],
+                start.saturating_add(time::Duration::seconds(age)),
+            )
+        };
+        let boundary = publish(metrics.clone(), 45);
+        assert_eq!(boundary.sites[0].health, Health::Red);
+        assert!(
+            boundary.sites[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("queue depth"))
+        );
+        let stale = publish(metrics.clone(), 46);
+        assert_eq!(stale.sites[0].health, Health::Unknown);
+        assert_eq!(stale.sites[0].ready_endpoints, Some(0.0));
+        assert_eq!(stale.sites[0].queue_depth, Some(75.0));
+        metrics
+            .metric_freshness
+            .values_mut()
+            .for_each(|entry| entry.sample_at = Some(stale.generated_at));
+        metrics.p50_latency_ms = Some(9_000.0);
+        metrics
+            .metric_freshness
+            .insert("p50LatencyMs".to_owned(), crate::model::MetricFreshness::default());
+        assert!(
+            super::inputs(&metrics, 0, stale.generated_at, 45)
+                .p50_latency_ms
+                .is_none()
+        );
+        metrics.ready_endpoints = Some(1.0);
+        assert_eq!(publish(metrics, 47).sites[0].health, Health::Yellow);
     }
 
     #[tokio::test]

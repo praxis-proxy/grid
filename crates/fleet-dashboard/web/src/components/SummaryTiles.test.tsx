@@ -85,7 +85,7 @@ describe('SummaryTiles', () => {
       modelsReported: false,
       tenants: [],
       tenantsReported: false,
-      missingMetrics: ['gpuTotal', 'gpuUtil', 'tokensPerSec', 'rps', 'queueDepth', 'models'],
+      missingMetrics: ['gpuTotal', 'tokensPerSec', 'rps', 'queueDepth', 'models'],
     })
     render(<SummaryTiles summary={incompleteSummary} sites={[incompleteSite]} hourly={null} />)
     expect(tile('Utilization').getByText('site data missing')).toBeInTheDocument()

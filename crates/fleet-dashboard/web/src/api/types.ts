@@ -38,7 +38,7 @@ export interface Site {
   metricFreshness?: Record<string, MetricFreshness>
   address: string
   metricsSource: string
-  metricsReachable: boolean
+  metricsReachable: boolean | null
   readyEndpoints: number | null
   missingMetrics: string[]
   failedQueries: string[]
@@ -118,7 +118,7 @@ export interface AppConfig {
   pollIntervalSeconds: number
   /** Optional for compatibility with older dashboard backends. */
   sampleStaleAfterSeconds?: number
-  metricsMode: 'perSite' | 'central' | 'demo'
+  metricsMode: 'perSite' | 'central' | 'demo' | null
   demo: boolean
   version: string
   thresholds: Thresholds

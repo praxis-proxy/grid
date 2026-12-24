@@ -20,7 +20,7 @@ export interface TopBarProps {
 export const SIGN_OUT_URL = '/oauth/sign_out'
 
 export default function TopBar({ inventorySource, metricsMode, version, status, lastUpdate, summary, healthFilter, onHealthFilterChange, user, demo = false }: TopBarProps) {
-  const metricsSource = metricsMode === 'central' ? 'central Prometheus' : metricsMode === 'demo' ? 'demo metrics' : 'site Prometheus'
+  const metricsSource = metricsMode === null ? 'source not reported' : metricsMode === 'central' ? 'central Prometheus' : metricsMode === 'demo' ? 'demo metrics' : 'site Prometheus'
   return (
     <header className="flex h-12 min-w-0 items-center gap-3 border-b border-line bg-surface px-4 text-sm max-md:h-auto max-md:min-h-12 max-md:flex-wrap max-md:gap-x-2 max-md:gap-y-2 max-md:px-2 max-md:py-2">
       <span className="shrink-0 font-semibold tracking-[0.18em] text-ink max-md:text-xs max-md:tracking-[0.1em]">AI GRID FLEET</span>
@@ -40,8 +40,8 @@ export default function TopBar({ inventorySource, metricsMode, version, status, 
       <div className="ml-auto flex min-w-0 items-center gap-3 max-md:gap-1">
         <LivePill status={status} lastUpdate={lastUpdate} demo={demo} />
         {user ? (
-          <span className="flex items-center gap-2 text-xs text-ink-2 max-md:hidden">
-            <span className="text-ink">{user}</span>
+          <span className="flex items-center gap-2 text-xs text-ink-2">
+            <span className="text-ink max-md:hidden">{user}</span>
             <a href={SIGN_OUT_URL} className="underline hover:text-ink">
               Sign out
             </a>

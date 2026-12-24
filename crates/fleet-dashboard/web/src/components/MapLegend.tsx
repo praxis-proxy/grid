@@ -57,7 +57,7 @@ function Row({ children, text }: { children: React.ReactNode; text: string }) {
 }
 
 /** Always-visible key for the map glyphs (bottom left of the map). */
-export default function MapLegend({ compact = false }: { compact?: boolean }) {
+export default function MapLegend({ compact = false, topology }: { compact?: boolean; topology?: string }) {
   if (compact) {
     return (
       <aside aria-label="Map legend" className="w-fit max-w-[calc(100vw-5rem)] rounded-md border border-line bg-surface/95 px-2 py-1 text-[10px] leading-tight">
@@ -75,6 +75,7 @@ export default function MapLegend({ compact = false }: { compact?: boolean }) {
           </span>
           <span className="text-ink-3">health</span>
         </div>
+        {topology && <p>Inventory hub · {topology}</p>}
       </aside>
     )
   }
@@ -93,6 +94,7 @@ export default function MapLegend({ compact = false }: { compact?: boolean }) {
           ))}
         </span>
       </Row>
+      {topology && <p>Hexagon · inventory hub<br />{topology}</p>}
     </aside>
   )
 }

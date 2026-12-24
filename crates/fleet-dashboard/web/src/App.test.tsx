@@ -99,6 +99,8 @@ describe('App', () => {
     stubFetchRoutes({ '/api/v1/config': testConfig })
     render(<App />)
     expect(await screen.findByText('Fleet data unavailable')).toBeInTheDocument()
+    expect(screen.getByText('Site inventory unavailable.')).toBeInTheDocument()
+    expect(screen.queryByText(/No sites are registered/)).not.toBeInTheDocument()
     expect(screen.getByText('not found')).toBeInTheDocument()
     stubFetchRoutes({ '/api/v1/config': testConfig, '/api/v1/fleet': makeSnapshot(), '/api/v1/series': makeSeries('1h') })
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))

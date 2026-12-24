@@ -1,4 +1,4 @@
-// Stand-in for the Go backend's /api/v1 surface so the SPA can be developed without a cluster.
+// Stand-in for the dashboard backend's /api/v1 surface so the SPA can be developed without a cluster.
 // Run: npm run mock-api   (listens on :8080, which vite.config.ts proxies /api to)
 import { createServer } from 'node:http'
 
@@ -6,7 +6,7 @@ const PORT = Number(process.env.PORT ?? 8080)
 const POLL_SECONDS = 5
 const THRESHOLDS = { gpuUtilWarn: 90, queueWarn: 50, latencyWarnMs: 5000 }
 
-const hub = { name: 'aigrid-ds-hub', region: 'us-east-1', lat: 38.95, lng: -77.45 }
+const hub = { locationSource: 'simulated', name: 'aigrid-ds-hub', region: 'us-east-1', lat: 38.95, lng: -77.45 }
 
 const seeds = [
   { name: 'aigrid-ds-spoke1', displayName: 'Ohio', region: 'us-east-2', dc: 'aws-us-east-2', lat: 40.09, lng: -82.75, gpus: 64, baseUtil: 67, baseQueue: 12, models: ['llama-3.1-70b', 'qwen2.5-coder-32b'] },
@@ -50,11 +50,19 @@ function buildSite(seed, index, at) {
     dc: seed.dc,
     lat: seed.lat,
     lng: seed.lng,
+    locationSource: seed.lat === null ? null : 'simulated',
+    metricsSource: 'demo',
+    metricsReachable: !down,
+    readyEndpoints: down ? null : 1,
+    modelsReported: !down,
+    tenantsReported: !down,
+    missingMetrics: [],
+    failedQueries: down ? ['readyEndpoints', 'gpuTotal', 'gpuUtil', 'rps', 'queueDepth', 'tokensPerSec', 'models', 'tenants', 'p50LatencyMs'] : [],
     placed: seed.lat !== null && seed.lng !== null,
     address: `gateway.apps.${seed.name}.example.internal`,
     health,
     reasons,
-    gpus: { total: seed.gpus, utilPct: util },
+    gpus: { total: down ? null : seed.gpus, utilPct: util },
     models: down ? [] : seed.models.map((name, i) => ({ name, running: Math.max(0, Math.round(drift(4 + i, 3, 120, i))) })),
     rps: down ? null : Math.round(drift(seed.gpus * 0.8, seed.gpus * 0.2, 150, index) * 10) / 10,
     p50LatencyMs: down ? null : Math.round(drift(900, 300, 200, index)),
@@ -75,16 +83,16 @@ function buildSite(seed, index, at) {
 function buildSnapshot() {
   const at = new Date().toISOString()
   const sites = seeds.map((seed, i) => buildSite(seed, i, at))
-  const withUtil = sites.filter((s) => s.gpus.utilPct !== null)
-  const gpuWeighted = withUtil.reduce((acc, s) => acc + s.gpus.total * s.gpus.utilPct, 0)
-  const gpuWithUtil = withUtil.reduce((acc, s) => acc + s.gpus.total, 0)
+  const sum = (values) => values.some((value) => value === null) ? null : values.reduce((a, b) => a + b, 0)
+  const gpuTotal = sum(sites.map((site) => site.gpus.total))
+  const weighted = sum(sites.map(({ gpus }) => gpus.total === null || gpus.utilPct === null ? null : gpus.total * gpus.utilPct))
   const summary = {
-    gpuTotal: sites.reduce((acc, s) => acc + s.gpus.total, 0),
-    gpuUtilPct: gpuWithUtil === 0 ? 0 : Math.round((gpuWeighted / gpuWithUtil) * 10) / 10,
-    tokensPerSec: sites.reduce((acc, s) => acc + (s.tokensPerSec ?? 0), 0),
-    rps: Math.round(sites.reduce((acc, s) => acc + (s.rps ?? 0), 0) * 10) / 10,
-    activeModels: new Set(sites.flatMap((s) => s.models.map((m) => m.name))).size,
-    activeTenants: new Set(sites.flatMap((s) => s.tenants.map((t) => t.name))).size,
+    gpuTotal,
+    gpuUtilPct: gpuTotal && weighted !== null ? Math.round(10 * weighted / gpuTotal) / 10 : null,
+    tokensPerSec: sum(sites.map((site) => site.tokensPerSec)),
+    rps: sum(sites.map((site) => site.rps)),
+    activeModels: sites.every((site) => site.modelsReported) ? new Set(sites.flatMap((site) => site.models.map((model) => model.name))).size : null,
+    activeTenants: sites.every((site) => site.tenantsReported) ? new Set(sites.flatMap((site) => site.tenants.map((tenant) => tenant.name))).size : null,
     sitesGreen: sites.filter((s) => s.health === 'green').length,
     sitesUnknown: sites.filter((s) => s.health === 'unknown').length,
     sitesYellow: sites.filter((s) => s.health === 'yellow').length,
@@ -127,7 +135,7 @@ function streamHandler(req, res) {
   })
   res.write(': connected\n\n')
   const send = () => res.write(`event: fleet\ndata: ${JSON.stringify(buildSnapshot())}\n\n`)
-  // Send the current snapshot immediately on connect, matching the Go
+  // Send the current snapshot immediately on connect, matching the dashboard
   // server, instead of leaving the client waiting up to POLL_SECONDS for the
   // first event.
   send()
@@ -147,7 +155,7 @@ const server = createServer((req, res) => {
   }
   if (url.pathname === '/api/v1/config') {
     const user = req.headers['x-forwarded-user']?.trim() || null
-    return json(200, { hub, pollIntervalSeconds: POLL_SECONDS, version: 'mock', thresholds: THRESHOLDS, user })
+    return json(200, { hub, sampleStaleAfterSeconds: 45, pollIntervalSeconds: POLL_SECONDS, version: 'mock', demo: true, metricsMode: 'demo', thresholds: THRESHOLDS, user })
   }
   if (url.pathname === '/api/v1/fleet') return json(200, buildSnapshot())
   if (url.pathname.startsWith('/api/v1/sites/')) {
@@ -167,5 +175,5 @@ const server = createServer((req, res) => {
 })
 
 server.listen(PORT, () => {
-  console.log(`mock fleet API listening on http://localhost:${PORT} (poll every ${POLL_SECONDS}s)`)
+  console.log(`mock fleet API listening on http://localhost:${server.address().port} (poll every ${POLL_SECONDS}s)`)
 })

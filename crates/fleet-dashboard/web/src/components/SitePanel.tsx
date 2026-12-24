@@ -26,7 +26,7 @@ export interface SitePanelProps {
   thresholds: Thresholds
   pollIntervalSeconds?: number
   sampleStaleAfterSeconds?: number
-  metricsMode?: 'perSite' | 'central' | 'demo'
+  metricsMode?: 'perSite' | 'central' | 'demo' | null
 }
 
 type TabKey = 'overview' | 'models' | 'tenants' | 'history'
@@ -35,12 +35,13 @@ type TabKey = 'overview' | 'models' | 'tenants' | 'history'
 export const DOWN_VALUE = '—'
 
 function queryStatus(site: Site, key: string, value: number | null): string | null {
-  if (!site.metricsReachable) return 'metrics API unreachable'
+  if (site.metricsReachable === false) return 'metrics API unreachable'
   if (key === 'gpuUtil' && site.failedQueries.includes('gpuUtilFallback')) {
     return value === null ? 'KV-cache fallback query failed' : 'value available · KV-cache fallback query failed'
   }
   if (site.failedQueries.includes(key)) return value === null ? 'query failed' : 'value available · query failed'
   if (site.missingMetrics.includes(key)) return 'no series returned'
+  if (value === null && site.metricsReachable === null) return 'query status unavailable'
   if (value === null) return 'query not configured'
   return null
 }
@@ -49,6 +50,7 @@ function reportEmptyMessage(site: Site, key: 'models' | 'tenants', label: string
   if (site.metricsReachable === false) return `${label} data unavailable · metrics API unreachable`
   if (site.failedQueries.includes(key)) return `${label} query failed`
   if (site.missingMetrics.includes(key)) return `${label} query returned no series`
+  if (!reported && site.metricsReachable === null) return `${label} query status unavailable`
   if (!reported) return `${label} query not configured`
   return `No ${label.toLowerCase()} series in this poll`
 }
@@ -76,7 +78,11 @@ export default function SitePanel({
   const titleId = useId()
   const now = useNow(site.lastSeen !== null)
   const title = site.displayName || site.name
-  const unavailable = !site.metricsReachable
+  const unavailable = site.metricsReachable === false
+
+  const gpu = metricFreshnessStatus(site, 'gpuUtil', site.gpus.utilPct !== null, now, sampleStaleAfterSeconds)
+  const queue = metricFreshnessStatus(site, 'queueDepth', site.queueDepth !== null, now, sampleStaleAfterSeconds)
+  const latency = metricFreshnessStatus(site, 'p50LatencyMs', site.p50LatencyMs !== null, now, sampleStaleAfterSeconds)
 
   useFocusTrap(panelRef, closeButtonRef)
 
@@ -95,12 +101,12 @@ export default function SitePanel({
     ? `Collector poll timestamp ${new Date(site.lastSeen).toLocaleString()}; at least one query answered; not the underlying exporter sample timestamp`
     : 'No poll has received a successful metrics API response for this site'
   const reasonClass = site.health === 'red' ? 'text-down' : site.health === 'yellow' ? 'text-degraded' : 'text-ink-2'
-  const sourceStatus = site.metricsReachable
+  const sourceStatus = site.metricsReachable === null ? 'Source status unavailable from this backend' : site.metricsReachable
     ? site.lastError
       ? 'Metrics API responding · some queries failed'
       : 'Metrics API responding'
     : 'Metrics API unreachable now'
-  const modeLabel = metricsMode === 'central' ? 'central Prometheus' : metricsMode === 'demo' ? 'synthetic data' : 'site Prometheus'
+  const modeLabel = metricsMode === null ? 'source not reported' : metricsMode === 'central' ? 'central Prometheus' : metricsMode === 'demo' ? 'synthetic data' : 'site Prometheus'
   const points = detail?.series.points ?? null
   const tabs = [
     { id: 'overview', label: 'Overview' },
@@ -154,8 +160,8 @@ export default function SitePanel({
           <div className="grid grid-cols-2 gap-2">
             <LocationDetails label="Site location" region={site.region} lat={site.lat} lng={site.lng} source={site.locationSource} />
             <section aria-label="Metrics source and freshness" className="col-span-2 rounded border border-line bg-surface-2 px-2 py-2 text-xs">
-              <p className={site.metricsReachable ? 'text-healthy' : 'text-down'}>{sourceStatus}</p>
-              <p className="mt-1 break-all text-ink-2">Source · {modeLabel} · <span className="font-mono text-ink">{site.metricsSource || 'Prometheus source not configured'}</span></p>
+              <p className={site.metricsReachable === null ? 'text-ink-2' : site.metricsReachable ? 'text-healthy' : 'text-down'}>{sourceStatus}</p>
+              <p className="mt-1 break-all text-ink-2">Source · {modeLabel} · <span className="font-mono text-ink">{site.metricsSource || (site.metricsReachable === null ? 'address unavailable' : 'Prometheus source not configured')}</span></p>
               <p className="mt-1 text-ink-2" title={updatedTitle}>
                 {updatedText} · dashboard poll every {pollIntervalSeconds} s
               </p>
@@ -165,28 +171,37 @@ export default function SitePanel({
               label="GPU util"
               value={unavailable ? DOWN_VALUE : formatPct(site.gpus.utilPct)}
               hint={queryStatus(site, 'gpuUtil', site.gpus.utilPct) ?? `warn at ${thresholds.gpuUtilWarn}%`}
-              warn={!unavailable && crossesThreshold(site.gpus.utilPct, thresholds.gpuUtilWarn)}
+              warn={!unavailable && (!site.metricFreshness?.gpuUtil || gpu.state === 'fresh') && crossesThreshold(site.gpus.utilPct, thresholds.gpuUtilWarn)}
               points={points}
               field="gpuUtil"
-              freshness={metricFreshnessStatus(site, 'gpuUtil', site.gpus.utilPct !== null, now, sampleStaleAfterSeconds)}
+              freshness={gpu}
             />
             <KpiTile
               label="Queue"
               value={unavailable ? DOWN_VALUE : formatCompact(site.queueDepth)}
               hint={queryStatus(site, 'queueDepth', site.queueDepth) ?? `warn at ${thresholds.queueWarn}`}
-              warn={!unavailable && crossesThreshold(site.queueDepth, thresholds.queueWarn)}
+              warn={!unavailable && (!site.metricFreshness?.queueDepth || queue.state === 'fresh') && crossesThreshold(site.queueDepth, thresholds.queueWarn)}
               points={points}
               field="queueDepth"
-              freshness={metricFreshnessStatus(site, 'queueDepth', site.queueDepth !== null, now, sampleStaleAfterSeconds)}
+              freshness={queue}
             />
             <KpiTile
               label="Requests/s"
               value={unavailable ? DOWN_VALUE : formatCompact(site.rps)}
-              hint={unavailable ? 'p50 —' : queryStatus(site, 'rps', site.rps) ?? `p50 ${formatMs(site.p50LatencyMs)}`}
-              warn={!unavailable && crossesThreshold(site.p50LatencyMs, thresholds.latencyWarnMs)}
+              hint={queryStatus(site, 'rps', site.rps) ?? 'request rate'}
+              warn={false}
               points={null}
               field="tokensPerSec"
               freshness={metricFreshnessStatus(site, 'rps', site.rps !== null, now, sampleStaleAfterSeconds)}
+            />
+            <KpiTile
+              label="p50 latency"
+              value={unavailable ? DOWN_VALUE : formatMs(site.p50LatencyMs)}
+              hint={queryStatus(site, 'p50LatencyMs', site.p50LatencyMs) ?? `warn at ${formatMs(thresholds.latencyWarnMs)}`}
+              warn={!unavailable && (!site.metricFreshness?.p50LatencyMs || latency.state === 'fresh') && crossesThreshold(site.p50LatencyMs, thresholds.latencyWarnMs)}
+              points={null}
+              field="tokensPerSec"
+              freshness={latency}
             />
             <KpiTile
               label="Tokens/s"

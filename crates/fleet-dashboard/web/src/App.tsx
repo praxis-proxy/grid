@@ -3,6 +3,7 @@ import type { Health, SeriesRange } from './api/types'
 import AttentionStrip from './components/AttentionStrip'
 import FleetMap from './components/FleetMap'
 import FleetOverlay, { type FleetOverlayKind } from './components/FleetOverlay'
+import HubPanel from './components/HubPanel'
 import RosterRail from './components/RosterRail'
 import SitePanel from './components/SitePanel'
 import StaleBanner from './components/StaleBanner'
@@ -11,7 +12,7 @@ import TopBar from './components/TopBar'
 import { useConfig } from './hooks/useConfig'
 import { useFleet } from './hooks/useFleet'
 import { NARROW_SCREEN_QUERY, useMediaQuery } from './hooks/useMediaQuery'
-import { useSelectedSite } from './hooks/useSelectedSite'
+import { hubSelectionKey, useSelectedSite } from './hooks/useSelectedSite'
 import { useSeries } from './hooks/useSeries'
 import { mainColumns } from './lib/layout'
 
@@ -31,6 +32,8 @@ export default function App() {
   const sites = useMemo(() => snapshot?.sites ?? [], [snapshot])
   const placed = useMemo(() => sites.filter((site) => site.placed), [sites])
   const selectedSite = useMemo(() => sites.find((site) => site.name === selected) ?? null, [sites, selected])
+  const hub = snapshot?.hub ?? config.hub
+  const selectedHub = hub && selected === hubSelectionKey(hub.name) ? hub : null
   const collapsed = narrow || rosterCollapsed
   const stale = fleet.status === 'stale'
   const overlay: FleetOverlayKind | null =
@@ -60,7 +63,7 @@ export default function App() {
       />
       <main
         className="relative grid min-h-0 min-w-0 max-md:min-h-[420px]"
-        style={{ gridTemplateColumns: mobile ? '56px minmax(0,1fr)' : mainColumns(collapsed, selectedSite !== null) }}
+        style={{ gridTemplateColumns: mobile ? '56px minmax(0,1fr)' : mainColumns(collapsed, selectedSite !== null || selectedHub !== null) }}
       >
         <RosterRail
           sites={sites}
@@ -72,6 +75,7 @@ export default function App() {
           collapsed={collapsed}
           onCollapsedChange={setRosterCollapsed}
           forced={narrow}
+          unavailable={overlay === 'error'}
           loading={overlay === 'loading' || overlay === 'waiting'}
         />
         <div className="relative flex min-h-0 min-w-0 flex-col">
@@ -87,21 +91,24 @@ export default function App() {
           <div className="pointer-events-none absolute top-3 left-3 z-[1001] max-w-[calc(100%-1rem)] md:max-w-[calc(100%-460px)] [&>*]:pointer-events-auto">
             <AttentionStrip sites={sites} selected={selected} onSelect={select} />
           </div>
-          <FleetMap sites={placed} selected={selected} selectedSource={selectedSource} onSelect={select} />
+          <FleetMap sites={placed} hub={hub} routes={snapshot?.routes ?? []} selected={selected} selectedSource={selectedSource} onSelect={select} />
           {overlay ? <FleetOverlay kind={overlay} message={fleet.error ?? undefined} onRetry={fleet.retry} /> : null}
           </div>
         </div>
-        {selectedSite ? (
+        {selectedSite || selectedHub ? (
           <aside className={`min-h-0 min-w-0 border-l border-line bg-surface ${mobile ? 'absolute inset-0 z-[1002]' : ''}`}>
-            <SitePanel
-              site={selectedSite}
-              onClose={clear}
-              refreshKey={snapshot?.generatedAt}
-              thresholds={config.thresholds}
-              pollIntervalSeconds={config.pollIntervalSeconds}
-              sampleStaleAfterSeconds={config.sampleStaleAfterSeconds}
-              metricsMode={config.metricsMode}
-            />
+            {selectedHub && <HubPanel hub={selectedHub} onClose={clear} />}
+            {selectedSite && (
+              <SitePanel
+                site={selectedSite}
+                onClose={clear}
+                refreshKey={snapshot?.generatedAt}
+                thresholds={config.thresholds}
+                pollIntervalSeconds={config.pollIntervalSeconds}
+                sampleStaleAfterSeconds={config.sampleStaleAfterSeconds}
+                metricsMode={config.metricsMode}
+              />
+            )}
           </aside>
         ) : null}
       </main>

@@ -30,7 +30,7 @@ export function useConfig(): UseConfigResult {
     const controller = new AbortController()
     fetchConfig(controller.signal)
       .then((loadedConfig) => {
-        setConfig({ ...DEFAULT_CONFIG, ...loadedConfig, sampleStaleAfterSeconds: loadedConfig.sampleStaleAfterSeconds ?? DEFAULT_CONFIG.sampleStaleAfterSeconds })
+        setConfig({ ...DEFAULT_CONFIG, ...loadedConfig, metricsMode: loadedConfig.metricsMode ?? null, sampleStaleAfterSeconds: loadedConfig.sampleStaleAfterSeconds ?? DEFAULT_CONFIG.sampleStaleAfterSeconds })
         setLoaded(true)
       })
       .catch((err: unknown) => {

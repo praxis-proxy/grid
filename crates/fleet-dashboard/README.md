@@ -29,6 +29,10 @@ the EPP.
   serves a placeholder page; the container build and `make fleet-dashboard-web`
   embed the real UI.
 
+The map opens with serving sites only. Select a topology mode to show the
+inventory hub and links. The hub marks where the site registry lives. Lines
+show configured connections or inferred registry membership.
+
 The hub marker uses `hub.lat` and `hub.lng` from the chart configuration. Site
 markers use `lat` and `lng` labels in the registered endpoint's `clusters.yaml`
 entry; without an explicit pair, a recognized cloud `region` supplies an
@@ -39,13 +43,16 @@ estimates separately.
 Site detail metric tiles report the Prometheus source-sample time separately
 from the collector poll time. The embedded `sampleTimes` PromQL expressions
 derive per-metric source timestamps; deployments that override `queries.<key>`
-should also provide `sampleTimes.<key>`. Range-derived values report the
-oldest latest raw source sample across the input series; this keeps
-the expected history window for a rate or histogram from making a current value
-look stale. The default stale threshold is 45 seconds (three 15-second scrapes) and can be changed with
+should also provide `sampleTimes.<key>`. The collector evaluates a value and its configured timestamp expression together.
+If that query fails, it requests the value alone and reports freshness as unknown.
+For rate and histogram queries, the collector checks that every series contributing
+to the range still has a current observation. If even one has disappeared, the
+value stays visible with unknown freshness.
+The default stale threshold is 45 seconds (three 15-second scrapes) and can be changed with
 `freshness.sampleStaleAfterSeconds`. A successful API poll does not prove that
-every metric has a fresh source sample. A known stale value remains visible in
-site detail but is ignored when deriving site health.
+every metric has a fresh source sample. When a timestamp is configured, only a value with
+usable, current evidence contributes to site health. The detail panel retains
+the measurement when that evidence is stale or unavailable.
 
 ## Prerequisites
 
@@ -154,7 +161,11 @@ The SPA is the only intended client, but the JSON is stable:
 `tests/fixtures/` holds the responses the original Go implementation produced for
 the demo fleet; `tests/golden_json.rs` asserts this crate still produces them.
 
-Metric values that have no returned series are `null`; a reported zero remains
+The dashboard requests `?freshness=true` on fleet, stream, and site reads.
+Without it, older clients receive three health colors (unknown maps to yellow)
+and their existing numeric totals over the sites that reported data.
+
+In the freshness view, metric values that have no returned series are `null`; a reported zero remains
 `0`. Fleet numeric totals are `null` when any registered site lacks that metric,
 so a partial sum is not shown as a complete fleet value. Each site's detail
 shows the sanitized Prometheus origin and whether its latest poll received a

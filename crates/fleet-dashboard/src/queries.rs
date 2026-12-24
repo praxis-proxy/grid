@@ -28,6 +28,21 @@ pub struct Query {
     pub sample_time_promql: String,
 }
 
+/// Reserved result label distinguishing the companion series in one PromQL evaluation.
+pub(crate) const TIME_LABEL: &str = "__grid_sample_time__";
+
+impl Query {
+    /// Evaluates both expressions against the same Prometheus read snapshot.
+    pub(crate) fn paired_promql(&self) -> Option<String> {
+        (!self.sample_time_promql.is_empty()).then(|| {
+            format!(
+                r#"({}) or label_replace(({}), "{TIME_LABEL}", "1", "", "")"#,
+                self.promql, self.sample_time_promql
+            )
+        })
+    }
+}
+
 /// PromQL per key. An empty expression disables its key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuerySet {
@@ -153,6 +168,19 @@ mod tests {
         }
         assert!(!set.enabled("tenants"), "tenants must be disabled by default");
         assert!(set.enabled("gpuUtil"), "gpuUtil must be enabled by default");
+    }
+
+    #[test]
+    fn paired_defaults_scope_every_source_selector_to_the_same_site() {
+        let defaults = QuerySet::defaults().unwrap();
+        for key in EVERY_KEY {
+            let query = defaults.query(key);
+            if let Some(expression) = query.paired_promql() {
+                let scoped = crate::metrics::inject_matcher(&expression, "cluster", "ohio").unwrap();
+                assert!(scoped.contains(super::TIME_LABEL));
+                assert_eq!(scoped.matches('{').count(), scoped.matches(r#"cluster="ohio""#).count());
+            }
+        }
     }
 
     #[test]

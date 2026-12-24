@@ -66,7 +66,7 @@ struct HubYaml {
 
 /// Freshness classification settings as written in the config file.
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct FreshnessYaml {
     /// Maximum age in seconds before a retained Prometheus sample is stale.
     sample_stale_after_seconds: Option<u64>,
@@ -297,6 +297,17 @@ mod tests {
         assert_eq!(
             config.sample_times.get("gpuUtil").map(String::as_str),
             Some("min(timestamp(custom_util))")
+        );
+    }
+
+    #[test]
+    fn rejects_misspelled_freshness_threshold() {
+        let path = temp_file("freshness-typo", "freshness:\n  sampleStaleAfterSecond: 75\n");
+        assert!(
+            ConfigFile::load(Some(&path))
+                .unwrap_err()
+                .to_string()
+                .contains("sampleStaleAfterSecond")
         );
     }
 

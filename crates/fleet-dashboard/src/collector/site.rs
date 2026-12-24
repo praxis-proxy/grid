@@ -10,7 +10,7 @@ use super::Metrics;
 use crate::{
     metrics::{MetricsError, Sample, Source, Vector},
     model::{MetricFreshness, ModelCount, TenantShare},
-    queries::QuerySet,
+    queries::{QuerySet, TIME_LABEL},
     registry::Site,
 };
 
@@ -90,6 +90,9 @@ pub struct SitePoller<'poll> {
 /// One query's outcome.
 type Outcome = Result<Vector, MetricsError>;
 
+/// Value and the timestamp evidence from the same evaluation, when available.
+type Reading = (Outcome, Option<MetricFreshness>);
+
 /// What a failed or absent query contributes.
 const NO_SAMPLES: &[Sample] = &[];
 
@@ -104,8 +107,23 @@ impl SitePoller<'_> {
             .copied()
             .filter(|key| self.queries.enabled(key))
             .collect();
-        let (mut results, mut sample_times) =
-            tokio::join!(self.run(site, at, &keys), self.run_sample_times(site, at, &keys));
+        let started = tokio::time::Instant::now();
+        let deadline = started.checked_add(self.timeout).unwrap_or(started);
+        let other = keys
+            .iter()
+            .copied()
+            .filter(|key| *key != "gpuUtil")
+            .map(|key| async move { (key, self.one(site, key, at, deadline).await) });
+        let (mut readings, (primary, fallback)) = tokio::join!(join_all(other), self.gpu(site, at, deadline));
+        readings.extend(primary.map(|reading| ("gpuUtil", reading)));
+        let mut results = BTreeMap::new();
+        let mut freshness = BTreeMap::new();
+        for (key, (result, evidence)) in readings {
+            results.insert(key.to_owned(), result);
+            if let Some(evidence) = evidence {
+                freshness.insert(key.to_owned(), evidence);
+            }
+        }
         let failures = self.count_failures(site, &keys, &results);
         let failed_queries = keys
             .iter()
@@ -117,27 +135,35 @@ impl SitePoller<'_> {
             ..SiteMetrics::default()
         };
         if let Some(first) = failures.first() {
-            if failures.len() == keys.len() {
+            if failures.len() == keys.len() && !matches!(fallback, Some((Ok(_), _))) {
                 metrics.err = first.to_string();
-                metrics.metric_freshness = sample_time_map(&sample_times);
+                metrics.metric_freshness = freshness;
                 return metrics;
             }
             metrics.err = format!("{} of {} queries failed: {first}", failures.len(), keys.len());
             tracing::debug!(site = %site.name, failures = failures.len(), "partial query failure");
         }
         metrics.reachable = true;
-        if let Some(err) = self.fill_gpu_fallback(site, at, &mut results, &mut sample_times).await {
-            metrics.failed_queries.push("gpuUtilFallback".to_owned());
-            self.metrics
-                .query_failures
-                .with_label_values(&[site.name.as_str(), "gpuUtilFallback"])
-                .inc();
-            let fallback_error = format!("GPU utilization fallback query failed: {err}");
-            metrics.err = if metrics.err.is_empty() {
-                fallback_error
-            } else {
-                format!("{}; {fallback_error}", metrics.err)
-            };
+        match fallback {
+            Some((Ok(values), evidence)) if !values.is_empty() => {
+                results.insert("gpuUtil".to_owned(), Ok(values));
+                freshness.remove("gpuUtil");
+                if let Some(evidence) = evidence {
+                    freshness.insert("gpuUtil".to_owned(), evidence);
+                }
+            },
+            Some((Err(_), _)) => {
+                metrics.failed_queries.push("gpuUtilFallback".to_owned());
+                self.metrics
+                    .query_failures
+                    .with_label_values(&[site.name.as_str(), "gpuUtilFallback"])
+                    .inc();
+                if !metrics.err.is_empty() {
+                    metrics.err.push_str("; ");
+                }
+                metrics.err.push_str("GPU utilization fallback query failed");
+            },
+            _ => {},
         }
         fill_scalars(&mut metrics, &results);
         metrics.missing_metrics = keys
@@ -149,58 +175,45 @@ impl SitePoller<'_> {
         metrics.tenants_reported = !vector_of(&results, "tenants").is_empty();
         metrics.models = models_from(vector_of(&results, "models"));
         metrics.tenants = tenants_from(vector_of(&results, "tenants"));
-        metrics.metric_freshness = sample_time_map(&sample_times);
+        metrics.metric_freshness = freshness;
         metrics
     }
 
-    /// Runs `keys` concurrently; results are keyed by query key.
-    async fn run(&self, site: &Site, at: OffsetDateTime, keys: &[&str]) -> BTreeMap<String, Outcome> {
-        let outcomes = join_all(keys.iter().map(|key| self.one(site, key, at))).await;
-        keys.iter().map(|key| (*key).to_owned()).zip(outcomes).collect()
-    }
-
-    /// Runs every configured timestamp query concurrently, independently of value-query success.
-    async fn run_sample_times(
-        &self,
-        site: &Site,
-        at: OffsetDateTime,
-        keys: &[&str],
-    ) -> BTreeMap<String, Result<Option<OffsetDateTime>, MetricsError>> {
-        let outcomes = join_all(keys.iter().map(|key| self.one_sample_time(site, key, at))).await;
-        keys.iter()
-            .copied()
-            .zip(outcomes)
-            .filter_map(|(key, outcome)| outcome.map(|outcome| (key.to_owned(), outcome)))
-            .collect()
-    }
-
-    /// Runs one query under the per-site deadline.
-    async fn one(&self, site: &Site, key: &str, at: OffsetDateTime) -> Outcome {
-        let query = self.queries.query(key);
-        match tokio::time::timeout(self.timeout, self.source.query(site, &query, at)).await {
-            Ok(outcome) => outcome,
-            Err(_elapsed) => Err(MetricsError::Timeout(self.timeout)),
-        }
-    }
-
-    /// Runs one source-sample timestamp query under the same per-site deadline.
-    async fn one_sample_time(
-        &self,
-        site: &Site,
-        key: &str,
-        at: OffsetDateTime,
-    ) -> Option<Result<Option<OffsetDateTime>, MetricsError>> {
+    /// Prefer a single evaluation containing the value and its evidence. If
+    /// enrichment fails, reserve time for the original value-only request.
+    async fn one(&self, site: &Site, key: &str, at: OffsetDateTime, deadline: tokio::time::Instant) -> Reading {
         let mut query = self.queries.query(key);
-        // Demo values are synthetic and have no Prometheus sample timestamp.
-        if matches!(self.source, Source::Demo) || query.sample_time_promql.is_empty() {
-            return None;
+        let mut evidence = None;
+        if !matches!(self.source, Source::Demo)
+            && let Some(paired) = query.paired_promql()
+        {
+            let original = std::mem::replace(&mut query.promql, paired);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Ok(vector)) =
+                tokio::time::timeout(remaining.div_f64(2.0), self.source.query(site, &query, at)).await
+            {
+                let (times, values): (Vector, Vector) = vector
+                    .into_iter()
+                    .partition(|sample| sample.labels.contains_key(TIME_LABEL));
+                let sample_at = oldest_sample_at(&times);
+                return (
+                    Ok(values),
+                    Some(MetricFreshness {
+                        sample_at,
+                        query_failed: false,
+                    }),
+                );
+            }
+            query.promql = original;
+            evidence = Some(MetricFreshness {
+                sample_at: None,
+                query_failed: true,
+            });
         }
-        query.promql = std::mem::take(&mut query.sample_time_promql);
-        match tokio::time::timeout(self.timeout, self.source.query(site, &query, at)).await {
-            Ok(Ok(vector)) => Some(Ok(oldest_sample_at(&vector))),
-            Ok(Err(error)) => Some(Err(error)),
-            Err(_elapsed) => Some(Err(MetricsError::Timeout(self.timeout))),
-        }
+        let outcome = tokio::time::timeout_at(deadline, self.source.query(site, &query, at))
+            .await
+            .unwrap_or(Err(MetricsError::Timeout(self.timeout)));
+        (outcome, evidence)
     }
 
     /// The errors in `keys` order, each counted in the failure metric.
@@ -223,32 +236,27 @@ impl SitePoller<'_> {
         failures
     }
 
-    /// Replaces an empty `gpuUtil` with the vLLM KV-cache gauge when DCGM is
-    /// absent and the fallback query is enabled.
-    async fn fill_gpu_fallback(
+    /// Start the fallback as soon as the primary is empty, independently of
+    /// other metrics. Both reads share the original poll deadline.
+    async fn gpu(
         &self,
         site: &Site,
         at: OffsetDateTime,
-        results: &mut BTreeMap<String, Outcome>,
-        sample_times: &mut BTreeMap<String, Result<Option<OffsetDateTime>, MetricsError>>,
-    ) -> Option<MetricsError> {
-        if !vector_of(results, "gpuUtil").is_empty() || !self.queries.enabled("gpuUtilFallback") {
-            return None;
-        }
-        match self.one(site, "gpuUtilFallback", at).await {
-            Ok(vector) if !vector.is_empty() => {
-                results.insert("gpuUtil".to_owned(), Ok(vector));
-                if let Some(sample_time) = self.one_sample_time(site, "gpuUtilFallback", at).await {
-                    sample_times.remove("gpuUtil");
-                    sample_times.insert("gpuUtil".to_owned(), sample_time);
-                } else {
-                    sample_times.remove("gpuUtil");
-                }
-                None
-            },
-            Ok(_) => None,
-            Err(err) => Some(err),
-        }
+        deadline: tokio::time::Instant,
+    ) -> (Option<Reading>, Option<Reading>) {
+        let primary = if self.queries.enabled("gpuUtil") {
+            Some(self.one(site, "gpuUtil", at, deadline).await)
+        } else {
+            None
+        };
+        let fallback = if self.queries.enabled("gpuUtilFallback")
+            && !matches!(&primary, Some((Ok(values), _)) if !values.is_empty())
+        {
+            Some(self.one(site, "gpuUtilFallback", at, deadline).await)
+        } else {
+            None
+        };
+        (primary, fallback)
     }
 }
 
@@ -282,28 +290,6 @@ fn timestamp_nanoseconds(seconds: f64) -> Option<i128> {
         total = total.checked_add(1)?;
     }
     if negative { total.checked_neg() } else { Some(total) }
-}
-
-/// Keeps timestamp-query failures distinct from a successful query with no usable source timestamp.
-fn sample_time_map(
-    outcomes: &BTreeMap<String, Result<Option<OffsetDateTime>, MetricsError>>,
-) -> BTreeMap<String, MetricFreshness> {
-    outcomes
-        .iter()
-        .map(|(key, result)| {
-            let freshness = match result {
-                Ok(sample_at) => MetricFreshness {
-                    sample_at: *sample_at,
-                    query_failed: false,
-                },
-                Err(_) => MetricFreshness {
-                    sample_at: None,
-                    query_failed: true,
-                },
-            };
-            (key.clone(), freshness)
-        })
-        .collect()
 }
 
 /// The samples for `key`; empty when it failed or was not run.
@@ -409,7 +395,7 @@ mod tests {
         metrics::{
             PerSiteSource, Sample, Source,
             testing::{
-                EMPTY, FakePrometheus, SAMPLE_TIME, TOKEN, fake_for, healthy_answers, install_provider, one,
+                EMPTY, FakePrometheus, SAMPLE_TIME, TOKEN, fake_for, healthy_answers, install_provider, one, paired,
                 refused_base, secrets,
             },
         },
@@ -471,25 +457,25 @@ mod tests {
         let base = fake_for(&queries, &answers)
             .answer(
                 "/api/v1/query",
-                &queries.query("gpuUtil").sample_time_promql,
+                &queries.query("gpuUtil").paired_promql().unwrap(),
                 200,
-                &one(oldest),
+                &paired(&one(37.0), oldest),
             )
             .answer(
                 "/api/v1/query",
-                &queries.query("queueDepth").sample_time_promql,
+                &queries.query("queueDepth").paired_promql().unwrap(),
                 200,
-                &one(current),
+                &paired(&one(0.0), current),
             )
             .answer(
                 "/api/v1/query",
-                &queries.query("readyEndpoints").sample_time_promql,
+                &queries.query("readyEndpoints").paired_promql().unwrap(),
                 200,
                 EMPTY,
             )
             .answer(
                 "/api/v1/query",
-                &queries.query("rps").sample_time_promql,
+                &queries.query("gpuTotal").paired_promql().unwrap(),
                 500,
                 "timestamp unavailable",
             )
@@ -501,6 +487,11 @@ mod tests {
             metrics.reachable,
             "freshness query errors do not mark the metrics API unreachable: {metrics:?}"
         );
+        assert_eq!(
+            metrics.gpu_util,
+            Some(37.0),
+            "timestamp belongs to the value in the paired response"
+        );
         assert_eq!(metrics.ready_endpoints, None, "an empty value query remains absent");
         assert_eq!(metrics.queue_depth, Some(0.0), "zero is a measured value");
         assert_eq!(
@@ -510,9 +501,9 @@ mod tests {
         assert_eq!(metrics.metric_freshness["queueDepth"].sample_at, Some(now()));
         assert_eq!(metrics.metric_freshness["readyEndpoints"].sample_at, None);
         assert!(!metrics.metric_freshness["readyEndpoints"].query_failed);
-        assert_eq!(metrics.metric_freshness["rps"].sample_at, None);
-        assert!(metrics.metric_freshness["rps"].query_failed);
-        assert!(!metrics.failed_queries.iter().any(|key| key == "rps"));
+        assert_eq!(metrics.metric_freshness["gpuTotal"].sample_at, None);
+        assert!(metrics.metric_freshness["gpuTotal"].query_failed);
+        assert!(!metrics.failed_queries.iter().any(|key| key == "gpuTotal"));
     }
 
     #[tokio::test]
@@ -574,6 +565,7 @@ mod tests {
             metrics.failed_queries.iter().any(|key| key == "gpuUtilFallback"),
             "the failed fallback remains distinguishable: {metrics:?}"
         );
+        assert!(!metrics.err.contains("fallback unavailable"));
         assert!(metrics.err.contains("fallback query failed"), "{metrics:?}");
     }
 

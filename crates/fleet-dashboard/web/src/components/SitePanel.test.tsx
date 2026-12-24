@@ -47,12 +47,23 @@ describe('SitePanel', () => {
     expect(queue).toHaveTextContent('60')
     expect(queue).toHaveTextContent('warn at 50')
     expect(queue).toHaveAttribute('data-warn', 'true')
-    expect(screen.getByRole('group', { name: 'Requests/s' })).toHaveTextContent('p50 812 ms')
+    expect(screen.getByRole('group', { name: 'p50 latency' })).toHaveTextContent('812 ms')
     expect(screen.getByRole('group', { name: 'Tokens/s' })).toHaveTextContent('64 GPUs')
 
     expect(screen.getByText('Loading 20 minute history')).toBeInTheDocument()
     expect(await screen.findByRole('tab', { name: 'Models (1)' })).toBeInTheDocument()
     expect(screen.queryByText('Loading 20 minute history')).not.toBeInTheDocument()
+  })
+
+  it('retains a stale p50 without raising a warning when the request rate is fresh', () => {
+    renderPanel({ site: makeSite({ p50LatencyMs: 6000, metricFreshness: {
+      p50LatencyMs: { sampleAt: '2026-09-06T11:59:00Z', queryFailed: false },
+      rps: { sampleAt: '2026-09-06T12:00:45Z', queryFailed: false },
+    } }) })
+    const latency = screen.getByRole('group', { name: 'p50 latency' })
+    expect(latency).toHaveTextContent('Stale last-known value')
+    expect(latency).not.toHaveAttribute('data-warn')
+    expect(screen.getByRole('group', { name: 'Requests/s' })).toHaveTextContent('Fresh measured value')
   })
 
   it('shows dashes when the metrics API is unreachable, independently of health', () => {
@@ -61,7 +72,7 @@ describe('SitePanel', () => {
     expect(screen.getByRole('group', { name: 'GPU util' })).toHaveTextContent('—')
     expect(screen.getByRole('group', { name: 'GPU util' })).toHaveTextContent('metrics API unreachable')
     expect(screen.getByRole('group', { name: 'Queue' })).not.toHaveAttribute('data-warn')
-    expect(screen.getByRole('group', { name: 'Requests/s' })).toHaveTextContent('p50 —')
+    expect(screen.getByRole('group', { name: 'p50 latency' })).toHaveTextContent('—')
     expect(screen.getByText('metrics unreachable').closest('ul')).toHaveClass('text-down')
   })
 
