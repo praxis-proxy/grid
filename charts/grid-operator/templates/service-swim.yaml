@@ -3,7 +3,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "grid-operator.fullname" . }}-swim
+  name: {{ include "grid-operator.serviceName" (list . "swim") }}
   labels:
     {{- include "grid-operator.labels" . | nindent 4 }}
   {{- $ann := include "grid-operator.serviceAnnotations" (dict "root" . "own" .Values.swim.service.annotations) }}

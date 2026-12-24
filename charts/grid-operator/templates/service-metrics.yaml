@@ -3,7 +3,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "grid-operator.fullname" . }}-metrics
+  name: {{ include "grid-operator.serviceName" (list . "metrics") }}
   labels:
     {{- include "grid-operator.labels" . | nindent 4 }}
   {{- $annotations := deepCopy (.Values.metrics.service.annotations | default dict) }}

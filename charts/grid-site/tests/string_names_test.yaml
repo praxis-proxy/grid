@@ -1,0 +1,43 @@
+suite: YAML scalar names
+templates:
+  - templates/gridnetwork.yaml
+  - templates/gridsite.yaml
+  - templates/peers.yaml
+  - templates/inferenceprovider.yaml
+set:
+  grid.membership.source: Local
+  gridNetwork.name: "123"
+  gridSite.name: "true"
+  peers.false.address: example.org:8080
+  inferenceProviders.999.endpoint: https://backend
+tests:
+  - it: preserves string names and network references
+    asserts:
+      - equal:
+          path: metadata.name
+          value: "123"
+        template: templates/gridnetwork.yaml
+      - equal:
+          path: metadata.name
+          value: "true"
+        template: templates/gridsite.yaml
+      - equal:
+          path: metadata.name
+          value: "false"
+        template: templates/peers.yaml
+      - equal:
+          path: metadata.name
+          value: "999"
+        template: templates/inferenceprovider.yaml
+      - equal:
+          path: spec.gridNetworkRef
+          value: "123"
+        template: templates/gridsite.yaml
+      - equal:
+          path: spec.gridNetworkRef
+          value: "123"
+        template: templates/peers.yaml
+      - equal:
+          path: spec.gridNetworkRef
+          value: "123"
+        template: templates/inferenceprovider.yaml
