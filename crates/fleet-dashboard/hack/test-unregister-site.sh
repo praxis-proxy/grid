@@ -5,7 +5,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export OC_LOG="$tmp/calls" PATH="$tmp:$PATH"
+export OC_LOG="$tmp/calls" PATH="$tmp:$PATH" PATCH_LOG="$tmp/patch"
 touch "$tmp/hub"
 cat >"$tmp/oc" <<'STUB'
 #!/usr/bin/env bash
@@ -15,7 +15,11 @@ case " $* " in
     if [[ $MODE == error ]]; then echo 'ServiceUnavailable' >&2; exit 1; fi
     [[ " $* " == *" --ignore-not-found "* ]] || exit 1
     if [[ $MODE == no-key ]]; then echo '{"metadata":{"resourceVersion":"1"},"data":{"other":"keep"}}'; fi
+    if [[ $MODE == present ]]; then
+      printf '%s\n' '{"data":{"clusters.yaml":"endpoints:\n  - name: east\n  - name: west\n","other":"keep"}}'
+    fi
     ;;
+  *" patch configmap "*) cat "${!#}" >"$PATCH_LOG" ;;
   *" delete secret site-east --ignore-not-found "*) ;;
   *) exit 1 ;;
 esac
@@ -41,4 +45,12 @@ export MODE=no-key
 : >"$OC_LOG"
 run
 [[ $(grep -c ' delete secret site-east --ignore-not-found' "$OC_LOG") == 1 ]]
-! grep -q ' patch ' "$OC_LOG"
+if grep -q " patch " "$OC_LOG"; then exit 1; fi
+
+
+export MODE=present
+: >"$OC_LOG"
+run
+[[ $(yq -r '.data["clusters.yaml"] | from_yaml | .endpoints[].name' "$PATCH_LOG") == west ]]
+[[ $(yq -r '.data | keys | .[]' "$PATCH_LOG") == clusters.yaml ]]
+grep -q ' delete secret site-east --ignore-not-found' "$OC_LOG"
