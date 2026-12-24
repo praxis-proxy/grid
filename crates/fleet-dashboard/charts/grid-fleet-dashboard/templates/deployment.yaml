@@ -100,7 +100,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: fleet-config
+            name: {{ include "fleet-dashboard.fullname" . }}-config
         {{- if .Values.metrics.centralCA.configMap }}
         - name: central-ca
           configMap:

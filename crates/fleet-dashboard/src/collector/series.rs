@@ -1,7 +1,11 @@
 //! Fleet-wide time series: `query_range` fanned out to every site and folded
 //! into one series per range.
 
-use std::{collections::BTreeMap, sync::PoisonError, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::PoisonError,
+    time::Duration,
+};
 
 use futures::future::join_all;
 use time::OffsetDateTime;
@@ -17,7 +21,7 @@ use crate::{
 const CACHE_TTL_SECS: i64 = 30;
 
 /// The keys folded into a fleet series.
-const SERIES_KEYS: [&str; 3] = ["gpuUtil", "queueDepth", "tokensPerSec"];
+const SERIES_KEYS: [&str; 4] = ["gpuUtil", "gpuUtilFallback", "queueDepth", "tokensPerSec"];
 
 /// Why a fleet series could not be produced.
 #[derive(Debug, thiserror::Error)]
@@ -114,7 +118,7 @@ pub(super) async fn compute(collector: &Collector, range: &str) -> Result<Series
         step: spec.step,
     };
     let sites = collector.sites.borrow().clone();
-    let points = fold(fan_out(collector, &sites, window).await, &gpu_weights);
+    let points = fold(&fan_out(collector, &sites, window).await, &gpu_weights, window);
     let series = Series {
         range: Some(range.to_owned()),
         step: spec.step.as_secs(),
@@ -189,27 +193,45 @@ async fn range_query(collector: &Collector, site: &Site, key: &'static str, wind
 
 /// Folds per-site matrices into one point per timestamp, in time order. A
 /// site without a GPU count weighs 1 in the utilization mean.
-fn fold(results: Vec<SiteMatrix>, gpu_weights: &BTreeMap<String, f64>) -> Vec<Point> {
+fn fold(results: &[SiteMatrix], gpu_weights: &BTreeMap<String, f64>, window: Window) -> Vec<Point> {
     let mut cells: BTreeMap<i64, Cell> = BTreeMap::new();
+    let primary: BTreeSet<_> = results
+        .iter()
+        .filter(|(_, key, _)| *key == "gpuUtil")
+        .flat_map(|(site, _, matrix)| {
+            matrix
+                .iter()
+                .flat_map(|series| &series.points)
+                .map(move |sample| (site.as_str(), sample.at.unix_timestamp()))
+        })
+        .collect();
     for (site, key, matrix) in results {
         let weight = gpu_weights
-            .get(&site)
+            .get(site)
             .copied()
             .filter(|total| *total > 0.0)
             .unwrap_or(1.0);
-        for sample in matrix.into_iter().flat_map(|series| series.points) {
+        for sample in matrix.iter().flat_map(|series| &series.points) {
+            let key = match *key {
+                "gpuUtilFallback" if primary.contains(&(site.as_str(), sample.at.unix_timestamp())) => continue,
+                "gpuUtilFallback" => "gpuUtil",
+                other => other,
+            };
             cells
                 .entry(sample.at.unix_timestamp())
                 .or_default()
                 .add(key, sample.value, weight);
         }
     }
-    cells
-        .into_iter()
-        .filter_map(|(timestamp, cell)| {
-            OffsetDateTime::from_unix_timestamp(timestamp)
-                .ok()
-                .map(|at| cell.point(at))
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    let step = usize::try_from(window.step.as_secs()).unwrap_or(1).max(1);
+    (window.start.unix_timestamp()..=window.end.unix_timestamp())
+        .step_by(step)
+        .filter_map(|timestamp| {
+            let at = OffsetDateTime::from_unix_timestamp(timestamp).ok()?;
+            Some(cells.remove(&timestamp).unwrap_or_default().point(at))
         })
         .collect()
 }
@@ -243,8 +265,59 @@ mod tests {
         queries::QuerySet,
     };
 
-    /// 2026-09-06T11:00:00Z.
-    const T0: i64 = 1_788_692_400;
+    /// 2026-09-06T11:00:30Z, the start of the first window after a poll.
+    const T0: i64 = 1_788_692_430;
+
+    #[tokio::test]
+    async fn history_preserves_gaps_and_uses_the_fallback_only_when_primary_is_missing() {
+        let queries = QuerySet::defaults().unwrap();
+        let mut live = healthy_answers();
+        live.remove("gpuUtil");
+        live.insert("gpuUtilFallback", (200, one(63.0)));
+        let fake = fake_for(&queries, &live)
+            .answer(
+                "/api/v1/query_range",
+                &queries.query("gpuUtil").promql,
+                200,
+                &matrix(T0, 30, &[39.0]),
+            )
+            .answer(
+                "/api/v1/query_range",
+                &queries.query("gpuUtilFallback").promql,
+                200,
+                &matrix(T0, 60, &[63.0, 65.0]),
+            )
+            .answer(
+                "/api/v1/query_range",
+                &queries.query("queueDepth").promql,
+                200,
+                &matrix(T0, 60, &[1.0, 2.0]),
+            )
+            .answer(
+                "/api/v1/query_range",
+                &queries.query("tokensPerSec").promql,
+                200,
+                &matrix(T0, 60, &[3.0, 4.0]),
+            );
+        let site = spoke("spoke1", "Ohio", "us-east-2", &fake.serve().await);
+        let (collector, _sites) = fleet(vec![site], queries, INTERVAL, TIMEOUT);
+        collector.poll().await;
+        let live_util = collector.snapshot().unwrap().sites[0].gpus.util_pct;
+        let series = collector.fleet_series("1h").await.unwrap();
+        assert_eq!(live_util, Some(63.0));
+        assert_eq!(series.points.len(), 121);
+        assert_eq!(series.points[0].gpu_util, Some(39.0));
+        let gap = &series.points[1];
+        assert_eq!(gap.at.unix_timestamp(), T0 + 30);
+        assert_eq!((gap.gpu_util, gap.queue_depth, gap.tokens_per_sec), (None, None, None));
+        assert_eq!(series.points[2].gpu_util, Some(65.0));
+    }
+
+    #[tokio::test]
+    async fn no_sites_return_an_empty_series() {
+        let (collector, _sites) = fleet(Vec::new(), QuerySet::defaults().unwrap(), INTERVAL, TIMEOUT);
+        assert!(collector.fleet_series("1h").await.unwrap().points.is_empty());
+    }
 
     #[tokio::test]
     async fn an_unknown_range_is_rejected() {
@@ -260,7 +333,7 @@ mod tests {
         let series = collector.fleet_series("1h").await.unwrap();
         assert_eq!(
             (series.range.as_deref(), series.step, series.points.len()),
-            (Some("1h"), 30, 2),
+            (Some("1h"), 30, 121),
             "{series:?}"
         );
         let point = &series.points[0];

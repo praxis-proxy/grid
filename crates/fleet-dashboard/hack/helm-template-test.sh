@@ -43,6 +43,18 @@ done
 
 [[ "${UPDATE_GOLDEN:-0}" == "1" ]] && exit $rc
 
+# Each release mounts the configuration it owns.
+for release in east west; do
+  rendered=$(helm template "$release" "$CHART" --namespace "$NAMESPACE")
+  expected="$release-grid-fleet-dashboard-config"
+  if [[ $(grep -cE "^[[:space:]]+name: ${expected}$" <<< "$rendered") -ne 2 ]]; then
+    echo "FAIL $release: expected a ConfigMap and a volume referencing $expected" >&2
+    rc=1
+  else
+    echo "ok   $release mounts $expected"
+  fi
+done
+
 # The release workflow publishes ghcr.io/praxis-proxy/grid-fleet-dashboard only
 # at Grid release tags, so the chart must track the workspace version.
 chart_field() { grep "^$1:" "$CHART/Chart.yaml" | awk '{print $2}' | tr -d '"'; }

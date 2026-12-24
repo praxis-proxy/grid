@@ -16,7 +16,7 @@ metadata:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: fleet-config
+  name: grid-fleet-dashboard-config
   namespace: aigrid-fleet
   labels:
     helm.sh/chart: grid-fleet-dashboard-0.3.2
@@ -134,7 +134,7 @@ spec:
         app.kubernetes.io/name: grid-fleet-dashboard
         app.kubernetes.io/instance: grid-fleet-dashboard
       annotations:
-        checksum/config: 729ea4d8eee6cefb285ed7b171920a4a91338cf01f45d210a05cf55d9599f0d8
+        checksum/config: c6cfbb01bf1c554eacea26d27e289009c82ed1c25f02a0f636e76aa175b750e1
     spec:
       serviceAccountName: grid-fleet-dashboard
       securityContext:
@@ -194,7 +194,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: fleet-config
+            name: grid-fleet-dashboard-config
 ---
 # Source: grid-fleet-dashboard/templates/ingress.yaml
 apiVersion: networking.k8s.io/v1
