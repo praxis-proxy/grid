@@ -814,15 +814,18 @@ fn serves_several_pools(observations: &[Observation], ready_names: &[&str]) -> b
     fn distinct<Label: PartialEq>(mut labels: impl Iterator<Item = Label>) -> bool {
         labels.next().is_some_and(|first| labels.any(|other| other != first))
     }
-    let pools = observations
+    // Kubernetes pool names are namespace-scoped. Two readiness rows can therefore
+    // prove separate pools even when only one namespace has active in-flight series.
+    let ready = observations
         .iter()
-        .filter(|o| ready_names.contains(&o.metric.as_str()) || DEFAULT_READY_ENDPOINTS.contains(&o.metric.as_str()))
-        .filter_map(|o| o.labels.get("name"));
+        .filter(|o| ready_names.contains(&o.metric.as_str()) || DEFAULT_READY_ENDPOINTS.contains(&o.metric.as_str()));
     let namespaces = observations
         .iter()
         .filter(|o| o.metric == EPP_IN_FLIGHT)
         .filter_map(|o| o.labels.get("namespace"));
-    distinct(pools) || distinct(namespaces)
+    distinct(ready.clone().filter_map(|o| o.labels.get("name")))
+        || distinct(ready.filter_map(|o| o.labels.get("namespace")))
+        || distinct(namespaces)
 }
 
 /// Requests the EPP's flow control holds for `pool`, 0 when it exports none.

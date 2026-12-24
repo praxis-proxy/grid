@@ -1330,6 +1330,32 @@ llm_d_epp_request_error_total 0
         }
     }
 
+    #[test]
+    fn same_named_pools_in_different_namespaces_withhold_exporter_totals() -> Result<(), &'static str> {
+        let store = crate::readiness::ReadinessStore::default();
+        let mut metrics = mc_with_queue("llm_d_epp_average_queue_size");
+        metrics.pool_name = Some("shared-name".to_owned());
+        metrics.signal_names.ready_endpoints = Some("custom_ready".to_owned());
+        let provider = provider_fixture("p", "http://epp:9090", Some(metrics));
+        let plan = signal_scrape_plan(&provider).unwrap_or_else(|| std::process::abort());
+        for requests in [0, 100] {
+            let body = format!(
+                r#"custom_ready{{name="shared-name",namespace="east"}} 2
+custom_ready{{name="shared-name",namespace="west"}} 1
+llm_d_epp_inflight_requests{{namespace="east",endpoint_name="pod"}} 50
+llm_d_epp_request_total {requests}
+llm_d_epp_request_error_total 0
+"#
+            );
+            assert!(!record_scrape(&store, "net/p", &provider, &plan, &body));
+        }
+        let samples = store.take_fresh("net/p").ok_or("expected fresh samples")?;
+        for metric in [crate::readiness::IN_FLIGHT_SIGNAL, crate::latency::ERROR_RATIO_SIGNAL] {
+            assert!(samples.iter().all(|s| s.metric != metric), "{metric} spans namespaces");
+        }
+        Ok(())
+    }
+
     fn mc_with_queue(metric_name: &str) -> MetricsConfig {
         MetricsConfig {
             path: "/metrics".to_owned(),
