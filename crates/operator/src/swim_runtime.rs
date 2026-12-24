@@ -177,7 +177,12 @@ fn wire_plaintext<'data>(key: &KeyState, data: &'data [u8]) -> Result<std::borro
         KeyState::Key(key) => swim::crypto::decrypt(key, data)
             .map(std::borrow::Cow::Owned)
             .map_err(|_e| Rejected::Unauthenticated),
-        KeyState::Plain if data.starts_with(&swim::crypto::MAGIC) => Err(Rejected::EncryptedWithoutKey),
+        KeyState::Plain
+            if data.starts_with(&swim::crypto::MAGIC)
+                && data.get(swim::crypto::MAGIC.len()).copied() == Some(swim::crypto::ENCRYPTED_VERSION) =>
+        {
+            Err(Rejected::EncryptedWithoutKey)
+        },
         KeyState::Plain => Ok(std::borrow::Cow::Borrowed(data)),
         KeyState::Pending => Err(Rejected::Pending),
     }
@@ -1821,8 +1826,22 @@ async fn run_loop(
                             },
                         };
 
-                        let output = node.handle_data(&data);
                         tracing::trace!(from = %from, bytes = n, "SWIM UDP received");
+                        let output = match node.handle_data(&data) {
+                            Ok(output) => output,
+                            Err(err) => {
+                                tracing::warn!(error = %err, from = %from, bytes = n, "SWIM packet rejected by foca");
+                                // foca rejects a frame it cannot decode. Under a plain key a GRID-magic
+                                // frame can only be an encrypted frame of an unrecognized version, so
+                                // count it to keep the encrypted_without_key_drops signal.
+                                if matches!(key, KeyState::Plain)
+                                    && raw.starts_with(&swim::crypto::MAGIC)
+                                {
+                                    encrypted_without_key_drops.dropped(from, n, Instant::now());
+                                }
+                                continue;
+                            },
+                        };
                         drain_output(
                             output,
                             &socket,
@@ -2815,6 +2834,24 @@ mod tests {
         assert_eq!(
             wire_plaintext(&KeyState::Plain, b"ping").expect("plain").as_ref(),
             b"ping"
+        );
+    }
+
+    #[test]
+    fn plain_rejects_only_versioned_frames() {
+        let bare_magic: [u8; 4] = *b"GRID";
+        assert_eq!(
+            wire_plaintext(&KeyState::Plain, &bare_magic)
+                .expect("bare magic passes through")
+                .as_ref(),
+            bare_magic.as_slice()
+        );
+        let magic_with_other_version = [b'G', b'R', b'I', b'D', swim::crypto::ENCRYPTED_VERSION.wrapping_add(1)];
+        assert_eq!(
+            wire_plaintext(&KeyState::Plain, &magic_with_other_version)
+                .expect("magic with another version passes through")
+                .as_ref(),
+            magic_with_other_version.as_slice()
         );
     }
 
