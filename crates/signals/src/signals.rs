@@ -511,32 +511,83 @@ impl LoadStore {
     where
         F: Fn([Option<f64>; N]) -> Option<f64>,
     {
+        self.window_worst_of_aliases(
+            key,
+            metrics.each_ref().map(std::slice::from_ref),
+            now_ms,
+            window_ms,
+            lower_is_better,
+            combine,
+        )
+    }
+
+    /// Join each logical metric at the same observation time even if its exporter
+    /// changes names. Earlier names take precedence when both report at one instant.
+    #[expect(clippy::too_many_arguments, reason = "keyed window, polarity and join")]
+    #[must_use]
+    pub fn window_worst_of_aliases<const N: usize, F>(
+        &self,
+        key: &str,
+        aliases: [&[&str]; N],
+        now_ms: i64,
+        window_ms: i64,
+        lower_is_better: bool,
+        combine: F,
+    ) -> Option<f64>
+    where
+        F: Fn([Option<f64>; N]) -> Option<f64>,
+    {
         let provider = self.providers.get(key)?;
         let cutoff = now_ms.saturating_sub(window_ms);
-        let series = metrics.map(|metric| provider.metrics.get(metric));
-        let lead = series.first().copied().flatten()?;
+        let lead_names = aliases.first()?;
         let mut worst: Option<f64> = None;
-        for sample in &lead.samples {
-            if sample.at_ms < cutoff || sample.at_ms > now_ms {
+        // Keep the common single-spelling path to one hash lookup per metric.
+        let series = aliases.map(|names| {
+            let mut names = names.iter();
+            let first = names.find_map(|name| provider.metrics.get(*name));
+            (first, names.as_slice())
+        });
+        for (position, lead_name) in lead_names.iter().enumerate() {
+            let Some(lead) = provider.metrics.get(*lead_name) else {
                 continue;
+            };
+            for sample in &lead.samples {
+                if sample.at_ms < cutoff || sample.at_ms > now_ms {
+                    continue;
+                }
+                let at = |held: &Series| {
+                    held.samples
+                        .binary_search_by_key(&sample.at_ms, |held| held.at_ms)
+                        .ok()
+                        .and_then(|index| held.samples.get(index))
+                        .map(|held| held.value)
+                };
+                if lead_names
+                    .iter()
+                    .take(position)
+                    .any(|name| provider.metrics.get(*name).and_then(at).is_some())
+                {
+                    continue;
+                }
+                let values = series.map(|(first, remaining)| {
+                    first.and_then(at).or_else(|| {
+                        remaining
+                            .iter()
+                            .find_map(|name| provider.metrics.get(*name).and_then(at))
+                    })
+                });
+                if let Some(value) = combine(values) {
+                    worst = Some(worst.map_or(value, |held| {
+                        if lower_is_better {
+                            held.max(value)
+                        } else {
+                            held.min(value)
+                        }
+                    }));
+                }
             }
-            // Samples are in timestamp order, so the instant is a binary search.
-            let at = |held: &Series| {
-                held.samples
-                    .binary_search_by_key(&sample.at_ms, |held| held.at_ms)
-                    .ok()
-                    .and_then(|index| held.samples.get(index))
-                    .map(|held| held.value)
-            };
-            let Some(value) = combine(series.map(|held| held.and_then(at))) else {
-                continue;
-            };
-            worst = Some(match worst {
-                None => value,
-                Some(held) if lower_is_better => held.max(value),
-                Some(held) => held.min(value),
-            });
         }
+        drop(provider);
         worst
     }
 
