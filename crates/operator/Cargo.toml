@@ -17,6 +17,7 @@ a2a = ["experimental"]
 tls-rustls = [
   "swim/rust-crypto",
   "certs/rcgen",
+  "certs/ring-provider",
   "grid-client/rcgen",
   "rmcp/reqwest-tls-no-provider",
   "kube/rustls-tls",

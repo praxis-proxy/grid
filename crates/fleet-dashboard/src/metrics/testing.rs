@@ -148,6 +148,7 @@ async fn respond(
 /// Installs the ring crypto provider, as `main` does at startup; harmless when
 /// another test already did.
 pub(crate) fn install_provider() {
+    #[expect(deprecated, reason = "this binary selects the ring TLS provider")]
     drop(rustls::crypto::ring::default_provider().install_default());
 }
 

@@ -6309,7 +6309,7 @@ mod tests {
         let mut receiver = swim::SwimNode::new(id_b.clone());
         exchange_membership(&mut source, &mut receiver, &id_a, &id_b);
 
-        let key = rcgen::KeyPair::generate()?.serialize_der();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_der();
         let public_key = swim::signing::public_key_ecdsa_p256(&key)?;
         source.enforce_signed_grid("grid-a", &provider.network_id);
         receiver.enforce_signed_grid("grid-a", &provider.network_id);

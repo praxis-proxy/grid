@@ -473,7 +473,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn committed_skew_survives_cancellation_during_refresh() {
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(certs::ring_tls_provider().install_default());
         let reporter = Arc::new(crate::Reporter::new(certs::spiffe_id("east")).expect("reporter"));
         let sent = Arc::new(AtomicUsize::new(0));
         let source = ReportingSource {
@@ -526,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn held_or_rejected_reload_folds_no_feedback_evidence() {
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(certs::ring_tls_provider().install_default());
         let reporter = Arc::new(crate::Reporter::new(certs::spiffe_id("east")).expect("reporter"));
         let sent = Arc::new(AtomicUsize::new(0));
         let source = ReportingSource {

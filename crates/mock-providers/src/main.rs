@@ -252,14 +252,15 @@ async fn run_tls_probe_server(
         });
     }
 
-    let provider = rustls::crypto::ring::default_provider();
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+    #[expect(deprecated, reason = "this binary selects the ring TLS provider")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
         .build()
         .unwrap_or_else(|err| {
             eprintln!("tls-probe-server: failed to build client verifier: {err}");
             std::process::exit(1);
         });
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+    let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap_or_else(|err| {
             eprintln!("tls-probe-server: failed to build TLS config: {err}");

@@ -301,7 +301,7 @@ mod tests {
 
     /// The provider's algorithms, from ring in tests.
     fn algs() -> WebPkiSupportedAlgorithms {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms
+        crate::ring_tls_provider().signature_verification_algorithms
     }
 
     /// The first certificate in a PEM bundle, owned.

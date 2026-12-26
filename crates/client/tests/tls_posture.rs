@@ -24,7 +24,7 @@ struct Material {
 
 /// Initialize test TLS and issue a `localhost` leaf under a fresh CA.
 fn material() -> Material {
-    let _installed = rustls::crypto::ring::default_provider().install_default();
+    let _installed = certs::ring_tls_provider().install_default();
     let ca = certs::generate_ca("test-ca").expect("a CA");
     let leaf = certs::generate_dns_cert(&ca, "server", "localhost").expect("a leaf");
     Material {
@@ -38,7 +38,9 @@ fn material() -> Material {
 
 /// Serve TLS and answer every request, returning the bound port.
 async fn serve(material: Material) -> u16 {
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(certs::configured_tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
         .with_no_client_auth()
         .with_single_cert(material.chain, material.key)
         .expect("a server config");
@@ -155,7 +157,9 @@ async fn a_connect_timeout_is_safe_to_retry() {
 async fn a_timeout_after_sending_is_not_a_connection_refusal() {
     let material = material();
     let roots = roots_from_pem(material.ca_pem.as_bytes(), "test CA").expect("roots");
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(certs::configured_tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
         .with_no_client_auth()
         .with_single_cert(material.chain, material.key)
         .expect("a server config");

@@ -188,7 +188,7 @@ pub(crate) async fn new_for_test(
     timeout: Duration,
 ) -> Result<OpenAiModels, DiscoveryError> {
     #[cfg(not(feature = "fips"))]
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(certs::ring_tls_provider().install_default());
 
     let uri = parse_url(url)?;
     let endpoint = endpoint_resolution::resolve_endpoint_for_test(&uri, timeout)
@@ -411,7 +411,7 @@ mod tests {
 
     async fn test_client() -> ModelClient {
         #[cfg(not(feature = "fips"))]
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(certs::ring_tls_provider().install_default());
 
         let uri = parse_url("http://127.0.0.1:1/v1/models").unwrap_or_else(|_| std::process::abort());
         let endpoint = endpoint_resolution::resolve_endpoint_for_test(&uri, Duration::from_secs(5))

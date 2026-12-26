@@ -1378,7 +1378,7 @@ mod tests {
     /// see `probe_via_pipeline_for_tests` in `integration_tests` for why.
     fn install_test_crypto_provider() {
         #[cfg(not(feature = "fips"))]
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(certs::ring_tls_provider().install_default());
     }
 
     #[tokio::test]
@@ -1703,7 +1703,7 @@ mod integration_tests {
         // Idempotent: a second install attempt just returns `Err`, which is
         // exactly what happens when multiple tests in this binary race here.
         #[cfg(not(feature = "fips"))]
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(certs::ring_tls_provider().install_default());
 
         let resolved = match resolve_endpoint_for_probe(request.endpoint, request.timeout).await {
             Ok(resolved) => resolved,

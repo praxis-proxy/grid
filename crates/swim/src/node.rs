@@ -868,7 +868,8 @@ mod tests {
     /// verifier needs, independent of *how* a real deployment would source
     /// or pin this key material (grid#75, still open).
     fn generate_signing_key_and_pubkey() -> (Vec<u8>, Vec<u8>) {
-        let key_pair = rcgen::KeyPair::generate().unwrap_or_else(|_| std::process::abort());
+        let key_pair =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap_or_else(|_| std::process::abort());
         let pkcs8_der = key_pair.serialize_der();
         let params = rcgen::CertificateParams::new(vec!["spike.grid.internal".to_owned()])
             .unwrap_or_else(|_| std::process::abort());

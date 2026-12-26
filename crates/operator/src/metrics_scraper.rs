@@ -876,6 +876,10 @@ mod tests {
             .unwrap();
         let server_key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes()).unwrap();
 
+        let provider = certs::configured_tls_provider();
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap();
         let server_config = if let Some(ca) = client_ca_pem {
             let mut root_store = rustls::RootCertStore::empty();
             let ca_certs = CertificateDer::pem_slice_iter(ca.as_bytes())
@@ -884,15 +888,15 @@ mod tests {
             for cert in &ca_certs {
                 root_store.add(cert.clone()).unwrap();
             }
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider)
                 .build()
                 .unwrap();
-            rustls::ServerConfig::builder()
+            builder
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(server_certs, server_key)
                 .unwrap()
         } else {
-            rustls::ServerConfig::builder()
+            builder
                 .with_no_client_auth()
                 .with_single_cert(server_certs, server_key)
                 .unwrap()

@@ -5610,7 +5610,7 @@ mod tests {
             .expect("fixture");
         let chain = vec![CertificateDer::from_pem_slice(client.cert_pem.as_bytes()).expect("fixture")];
         let key = PrivateKeyDer::from_pem_slice(client.key_pem.as_bytes()).expect("fixture");
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(certs::ring_tls_provider()))
             .with_safe_default_protocol_versions()
             .expect("fixture")
             .with_root_certificates(roots)

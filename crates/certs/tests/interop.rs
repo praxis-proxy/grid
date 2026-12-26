@@ -204,9 +204,11 @@ fn generate_csr_carries_only_a_name_and_a_key_the_server_signs() {
 
     let ca = generate_ca("grid-ca").expect("test fixture");
     let request = certs::generate_csr("site-d").expect("a well-formed request must generate");
-    assert!(
-        request.key_pem.contains("PRIVATE KEY"),
-        "the requester keeps a usable key"
+    let key = KeyPair::from_pem(&request.key_pem).expect("the requester keeps a usable key");
+    assert_eq!(
+        key.algorithm(),
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        "a Grid-generated enrollment identity must be able to sign SWIM broadcasts"
     );
     let der = pem::parse(&request.csr_pem).expect("pem");
     let (_rest, csr) = X509CertificationRequest::from_der(der.contents()).expect("parse");

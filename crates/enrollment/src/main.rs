@@ -420,7 +420,7 @@ async fn warn_if_serving_cert_expiring(cert_path: &str, last: &mut Option<std::t
 fn load_tls(cert: &str, key: &str, grid_ca_pem: &str) -> Result<TlsConfig, Box<dyn std::error::Error>> {
     // Install the ring provider process-wide, as the operator does, before rustls
     // builds any configuration.
-    if rustls::crypto::ring::default_provider().install_default().is_err() {
+    if certs::ring_tls_provider().install_default().is_err() {
         tracing::debug!("a rustls crypto provider was already installed");
     }
     Ok(enrollment::tls::server_config(

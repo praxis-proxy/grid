@@ -320,7 +320,7 @@ mod tests {
 
     /// The scraper builds on the process provider; tests install ring, as the gateway installs OpenSSL.
     fn install_ring() {
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(certs::ring_tls_provider().install_default());
     }
 
     use super::*;
@@ -340,7 +340,7 @@ mod tests {
         key: PrivateKeyDer<'static>,
         response: Vec<u8>,
     ) -> String {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = certs::ring_tls_provider();
         let config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("versions")
@@ -375,11 +375,11 @@ mod tests {
             .expect("root");
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(certs::ring_tls_provider()),
         )
         .build()
         .expect("verifier");
-        let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = ServerConfig::builder_with_provider(Arc::new(certs::ring_tls_provider()))
             .with_safe_default_protocol_versions()
             .expect("versions")
             .with_client_cert_verifier(verifier)
@@ -743,7 +743,7 @@ mod tests {
     /// A grid-CA-signed TLS peer that sends response headers then stalls the body
     /// forever, for the slowloris body-read-deadline test.
     async fn mock_tls_peer_stalls_body(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> String {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = certs::ring_tls_provider();
         let config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("versions")

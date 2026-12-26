@@ -58,7 +58,7 @@ tracing = { optional = true, workspace = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
-certs = { path = "../certs", default-features = false, features = ["verifier", "rcgen"] }
+certs = { path = "../certs", default-features = false, features = ["verifier", "rcgen", "ring-provider"] }
 rustls = { workspace = true, features = ["ring"] }
 serde_yaml = { workspace = true }
 tokio = { workspace = true, features = [

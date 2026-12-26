@@ -162,7 +162,7 @@ mod tests {
     /// expects for verification, mirroring how a `GridSite`'s certificate
     /// key material is produced by `certs::generate`.
     fn generate_key_and_raw_pubkey() -> (Vec<u8>, Vec<u8>) {
-        let key_pair = KeyPair::generate().unwrap_or_else(|_| std::process::abort());
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap_or_else(|_| std::process::abort());
         let pkcs8_der = key_pair.serialize_der();
         let params = rcgen::CertificateParams::new(vec!["spike.grid.internal".to_owned()])
             .unwrap_or_else(|_| std::process::abort());
