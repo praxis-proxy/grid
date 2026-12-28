@@ -14,6 +14,8 @@ tests:
           path: spec.template.spec.containers[?(@.name == "praxis")].startupProbe
       - notExists:
           path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "PRAXIS_MODELCAR_DIGEST")]
+      - notExists:
+          path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "RAYON_NUM_THREADS")]
       - notContains:
           path: spec.template.spec.volumes[?(@.name == "config")].configMap.items
           content: {key: delivery.json, path: delivery.json}
@@ -46,7 +48,13 @@ tests:
           value: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
       - equal:
           path: spec.template.spec.containers[?(@.name == "praxis")].env[?(@.name == "RAYON_NUM_THREADS")].value
-          value: "1"
+          value: "8"
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].resources.requests
+          value: {cpu: "8", memory: 8Gi}
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "praxis")].resources.limits
+          value: {cpu: "8", memory: 8Gi}
       - contains:
           path: spec.template.spec.volumes[?(@.name == "config")].configMap.items
           content: {key: delivery.json, path: delivery.json}
@@ -142,6 +150,15 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: semanticClassifier reserves env PRAXIS_MODELCAR_MANIFEST_SHA256
+
+  - it: rejects overriding the ModelCar Rayon thread count
+    values: [fixtures/modelcar-values.yaml]
+    set:
+      env:
+        - {name: RAYON_NUM_THREADS, value: "1"}
+    asserts:
+      - failedTemplate:
+          errorMessage: semanticClassifier reserves env RAYON_NUM_THREADS
 
   - it: rejects a conflicting model mount
     values: [fixtures/modelcar-values.yaml]

@@ -522,10 +522,15 @@ non-root `USER` or set `podSecurityContext.runAsUser` to a non-root UID that bot
 images support. The init container stages the v1 file set to a
 disk-backed volume. The gateway receives a read-only mount of the completed
 directory. Praxis checks the verified release manifest against the mounted files
-and the configured producer and policy before starting. Use the gateway
-release's resource requests, limits and placement.
+and the configured producer and policy before starting. When ModelCar is enabled,
+the chart sets `RAYON_NUM_THREADS=8` on the gateway and reserves that environment
+variable. To reproduce the [measured configuration], set both requests and limits
+on the gateway container to 8 CPU and 8 GiB of memory. Use the placement specified
+for the gateway release.
 Check artifact provenance and the referenced ConfigMap contents outside Helm
 before applying the release.
+
+[measured configuration]: https://github.com/praxis-proxy/ai/issues/2660#issuecomment-8147547171
 
 These sections describe settings that matter only for particular setups.
 

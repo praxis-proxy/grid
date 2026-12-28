@@ -283,7 +283,7 @@ spec:
             - name: PRAXIS_MODELCAR_MANIFEST_SHA256
               value: {{ .Values.semanticClassifier.modelCar.manifestSha256 | quote }}
             - name: RAYON_NUM_THREADS
-              value: "1"
+              value: "8"
             {{- end }}
             {{- if $rustLog }}
             - name: RUST_LOG
