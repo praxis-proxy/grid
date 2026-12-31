@@ -28,7 +28,7 @@ use crate::{
         grid_network::{GridNetwork, PeerTrustMode},
         inference_provider::ConditionStatus,
     },
-    metrics,
+    metrics::{self, SiteIdentityRenewalResult},
     operator_config::{BundleRef, ConfigWatch, Loaded, Rotation, Section, SignerEndpoint, Snapshot},
     shutdown::Shutdown,
 };
@@ -134,9 +134,9 @@ pub(super) enum RenewError {
 
 impl RenewError {
     /// Metric label.
-    const fn result(&self) -> &'static str {
+    const fn result(&self) -> SiteIdentityRenewalResult {
         match self {
-            Self::Unauthenticated(_) | Self::Refused(_) => "refused",
+            Self::Unauthenticated(_) | Self::Refused(_) => SiteIdentityRenewalResult::Refused,
             Self::Missing(_)
             | Self::Material(_)
             | Self::Kube(_)
@@ -146,7 +146,7 @@ impl RenewError {
             | Self::Untrusted(_)
             | Self::NeedsPassthrough(_)
             | Self::SignerLapsed(_)
-            | Self::StoodDown => "failed",
+            | Self::StoodDown => SiteIdentityRenewalResult::Failed,
         }
     }
 }
@@ -1577,12 +1577,12 @@ fn settle(checked: &Result<Checked, RenewError>, last: &mut Option<String>, fail
 fn report(checked: &Result<Checked, RenewError>, changed: bool, wait: Duration) {
     match checked {
         Ok(Checked::Renewed(until)) => {
-            metrics::record_site_identity_renewal("rotated");
+            metrics::record_site_identity_renewal(SiteIdentityRenewalResult::Rotated);
             tracing::info!(not_after = %until, "site identity rotated");
         },
         Ok(Checked::Waiting(at)) if changed => tracing::info!(renew_after = %at, "site identity rotation scheduled"),
         Ok(Checked::Expired(at)) if changed => {
-            metrics::record_site_identity_renewal("expired");
+            metrics::record_site_identity_renewal(SiteIdentityRenewalResult::Expired);
             tracing::error!(
                 not_after = %at,
                 "site identity expired and cannot rotate; re-enroll this site with a new site token"

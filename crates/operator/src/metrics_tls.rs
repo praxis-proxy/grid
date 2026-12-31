@@ -305,10 +305,6 @@ pub async fn serve_tls(
 }
 
 /// Handshake one connection and serve HTTP/1.1 on it, holding `_slot` until it closes.
-#[cfg_attr(
-    not(feature = "fips"),
-    expect(clippy::large_stack_frames, reason = "async future over a rustls handshake")
-)]
 async fn serve_connection(
     tcp: tokio::net::TcpStream,
     remote: std::net::SocketAddr,

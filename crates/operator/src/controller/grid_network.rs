@@ -791,7 +791,7 @@ async fn publication_order(
     }
     Ok(ctx
         .signal_sequence
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |value| value.checked_add(1),
@@ -2137,10 +2137,6 @@ async fn adopt_status_grid_id(network: &GridNetwork, client: &Client) -> Result<
 }
 
 /// Add or remove the SWIM-withdrawal finalizer without changing other finalizers.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async Kubernetes API calls carry large request and response values"
-)]
 async fn patch_withdrawal_finalizer(
     network: &GridNetwork,
     client: &Client,
@@ -2214,10 +2210,6 @@ fn set_withdrawal_finalizer(finalizers: &mut Vec<String>, present: bool) -> bool
 #[expect(
     clippy::cognitive_complexity,
     reason = "finalizer lifecycle has explicit branches for every safe deletion outcome"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async Kubernetes finalizer patching carries API request and response values"
 )]
 async fn reconcile_deleting_grid_network(
     network: &GridNetwork,
@@ -3277,8 +3269,14 @@ fn config_enrolls(config: &crate::operator_config::Snapshot) -> bool {
 /// Generates both together so the CA is available for signing the site
 /// certificate. Never replaces an existing CA: one that enrollment or bootstrap
 /// wrote is the grid's, and a new one would split it.
+#[cfg_attr(
+    not(feature = "fips"),
+    expect(
+        clippy::large_stack_frames,
+        reason = "the default TLS build holds certificate material through Kubernetes Secret writes"
+    )
+)]
 #[expect(
-    clippy::large_stack_frames,
     clippy::cognitive_complexity,
     reason = "decide, then create the CA and the identity it signs, as one step"
 )]
@@ -3410,11 +3408,12 @@ fn publish_site_phases(sites: &[GridSite]) {
 
 /// Each site's name and the phase its printer column shows. No status yet is Pending,
 /// the phase a new `GridSite` starts in.
-fn site_phases(sites: &[GridSite]) -> impl Iterator<Item = (&str, &'static str)> {
+fn site_phases(sites: &[GridSite]) -> impl Iterator<Item = (&str, GridSitePhase)> {
     sites.iter().filter_map(|site| {
-        let phase = site.status.as_ref().map_or("Pending", |status| {
-            crate::controller::grid_site::phase_label(&status.phase)
-        });
+        let phase = site
+            .status
+            .as_ref()
+            .map_or(GridSitePhase::Pending, |status| status.phase.clone());
         Some((site.metadata.name.as_deref()?, phase))
     })
 }
@@ -4150,7 +4149,7 @@ fn gateway_dials(
     let sites: BTreeMap<&str, &str> = overlay
         .candidates
         .iter()
-        .filter(|candidate| candidate.kind == routing_overlay::CANDIDATE_KIND)
+        .filter(|candidate| candidate.kind == routing_overlay::CandidateKind::InferenceModel)
         .map(|candidate| (candidate.cluster.as_str(), candidate.site.as_str()))
         .collect();
     let (mut dials, unrendered) = consumer_config::dial_specs(&endpoints, &sites, &overlay.local_site);
@@ -4914,10 +4913,6 @@ fn inactive_consumer_config_map_name(base: &str, active: &str) -> String {
 #[expect(
     clippy::too_many_arguments,
     reason = "the exact GridNetwork/gateway inputs define this immutable render"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "render result crosses the optional delegated async boundary"
 )]
 async fn apply_consumer_config_for_gateway(
     overlay: &routing_overlay::RoutingOverlay,
@@ -7349,7 +7344,7 @@ fn withdraw_refused(overlay: &mut routing_overlay::RoutingOverlay, refused: &[de
         return;
     }
     let (withdrawn, kept): (Vec<_>, Vec<_>) = overlay.candidates.drain(..).partition(|candidate| {
-        candidate.kind == routing_overlay::CANDIDATE_KIND
+        candidate.kind == routing_overlay::CandidateKind::InferenceModel
             && refused
                 .iter()
                 .any(|refusal| refusal.cluster == candidate.cluster && refusal.site == candidate.site)
@@ -8042,10 +8037,6 @@ fn already_recorded_invalid(existing: Option<&GridSiteStatus>, message: &str) ->
 #[expect(
     clippy::cognitive_complexity,
     reason = "three sequential match arms, each a distinct security invariant (store/reject/security-log); splitting further would fragment cohesive I/O steps rather than reduce complexity"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "async future over Kubernetes API types with serde_json values"
 )]
 async fn reconcile_site_cert_pem(
     api: &Api<GridSite>,
@@ -11002,7 +10993,11 @@ mod tests {
         ];
         assert_eq!(
             site_phases(&sites).collect::<Vec<_>>(),
-            [("hub", "Active"), ("east", "Pending"), ("west", "Unreachable")]
+            [
+                ("hub", GridSitePhase::Active),
+                ("east", GridSitePhase::Pending),
+                ("west", GridSitePhase::Unreachable)
+            ]
         );
     }
 
@@ -13864,7 +13859,7 @@ mod tests {
         let local = |cluster: &str| {
             let mut local = topology_candidate(cluster, "site-a");
             local.stable_id = Some(crate::resources::geography::compute_stable_id(
-                routing_overlay::CANDIDATE_KIND,
+                routing_overlay::CandidateKind::InferenceModel.as_str(),
                 "model-x",
                 "site-a",
                 cluster,
@@ -13982,7 +13977,7 @@ mod tests {
         let mut gw = make_gw_ref("inference-gw", "praxis-system");
         gw.praxis_config = Some(make_consumer_config("praxis-consumer-config"));
         let mut tool = topology_candidate("prov-b", "site-b");
-        tool.kind = "mcp_tool".to_owned();
+        tool.kind = routing_overlay::CandidateKind::McpTool;
         let mut overlay = routing_overlay::RoutingOverlay {
             network: "net".to_owned(),
             local_site: "site-a".to_owned(),
@@ -15230,7 +15225,9 @@ mod tests {
             "the inactive-site provider carries tools so it would produce candidates if not filtered"
         );
         assert!(
-            excluded_candidates.iter().all(|c| c.kind == "mcp_tool"),
+            excluded_candidates
+                .iter()
+                .all(|c| c.kind == routing_overlay::CandidateKind::McpTool),
             "candidates from a tool provider must be mcp_tool kind"
         );
     }

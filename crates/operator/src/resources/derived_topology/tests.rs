@@ -964,7 +964,7 @@ fn a_cluster_with_no_provider_and_no_site_resolves_to_nothing() {
 #[test]
 fn an_mcp_tool_candidate_is_neither_resolved_nor_refused() {
     let mut tool = candidate("prov-ghost", "site-ghost");
-    tool.kind = "mcp_tool".to_owned();
+    tool.kind = CandidateKind::McpTool;
     let resolution = resolve(&[tool], &[], &decl(&[], &[], "site-a"));
     assert!(resolution.resolved.is_empty() && resolution.refused.is_empty());
 }

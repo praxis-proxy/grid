@@ -16,7 +16,7 @@ use crate::{
         grid_site::{EgressTls, EgressTlsMode, GridSite},
         inference_provider::InferenceProvider,
     },
-    resources::routing_overlay::{CANDIDATE_KIND, RoutingCandidate, is_explicitly_unavailable, routing_identity},
+    resources::routing_overlay::{CandidateKind, RoutingCandidate, is_explicitly_unavailable, routing_identity},
 };
 
 /// Clusters each member site's catalog offers, by site.
@@ -197,7 +197,7 @@ pub(crate) fn resolve(
     // Only inference candidates render a load balancer cluster.
     let clusters: BTreeSet<(&str, &str)> = candidates
         .iter()
-        .filter(|candidate| candidate.kind == CANDIDATE_KIND)
+        .filter(|candidate| candidate.kind == CandidateKind::InferenceModel)
         .map(|candidate| (candidate.cluster.as_str(), candidate.site.as_str()))
         .collect();
     let twice = clusters_at_two_sites(&clusters);

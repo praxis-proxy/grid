@@ -199,7 +199,7 @@ installation contract needs one.
 
 The `grid-operator` image is built with a multi-stage Containerfile:
 
-- **Build stage**: `rust:1.96-alpine` copies the whole workspace (`COPY . .`)
+- **Build stage**: `rust:1.100.1-alpine` copies the whole workspace (`COPY . .`)
   and runs one `cargo build` for the operator, with BuildKit cache mounts on the
   Cargo registry and the target directory keeping incremental compiles fast.
 - **Runtime stage**: `alpine:3.23` contains only CA certificates, a non-root

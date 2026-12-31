@@ -15,6 +15,7 @@ use std::{
 };
 
 use futures::StreamExt as _;
+pub use grid_signals::exposition::{PROVIDER_LABEL, SITE_LABEL};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub use crate::crd::grid_network::PeerTrustMode;
@@ -35,12 +36,6 @@ pub const SIGNALS_PATH: &str = "/v1/site/signals";
 
 /// Response header naming the serving site's membership source, `Swim` or `Local`.
 pub const MEMBERSHIP_HEADER: &str = "x-grid-membership";
-
-/// Label naming the site a sample was observed at.
-pub const SITE_LABEL: &str = "grid_site";
-
-/// Label naming the provider a sample was observed from.
-pub const PROVIDER_LABEL: &str = "grid_provider";
 
 /// Whether a metric name is one component of a histogram or summary.
 fn is_aggregate_part(metric: &str) -> bool {
@@ -1980,7 +1975,7 @@ impl PollPeers {
                         break;
                     }
                     if counted == Counted::Yes {
-                        crate::metrics::record_peer_retry(peer, outcome.as_str());
+                        crate::metrics::record_peer_retry(peer, outcome);
                     }
                     if !self.wait_before_retry(peer, attempt, started, budget).await {
                         return (RequestOutcome::Cancelled, None, status);
@@ -2233,13 +2228,7 @@ impl<'poll> PollGuard<'poll> {
             return;
         }
         self.recorded = true;
-        crate::metrics::record_peer_poll(
-            self.peer,
-            outcome.as_str(),
-            self.started.elapsed(),
-            bytes,
-            self.slow_after,
-        );
+        crate::metrics::record_peer_poll(self.peer, outcome, self.started.elapsed(), bytes, self.slow_after);
         // Reachability is claimed only when the poll concluded: a cancelled
         // poll learned nothing, and marking it down would fake an outage.
         if outcome != RequestOutcome::Cancelled {
@@ -2315,25 +2304,25 @@ const PEER_SIGNAL_NAMES: [&str; 22] = [
     crate::latency::TTFT_P90_SIGNAL,
     crate::latency::TPOT_SIGNAL,
     crate::latency::ERROR_RATIO_SIGNAL,
-    "inference_pool_average_queue_size",
-    "llm_d_epp_average_queue_size",
-    "inference_pool_average_running_requests",
-    "llm_d_epp_average_running_requests",
-    "inference_pool_average_kv_cache_utilization",
-    "llm_d_epp_average_kv_cache_utilization",
+    grid_signals::llm_d::INFERENCE_POOL_QUEUE,
+    grid_signals::llm_d::LLM_D_QUEUE,
+    grid_signals::llm_d::INFERENCE_POOL_RUNNING,
+    grid_signals::llm_d::LLM_D_RUNNING,
+    grid_signals::llm_d::INFERENCE_POOL_KV_CACHE,
+    grid_signals::llm_d::LLM_D_KV_CACHE,
     // The deviation across a pool's units, which a gateway reads beside the mean. Without it
     // a remote site is routed from the mean alone and one hot unit stays hidden behind it.
-    "llm_d_epp_std_dev_kv_cache_utilization",
-    "llm_d_epp_ready_endpoints",
-    "inference_pool_ready_pods",
+    grid_signals::llm_d::LLM_D_KV_CACHE_SPREAD,
+    grid_signals::llm_d::LLM_D_READY_ENDPOINTS,
+    grid_signals::llm_d::INFERENCE_POOL_READY_PODS,
     // What a gateway reads as a backlog beside the averages, and the per-unit series whose
     // disappearance tells a drained pool from one whose gauges froze.
-    "llm_d_epp_flow_control_queue_size",
-    "inference_pool_per_pod_queue_size",
-    "llm_d_epp_per_endpoint_queue_size",
+    grid_signals::llm_d::LLM_D_FLOW_CONTROL_QUEUE,
+    grid_signals::llm_d::INFERENCE_POOL_PER_POD_QUEUE,
+    grid_signals::llm_d::LLM_D_PER_ENDPOINT_QUEUE,
     // The EPP's own detector reading, published only with flow control on, preferred by the
     // gateway over its own approximation. Not a share: it reads above one when oversubscribed.
-    "llm_d_epp_flow_control_pool_saturation",
+    grid_signals::llm_d::LLM_D_POOL_SATURATION,
 ];
 
 /// Most providers a hub keeps from one peer, so a peer cannot grow the hub's series without
@@ -2548,9 +2537,9 @@ const UNIT_SIGNALS: [&str; 6] = [
     crate::readiness::KV_CACHE_SIGNAL,
     // KV utilization is a fraction, and a provider publishing a percentage would otherwise
     // read as a hundred times saturated.
-    "llm_d_epp_average_kv_cache_utilization",
-    "inference_pool_average_kv_cache_utilization",
-    "llm_d_epp_std_dev_kv_cache_utilization",
+    grid_signals::llm_d::LLM_D_KV_CACHE,
+    grid_signals::llm_d::INFERENCE_POOL_KV_CACHE,
+    grid_signals::llm_d::LLM_D_KV_CACHE_SPREAD,
 ];
 
 /// Whether a hub accepts the value: finite, non-negative, and at most one for a share.
@@ -2581,17 +2570,49 @@ fn valid_provider(provider: &str) -> bool {
 }
 
 /// Why a hub refuses `observation` from a peer, `None` when it accepts it.
-fn refusal(observation: &Observation) -> Option<&'static str> {
+/// Closed reason set for `grid_peer_signals_refused_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerSignalRefusal {
+    /// The peer exceeded its provider-slot cap.
+    ProviderCap,
+    /// The metric name is outside the relay allowlist.
+    Name,
+    /// The `grid_provider` label is missing or invalid.
+    Provider,
+    /// The sample value is outside the accepted range.
+    Value,
+    /// The sample names a different originating site.
+    RelayedSite,
+    /// The sample timestamp is outside the accepted clock-skew bounds.
+    Skew,
+}
+
+impl PeerSignalRefusal {
+    /// Prometheus label value.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderCap => "provider_cap",
+            Self::Name => "name",
+            Self::Provider => "provider",
+            Self::Value => "value",
+            Self::RelayedSite => "relayed_site",
+            Self::Skew => "skew",
+        }
+    }
+}
+
+/// Why a peer sample is refused, when it is.
+fn refusal(observation: &Observation) -> Option<PeerSignalRefusal> {
     if !PEER_SIGNAL_NAMES.contains(&observation.metric.as_str()) {
-        Some("name")
+        Some(PeerSignalRefusal::Name)
     } else if observation
         .labels
         .get(PROVIDER_LABEL)
         .is_none_or(|provider| !valid_provider(provider))
     {
-        Some("provider")
+        Some(PeerSignalRefusal::Provider)
     } else if !in_range(observation) {
-        Some("value")
+        Some(PeerSignalRefusal::Value)
     } else {
         None
     }
@@ -2665,7 +2686,7 @@ fn bound_peer(observations: Vec<Observation>, peer: &str, slots: &mut Slots) -> 
             .is_some_and(|provider| accepted.contains(provider))
     });
     for _ in kept.len()..before {
-        crate::metrics::record_peer_signal_refused(peer, "provider_cap");
+        crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::ProviderCap);
     }
     kept
 }
@@ -2676,12 +2697,12 @@ fn project_peer(observations: Vec<Observation>, peer: &str) -> Vec<Observation> 
     let mut projected = BTreeMap::<String, usize>::new();
     for observation in observations {
         match refusal(&observation) {
-            Some("name") => {
+            Some(PeerSignalRefusal::Name) => {
                 if let Some(provider) = observation.labels.get(PROVIDER_LABEL) {
                     let removed = projected.entry(provider.clone()).or_default();
                     *removed = removed.saturating_add(1);
                 }
-                crate::metrics::record_peer_signal_refused(peer, "name");
+                crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::Name);
             },
             Some(reason) => crate::metrics::record_peer_signal_refused(peer, reason),
             None => kept.push(observation),
@@ -2726,7 +2747,7 @@ fn stamp_origin(observations: Vec<Observation>, peer: &str) -> Vec<Observation> 
     for mut observation in observations {
         match observation.labels.get(SITE_LABEL) {
             Some(site) if site != peer => {
-                crate::metrics::record_peer_signal_refused(peer, "relayed_site");
+                crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::RelayedSite);
             },
             _ => {
                 observation.labels.insert(SITE_LABEL.to_owned(), peer.to_owned());
@@ -3106,7 +3127,7 @@ fn reexpress_peer_ages(
                 kept.push(metadata);
             }
             rejected = rejected.saturating_add(1);
-            crate::metrics::record_peer_signal_refused(peer, "skew");
+            crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::Skew);
             continue;
         }
         let age = match (date_ms, observation.timestamp_ms.take()) {
@@ -3122,7 +3143,7 @@ fn reexpress_peer_ages(
                 metadata.age = Duration::from_millis(86_400_001);
                 kept.push(metadata);
             }
-            crate::metrics::record_peer_signal_refused(peer, "skew");
+            crate::metrics::record_peer_signal_refused(peer, PeerSignalRefusal::Skew);
             rejected = rejected.saturating_add(1);
         }
     }
@@ -6666,21 +6687,13 @@ q{pool=\"d\"} 0.35
 
     /// Every cache reading the gateway can read crosses the relay, and is bounded as a share.
     ///
-    /// The two lists are easy to update apart: a name added to one and not the other either
-    /// never reaches a peer, or reaches it as a percentage that the gateway then refuses. Both
-    /// drop the reading silently, so the gateway routes a remote site from whatever is left.
+    /// The gateway and this relay use the same `grid_signals::llm_d` names, so the test checks
+    /// the shared contract rather than scraping the gateway source.
     #[test]
     fn every_cache_reading_the_gateway_takes_is_relayed_and_bounded() {
-        const GATEWAY: &str = include_str!("../../gateway/crates/ai-grid-filters/src/signals/llm_d.rs");
-
-        let names: Vec<&str> = GATEWAY
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .filter(|part| part.contains("kv_cache_utilization"))
-            .collect();
-        assert!(
-            names.len() >= 3,
-            "found only {names:?}, the scan is not reading the gateway's series"
-        );
+        let names = grid_signals::llm_d::KV_METRICS
+            .into_iter()
+            .chain([grid_signals::llm_d::LLM_D_KV_CACHE_SPREAD]);
         for name in names {
             assert!(
                 PEER_SIGNAL_NAMES.contains(&name),
@@ -6695,9 +6708,7 @@ q{pool=\"d\"} 0.35
 
     #[test]
     fn the_epp_pool_saturation_the_gateway_prefers_is_relayed_unbounded() {
-        const GATEWAY: &str = include_str!("../../gateway/crates/ai-grid-filters/src/signals/llm_d.rs");
-        let name = "llm_d_epp_flow_control_pool_saturation";
-        assert!(GATEWAY.contains(name), "the gateway no longer reads {name}");
+        let name = grid_signals::llm_d::LLM_D_POOL_SATURATION;
         assert!(
             PEER_SIGNAL_NAMES.contains(&name),
             "{name} is read by the gateway but never relayed"
@@ -6720,7 +6731,7 @@ q{pool=\"d\"} 0.35
         let invalid_spread = peer_sample("llm_d_epp_std_dev_kv_cache_utilization", "pool-b", 1.01);
         assert_eq!(
             refusal(&invalid_spread),
-            Some("value"),
+            Some(PeerSignalRefusal::Value),
             "the KV-cache spread is a normalized share and must stay within one"
         );
     }
@@ -6729,7 +6740,13 @@ q{pool=\"d\"} 0.35
     fn resolved_provider_kv_cache_signal_rejects_out_of_range_peer_values() {
         let name = crate::readiness::KV_CACHE_SIGNAL;
         assert_eq!(refusal(&peer_sample(name, "pool-b", 0.6)), None);
-        assert_eq!(refusal(&peer_sample(name, "pool-b", 1.01)), Some("value"));
-        assert_eq!(refusal(&peer_sample(name, "pool-b", -0.01)), Some("value"));
+        assert_eq!(
+            refusal(&peer_sample(name, "pool-b", 1.01)),
+            Some(PeerSignalRefusal::Value)
+        );
+        assert_eq!(
+            refusal(&peer_sample(name, "pool-b", -0.01)),
+            Some(PeerSignalRefusal::Value)
+        );
     }
 }

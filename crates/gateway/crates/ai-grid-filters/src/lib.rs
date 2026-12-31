@@ -14,6 +14,7 @@ mod dial;
 #[cfg(test)]
 mod flow;
 mod geo;
+mod headers;
 mod health;
 mod metadata;
 mod pin;

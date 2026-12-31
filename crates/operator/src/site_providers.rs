@@ -1031,11 +1031,7 @@ mod tests {
             let first = local.rendered(reader).unwrap_or_else(|| std::process::abort());
             assert_eq!(first.version, digest(&first.body), "rendered together");
             let again = local.rendered(reader).unwrap_or_else(|| std::process::abort());
-            assert_eq!(
-                (again.body, again.version),
-                (first.body.clone(), first.version.clone()),
-                "kept"
-            );
+            assert_eq!((again.body, again.version), (first.body, first.version), "kept");
         }
         let before = local.rendered(Reader::Local).unwrap_or_else(|| std::process::abort());
         local.replace("net", vec![wire("a", &[]), wire("b", &[])]);

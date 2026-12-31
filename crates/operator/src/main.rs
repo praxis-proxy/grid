@@ -82,6 +82,7 @@ use operator::{
     },
     error::OperatorError,
     gateway,
+    metrics::{PeerCatalogOutcome, SignalsShedLimit},
     resources::tls_backend::{self, ServerTlsConfig},
     served_models, swim_advertise,
     swim_endpoint::{SwimEndpoint, resolve_endpoint, resolve_endpoint_list_partial},
@@ -833,7 +834,6 @@ async fn resolve_grid_modes(
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
-    clippy::large_stack_frames,
     reason = "sequential env-var parsing + runtime startup; splitting would obscure the startup sequence"
 )]
 async fn maybe_start_swim(
@@ -1501,10 +1501,6 @@ fn revision_renewer(client: Client, site_name: String) -> swim_runtime::Revision
 }
 
 /// Persist the lease `plan` makes from the held revision and generation marks, before any of it is used.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the Kubernetes read/create/replace CAS loop keeps each conflict and fail-closed path explicit"
-)]
 async fn cas_revision_lease(
     client: &Client,
     site_name: &str,
@@ -2717,21 +2713,21 @@ impl Admission {
         self.size_for_members();
         let held = Arc::clone(&self.slots)
             .try_acquire_owned()
-            .map_err(|_full| "total")
+            .map_err(|_full| SignalsShedLimit::Total)
             .and_then(|slot| {
                 let turn = Arc::clone(&self.handshakes)
                     .try_acquire_owned()
-                    .map_err(|_full| "handshake")?;
-                let source = self.sources.acquire(remote.ip()).ok_or("source")?;
-                let silent = self.silent.acquire(remote.ip()).ok_or("silent")?;
+                    .map_err(|_full| SignalsShedLimit::Handshake)?;
+                let source = self.sources.acquire(remote.ip()).ok_or(SignalsShedLimit::Source)?;
+                let silent = self.silent.acquire(remote.ip()).ok_or(SignalsShedLimit::Silent)?;
                 Ok((slot, turn, source, silent))
             });
-        held.inspect_err(|limit| shed(remote, limit, &self.warned)).ok()
+        held.inspect_err(|limit| shed(remote, *limit, &self.warned)).ok()
     }
 }
 
 /// Record a shed connection, warning at most once per [`SIGNALS_SHED_WARN_EVERY`].
-fn shed(remote: SocketAddr, limit: &str, warned: &std::sync::Mutex<Option<std::time::Instant>>) {
+fn shed(remote: SocketAddr, limit: SignalsShedLimit, warned: &std::sync::Mutex<Option<std::time::Instant>>) {
     operator::metrics::record_signals_shed(limit);
     let quiet = {
         let mut warned = warned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2742,9 +2738,9 @@ fn shed(remote: SocketAddr, limit: &str, warned: &std::sync::Mutex<Option<std::t
         quiet
     };
     if quiet {
-        tracing::debug!(%remote, limit, "signals connection shed");
+        tracing::debug!(%remote, limit = limit.as_str(), "signals connection shed");
     } else {
-        tracing::warn!(%remote, limit, "signals connection limit reached; shedding");
+        tracing::warn!(%remote, limit = limit.as_str(), "signals connection limit reached; shedding");
     }
 }
 
@@ -2976,16 +2972,12 @@ async fn spoke_in_time(
     if matches!(ready, Ok(Ok(bytes_read)) if bytes_read > 0) {
         return true;
     }
-    operator::metrics::record_signals_shed("silent");
+    operator::metrics::record_signals_shed(SignalsShedLimit::Silent);
     tracing::debug!(%remote, "signals connection sent nothing; dropping");
     false
 }
 
 /// Handshake one connection, then serve it with the scope its certificate earns.
-#[cfg_attr(
-    not(feature = "fips"),
-    expect(clippy::large_stack_frames, reason = "async future over a rustls handshake")
-)]
 async fn serve_signals_connection(
     serving: Serving,
     tcp: tokio::net::TcpStream,
@@ -3018,7 +3010,7 @@ async fn serve_signals_connection(
         (Caller::Local, _) => None,
         (_, Some(site)) => {
             let Some(slot) = handshaking.peers.acquire(&site) else {
-                shed(remote, "peer", &handshaking.warned);
+                shed(remote, SignalsShedLimit::Peer, &handshaking.warned);
                 tracing::debug!(%remote, site, "signals site at its connection cap; answering 503");
                 Box::pin(serve_http(
                     stream,
@@ -3337,8 +3329,8 @@ fn local_relay(
     let peers = published
         .peers
         .render_bounded(target, collect, remaining.saturating_sub(site.body.len()), now);
-    operator::metrics::record_relay_truncated("site", &site);
-    operator::metrics::record_relay_truncated("peers", &peers);
+    operator::metrics::record_relay_truncated(operator::metrics::RelayStore::Site, &site);
+    operator::metrics::record_relay_truncated(operator::metrics::RelayStore::Peers, &peers);
     operator::metrics::record_relay_poll_rounds_omitted(rounds.rows_omitted);
     published.relay_capacity.observe(&site, &peers, rounds.rows_omitted);
     let mut body = rounds.body;
@@ -3804,9 +3796,9 @@ impl PeerSignalApply<'_> {
     /// Replace the held catalog with the staged catalog paired to the applied signals.
     fn promote(&mut self, peer: &str, candidate: PendingProviderCatalog) {
         self.catalogs.replace(peer, candidate.providers);
-        operator::metrics::record_peer_catalog(peer, "replaced");
+        operator::metrics::record_peer_catalog(peer, PeerCatalogOutcome::Replaced);
         if candidate.admission_contract.is_some() {
-            operator::metrics::record_peer_catalog(peer, "ranked_promoted");
+            operator::metrics::record_peer_catalog(peer, PeerCatalogOutcome::RankedPromoted);
         }
         match candidate.version {
             Some(version) => self.catalog_versions.insert(peer.to_owned(), version),
@@ -4345,10 +4337,10 @@ impl PeerPoller {
                     && admission_contract.as_deref() == catalog_admission_contracts.get(&site).map(String::as_str)
                     && catalogs.providers_for(&site).as_deref() == Some(providers.as_slice());
                 if same_as_held {
-                    operator::metrics::record_peer_catalog(&site, "unchanged");
+                    operator::metrics::record_peer_catalog(&site, PeerCatalogOutcome::Unchanged);
                     pending_catalogs.remove(&site);
                 } else {
-                    operator::metrics::record_peer_catalog(&site, "staged");
+                    operator::metrics::record_peer_catalog(&site, PeerCatalogOutcome::Staged);
                     pending_catalogs.insert(
                         site,
                         PendingProviderCatalog {
@@ -4360,7 +4352,7 @@ impl PeerPoller {
                 }
             } else {
                 catalogs.replace(&site, providers);
-                operator::metrics::record_peer_catalog(&site, "replaced");
+                operator::metrics::record_peer_catalog(&site, PeerCatalogOutcome::Replaced);
                 match version {
                     Some(version) => catalog_versions.insert(site.clone(), version),
                     None => catalog_versions.remove(&site),
@@ -4447,7 +4439,7 @@ async fn read_catalogs(
                 admission_contract,
             ));
         } else {
-            operator::metrics::record_peer_catalog(&site.name, "failed");
+            operator::metrics::record_peer_catalog(&site.name, PeerCatalogOutcome::Failed);
         }
     });
     let finished = tokio::select! {
@@ -7049,7 +7041,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::significant_drop_tightening, reason = "slots are held to reach the cap")]
     fn peers_never_take_the_local_reserve() {
         let peers = PeerSlots::new(2, 3);
         let held: Vec<PeerSlot> = ["a", "b", "c"].iter().filter_map(|site| peers.acquire(site)).collect();

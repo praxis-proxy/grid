@@ -263,10 +263,9 @@ pub fn parse_swim_key_hex(hex: &str) -> Result<swim::crypto::SwimKey, &'static s
         return Err("contains a character that is not hex");
     }
     let mut key = [0_u8; 32];
-    for (byte, pair) in key.iter_mut().zip(nibbles.chunks_exact(2)) {
-        if let [hi, lo] = pair {
-            *byte = (hi << 4) | lo;
-        }
+    let (pairs, _) = nibbles.as_chunks::<2>();
+    for (byte, [high, low]) in key.iter_mut().zip(pairs) {
+        *byte = (high << 4) | low;
     }
     Ok(key)
 }

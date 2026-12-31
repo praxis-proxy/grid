@@ -293,7 +293,9 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
-    use crate::resources::routing_overlay::{ProjectedCredential, ProjectedCredentialRef, RoutingCandidate};
+    use crate::resources::routing_overlay::{
+        CandidateKind, ProjectedCredential, ProjectedCredentialRef, RoutingCandidate,
+    };
 
     fn minimal_overlay() -> RoutingOverlay {
         RoutingOverlay {
@@ -301,7 +303,7 @@ mod tests {
             local_site: "site-a".to_owned(),
             excluded: Vec::new(),
             candidates: vec![RoutingCandidate {
-                kind: "inference_model".to_owned(),
+                kind: CandidateKind::InferenceModel,
                 name: "model-a".to_owned(),
                 site: "site-a".to_owned(),
                 cluster: "cluster-a".to_owned(),
@@ -331,7 +333,7 @@ mod tests {
             excluded: Vec::new(),
             candidates: vec![
                 RoutingCandidate {
-                    kind: "inference_model".to_owned(),
+                    kind: CandidateKind::InferenceModel,
                     name: "model-east".to_owned(),
                     site: "east-provider".to_owned(),
                     cluster: "sim-east-provider".to_owned(),
@@ -357,7 +359,7 @@ mod tests {
                     capacity_weight: 1,
                 },
                 RoutingCandidate {
-                    kind: "inference_model".to_owned(),
+                    kind: CandidateKind::InferenceModel,
                     name: "model-west".to_owned(),
                     site: "west-provider".to_owned(),
                     cluster: "sim-west-provider".to_owned(),

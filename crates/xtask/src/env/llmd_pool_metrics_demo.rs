@@ -1870,7 +1870,7 @@ fn wait_for_simulator_service_endpoints(context: &str) -> Result<SimulatorReadyR
             && endpoints.not_ready.is_empty()
             && deployment_endpoint_total == endpoints.ready.len()
         {
-            let observation = (endpoints.ready.clone(), ready_replicas);
+            let observation = (endpoints.ready, ready_replicas);
             if previous.as_ref() == Some(&observation) {
                 stable_samples = stable_samples.saturating_add(1);
             } else {
@@ -5536,7 +5536,6 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_prefers_llm_d_epp_metric_names() {
         // The current llm-d-router-endpoint-picker build emits the
         // llm_d_epp_* series; when several series are present it must win.
@@ -5550,7 +5549,6 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_falls_back_to_inference_pool_metric_names() {
         // Older llm-d-inference-scheduler builds expose only inference_pool_*.
         let text = "inference_pool_average_queue_size{name=\"pool-a\"} 4.5\n\
@@ -5561,7 +5559,6 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_falls_back_to_llm_d_router_metric_names() {
         // Some EPP builds only expose the llm_d_router_* series (no
         // inference_pool_* series at all) -- both queue_size and kv_cache
@@ -5575,7 +5572,6 @@ inference_pool_average_kv_cache_utilization{name="pool-a"} 0.35
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "exact literal round-trips in test assertions")]
     fn parse_epp_metrics_defaults_to_zero_when_absent() {
         let epp = parse_epp_metrics("");
         assert_eq!(epp.queue_size, 0.0);

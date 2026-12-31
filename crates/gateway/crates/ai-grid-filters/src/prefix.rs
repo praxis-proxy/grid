@@ -258,8 +258,9 @@ mod tests {
     fn streamed_keys_match_a_one_shot_chain_whatever_the_writes() {
         let stream: Vec<u8> = (0..(BLOCK * 5 + 17)).map(|i| u8::try_from(i % 251).unwrap()).collect();
         let mut last = 0;
-        let want: Vec<u64> = stream
-            .chunks_exact(BLOCK)
+        let (blocks, _) = stream.as_chunks::<BLOCK>();
+        let want: Vec<u64> = blocks
+            .iter()
             .map(|block| {
                 last = xxh64(block, last);
                 last

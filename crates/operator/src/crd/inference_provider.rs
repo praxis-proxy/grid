@@ -806,6 +806,19 @@ pub enum ProviderPhase {
     Unavailable,
 }
 
+impl ProviderPhase {
+    /// Bounded label for this phase in metrics.
+    #[must_use]
+    pub(crate) const fn as_metric_label(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Available => "Available",
+            Self::Degraded => "Degraded",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

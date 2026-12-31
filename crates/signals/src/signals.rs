@@ -675,7 +675,7 @@ impl LoadStore {
     fn admit_new_provider(&self, owner: &str) -> bool {
         if self
             .admitted
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 (count < MAX_PROVIDERS).then(|| count.saturating_add(1))
             })
             .is_err()

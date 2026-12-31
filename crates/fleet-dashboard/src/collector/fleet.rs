@@ -387,7 +387,6 @@ fn count_health(summary: &mut Summary, health: Health) {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 #[expect(clippy::indexing_slicing, reason = "test assertions on known snapshot shapes")]
-#[expect(clippy::float_cmp, reason = "exact values chosen so the arithmetic is exact")]
 mod tests {
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
 

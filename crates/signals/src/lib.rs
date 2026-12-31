@@ -11,6 +11,9 @@ pub mod exposition;
 /// Gateway ingest feedback wire vocabulary.
 pub mod feedback;
 
+/// llm-d EPP metric names shared by the operator and gateway.
+pub mod llm_d;
+
 /// The operator's peer poller rounds, relayed to its own gateway.
 pub mod poller;
 

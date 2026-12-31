@@ -409,8 +409,8 @@ fn materialize_config(source: &Path, images: &Images, cluster_prefix: &str, suff
             let (repository, tag) = split_image(image);
             for (key, value) in [
                 (format!("{prefix}Image"), image.to_owned()),
-                (format!("{prefix}ImageRepo"), repository.clone()),
-                (format!("{prefix}ImageTag"), tag.clone()),
+                (format!("{prefix}ImageRepo"), repository),
+                (format!("{prefix}ImageTag"), tag),
             ] {
                 properties.insert(serde_yaml::Value::String(key), serde_yaml::Value::String(value));
             }

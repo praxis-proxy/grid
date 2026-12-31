@@ -395,7 +395,6 @@ async fn send_http_probe(target: &str, authorization: Option<&str>) -> Result<u1
 mod tests {
     use super::*;
 
-    #[expect(clippy::float_cmp, reason = "exact equality valid for parsed f64 test literals")]
     #[test]
     fn queue_depth_accepts_only_normalized_finite_values() {
         assert_eq!(parse_queue_depth(Some("0.95")), 0.95);
