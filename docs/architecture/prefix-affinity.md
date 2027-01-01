@@ -24,6 +24,14 @@ each block to. A block counts toward a match only once the site answers with suc
 the gateway drops it when the site answers 429 or 5xx. A burst behind a new prompt
 spreads by load until the first answer.
 
+When every candidate uses one backend cluster and the replica has no prefix
+history, Chat Completions requests skip prompt keying. Model selection still
+uses the request body. Adding a cluster starts learning prefixes from the
+next chat request, including one buffered during the reload. Earlier chat
+requests do not prewarm that index. A replica with retained cluster history
+keeps updating it, even when only one cluster remains. Temporarily losing
+admission at another cluster does not stop learning.
+
 **How it chooses.** Selection orders the admitted candidates for a model by their windowed
 worst queue depth and takes the first. When at least two are admitted, affinity first
 narrows them to the sticky sites. A site is sticky when it holds the longest run of the
@@ -198,7 +206,7 @@ cargo test --release -p ai-grid-filters --lib prefix_rotation_cost -- --ignored 
 | `exploration` | Skipped affinity |
 | `not_applicable` | No readable prompt |
 
-A request with one admitted site counts nothing.
+A request with one eligible candidate counts no affinity decision.
 
 | Symptom | Cause | Action |
 |---|---|---|

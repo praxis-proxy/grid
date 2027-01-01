@@ -418,6 +418,37 @@ impl GridRuntime {
 
     /// Apply a new serving config. `None` when it is already applied.
     ///
+    /// A gateway with a single backend and no prefix history starts learning
+    /// chat prefixes when it gains a second backend. Filters registered over
+    /// [`Self::snapshot`] see the additional destination on reload.
+    ///
+    /// ```rust
+    /// # fn main() -> Result<(), praxis_filter::FilterError> {
+    /// use ai_grid_filters::{Binding, DialConfig, GridServingConfig, spawn_grid_routing};
+    ///
+    /// let mut serving: GridServingConfig = serde_json::from_str(
+    ///     r#"{
+    ///     "local_site":"east", "window_secs":60, "load_window_ms":30000, "peers":[],
+    ///     "candidates":[{"kind":"inference_model","name":"llama","site":"east","cluster":"pool-east"}]
+    /// }"#,
+    /// )?;
+    /// let runtime = spawn_grid_routing(&serving, &DialConfig::default(), Binding::default())?;
+    /// let routes = runtime.snapshot();
+    /// assert_eq!(routes.load().candidates.len(), 1);
+    /// serving.candidates.push(serde_json::from_str(
+    ///     r#"{"kind":"inference_model","name":"llama","site":"west","cluster":"pool-west"}"#,
+    /// )?);
+    /// assert!(runtime.reload(&serving)?.is_some());
+    /// assert_eq!(routes.load().candidates.len(), 2);
+    /// assert!(runtime.reload(&serving)?.is_none());
+    ///
+    /// serving.local_site.clear();
+    /// assert!(matches!(runtime.reload(&serving), Err(error) if error.to_string().contains("local_site")));
+    /// assert_eq!(routes.load().candidates.len(), 2, "preserve the last valid revision");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if the config is invalid or a poller cannot start, keeping the last good one.

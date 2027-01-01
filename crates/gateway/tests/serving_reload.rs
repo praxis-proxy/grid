@@ -1475,6 +1475,88 @@ mod tests {
     }
 
     #[test]
+    fn chat_affinity_starts_when_a_reload_adds_a_second_cluster() -> Result<(), serde_yaml::Error> {
+        let work = fresh_work("chat-affinity");
+        let backend = Plain::start();
+        let mut serving = Mount::new(work.join("serving"));
+        let initial = "
+local_site: local
+window_secs: 60
+load_window_ms: 30000
+peers: []
+candidates:
+  - {kind: inference_model, name: llama, site: east, cluster: pool-east}
+";
+        serving.write(&[("serving-config.json", initial.as_bytes())]);
+        let (listen, admin) = (free_port(), free_port());
+        let routed = routed_praxis(listen, admin, &backend.addr, "").replace(
+            "      - filter: grid_site_route",
+            "      - filter: model_to_header\n        header: X-Model\n      - filter: grid_site_route",
+        );
+        let praxis = format!(
+            "{routed}          - name: pool-west\n            endpoints: [\"{}\"]\n",
+            backend.addr
+        );
+        let gateway = Gateway::start_with_config(&work, &serving, listen, admin, &praxis);
+        gateway.eventually("the gateway listens", || {
+            TcpStream::connect(("127.0.0.1", listen)).is_ok()
+        });
+        let body = format!(
+            r#"{{"model":"llama","messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "x".repeat(64 * 1024)
+        );
+        assert_eq!(
+            post(listen, &body, "X-Model: other\r\n"),
+            200,
+            "the body selects the model"
+        );
+        assert_eq!(
+            backend.request_body_bytes_read.load(Ordering::SeqCst),
+            body.len(),
+            "the entire chat reaches the backend"
+        );
+        assert_ne!(
+            post(listen, r#"{"messages":[]}"#, "X-Model: llama\r\n"),
+            200,
+            "a caller model header cannot replace body extraction"
+        );
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 1, "only the valid body routes");
+        assert!(
+            gateway.metric("grid_route_decisions_total").is_some(),
+            "the scrape exposes decisions"
+        );
+        assert_eq!(
+            gateway.metric("grid_route_prefix_index_entries"),
+            None,
+            "no prompt history"
+        );
+        assert_eq!(
+            gateway.metric("grid_route_prefix_affinity_total"),
+            None,
+            "no affinity decision"
+        );
+
+        let expanded: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "{initial}  - {{kind: inference_model, name: llama, site: west, cluster: pool-west}}"
+        ))?;
+        gateway.serve(&mut serving, &expanded);
+        assert_eq!(post(listen, &body, ""), 200, "routing still succeeds after expansion");
+        assert!(
+            gateway
+                .metric("grid_route_prefix_index_entries")
+                .is_some_and(|count| count > 0.0),
+            "the prompt now seeds the index"
+        );
+        assert!(
+            gateway.metric("grid_route_prefix_affinity_total").is_some(),
+            "a choice counts"
+        );
+        drop(gateway);
+        let _cleaned = std::fs::remove_dir_all(&work);
+        Ok(())
+    }
+
+    #[test]
     fn the_configured_request_ceiling_is_the_one_body_limit_on_the_chart_chain() {
         const MIB: usize = 1024 * 1024;
         let work = fresh_work("body-ceiling");

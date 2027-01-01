@@ -1,4 +1,4 @@
-//! Per-request selection time and allocations, with prefix affinity off.
+//! Per-request selection time and allocations, plus chat pre-read with prefix affinity on.
 
 use std::{
     collections::HashMap,
@@ -13,6 +13,7 @@ use ai_grid_filters::{
     RouteCandidate, RouteSnapshot, load_serving_config, register_grid_filters, spawn_grid_routing,
 };
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use divan::Bencher;
 use http::{HeaderName, HeaderValue, Method, Uri};
 use praxis_core::{id::IdGenerator, time::SystemTimeSource};
@@ -83,6 +84,11 @@ fn snapshot(sites: u32, shape: Shape) -> RouteSnapshot {
 
 /// The registered `grid_site_route` filter over `snapshot`, affinity off via its filter block.
 fn filter(snapshot: RouteSnapshot) -> Result<Box<dyn HttpFilter>, FilterError> {
+    configured_filter(snapshot, "prefix_affinity: {enabled: false}")
+}
+
+/// Register with `settings` over the exact inventory under test.
+fn configured_filter(snapshot: RouteSnapshot, settings: &str) -> Result<Box<dyn HttpFilter>, FilterError> {
     let mut config = load_serving_config("testdata/serving-config.json")?;
     config.peers.clear();
     let runtime = spawn_grid_routing(&config, &DialConfig::default(), Binding::default())?;
@@ -95,8 +101,8 @@ fn filter(snapshot: RouteSnapshot) -> Result<Box<dyn HttpFilter>, FilterError> {
         Arc::new(ClusterHealth::default()),
         runtime.tuning(),
     )?;
-    let block: serde_yaml::Value = serde_yaml::from_str("prefix_affinity: {enabled: false}")
-        .map_err(|error| -> FilterError { error.to_string().into() })?;
+    let block: serde_yaml::Value =
+        serde_yaml::from_str(settings).map_err(|error| -> FilterError { error.to_string().into() })?;
     // Building the filter adopts its affinity settings; the runtime's health tick stops on drop.
     let filter = match registry.create("grid_site_route", &block)? {
         AnyFilter::Http(filter) => filter,
@@ -371,6 +377,39 @@ fn mutual_tls_dial() -> Result<(Arc<Dialed>, Arc<praxis_tls::CachedClientCert>),
         Arc::new(praxis_core::config::RetryPolicy::legacy_default()),
     );
     Ok((Arc::new(dial), read))
+}
+
+/// Pre-read a 64 KiB prompt in a cold one- or two-cluster inventory.
+#[divan::bench(args = [1, 2])]
+#[expect(clippy::expect_used, reason = "bench setup")]
+fn chat_pre_read(bencher: Bencher<'_, '_>, sites: u32) {
+    let filter = configured_filter(snapshot(sites, Shape::Measured), "prefix_affinity: {enabled: true}")
+        .expect("the filter builds");
+    let request = Request {
+        headers: http::HeaderMap::new(),
+        method: Method::POST,
+        uri: Uri::from_static("/v1/chat/completions"),
+    };
+    let prompt = Bytes::from(format!(
+        r#"{{"model":"llama","messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(64 * 1024)
+    ));
+    let read = |ctx: &mut HttpFilterContext<'_>, body: &mut Option<Bytes>| {
+        let mut call = pin!(filter.on_request_body(ctx, body, true));
+        matches!(
+            call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(FilterAction::Continue))
+        )
+    };
+    let mut checked_body = Some(prompt.clone());
+    assert!(
+        read(&mut context(&request), &mut checked_body),
+        "pre-read completes inline"
+    );
+    assert_eq!(checked_body.as_ref(), Some(&prompt), "the request is unchanged");
+    bencher
+        .with_inputs(|| (context(&request), Some(prompt.clone())))
+        .bench_local_refs(|(ctx, body)| read(ctx, body));
 }
 
 fn main() {

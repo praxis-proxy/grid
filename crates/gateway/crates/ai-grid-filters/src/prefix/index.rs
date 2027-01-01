@@ -255,6 +255,16 @@ impl PrefixIndex {
             .collect()
     }
 
+    /// Whether any retained cluster has a prefix history to keep current.
+    pub(crate) fn has_history(&self) -> bool {
+        !self
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .candidates
+            .is_empty()
+    }
+
     /// Record `keys` as sent to `candidate`, waiting on [`Self::confirm`] or [`Self::forget`].
     pub(crate) fn record(&self, keys: &PrefixKeys, candidate: &Arc<str>) {
         self.record_at(keys, candidate, Instant::now());
