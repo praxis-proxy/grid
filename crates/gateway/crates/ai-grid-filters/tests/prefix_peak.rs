@@ -40,6 +40,16 @@ mod tests {
         let tool = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}"#;
         let bodies = [
             (
+                "single_message",
+                "/v1/chat/completions",
+                format!(r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#, "x".repeat(BODY)),
+            ),
+            (
+                "deferred_history",
+                "/v1/chat/completions",
+                format!(r#"{{"messages":{},"cache_salt":"late"}}"#, array(&system, 128)),
+            ),
+            (
                 "tools",
                 "/v1/chat/completions",
                 format!(
