@@ -5670,14 +5670,35 @@ fn withdraw_provider(edge: &str, provider: &str) -> Result<(String, ProviderWith
 
 /// Restore a health-withdrawn provider and its operator-generated overlay entry.
 fn restore_withdrawn_provider(edge: &str, state: &ProviderWithdrawal) -> Result<String, Box<dyn std::error::Error>> {
-    let reload_before = count_overlay_reload_logs(edge)?;
-    scale_provider_backend(&state.provider, state.original_replicas)?;
-    refresh_provider(&state.provider)?;
-    let phase = wait_for_provider_phase(&state.provider, "Available")?;
-    let admission = wait_for_candidate_admission(edge, &state.provider, "new_and_existing")?;
-    let reload = check_hot_reload_observed(edge, reload_before)?;
-    clear_provider_refresh(&state.provider)?;
-    Ok(format!("{phase}; {admission}; {reload}"))
+    let reload_before = count_overlay_reload_logs(edge);
+    let restored = restore_replicas(state, reload_before, scale_provider_backend);
+    let verification = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let baseline = restored?;
+        refresh_provider(&state.provider)?;
+        let phase = wait_for_provider_phase(&state.provider, "Available")?;
+        let admission = wait_for_candidate_admission(edge, &state.provider, "new_and_existing")?;
+        let reload = check_hot_reload_observed(edge, baseline)?;
+        Ok(format!("{phase}; {admission}; {reload}"))
+    })();
+    let cleared = clear_provider_refresh(&state.provider);
+    match (verification, cleared) {
+        (Ok(proof), Ok(())) => Ok(proof),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(clear)) => Err(format!("{error}, clearing provider refresh also failed: {clear}").into()),
+    }
+}
+
+/// Restore the original scale before propagating a missing log baseline.
+fn restore_replicas(
+    state: &ProviderWithdrawal,
+    baseline: Result<usize, Box<dyn std::error::Error>>,
+    scale: impl FnOnce(&str, u32) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    match (baseline, scale(&state.provider, state.original_replicas)) {
+        (Ok(count), Ok(())) => Ok(count),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(scale)) => Err(format!("{error}, restoring replicas also failed: {scale}").into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5817,6 +5838,26 @@ fn extract_provider(resp: &verify::HttpResponse) -> Result<String, Box<dyn std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoration_scales_back_up_even_without_a_log_baseline() {
+        let state = ProviderWithdrawal {
+            provider: "east".to_owned(),
+            original_replicas: 3,
+            reload_count_before: 7,
+        };
+        let mut scaled = false;
+        let result = restore_replicas(&state, Err("logs unavailable".into()), |provider, replicas| {
+            assert_eq!((provider, replicas), ("east", 3));
+            scaled = true;
+            Ok(())
+        });
+        assert!(scaled);
+        assert!(result.is_err_and(|error| error.to_string().contains("logs unavailable")));
+        assert_eq!(restore_replicas(&state, Ok(9), |_, _| Ok(())).ok(), Some(9));
+        let failed = restore_replicas(&state, Err("logs".into()), |_, _| Err("scale".into()));
+        assert!(failed.is_err_and(|error| error.to_string().contains("logs") && error.to_string().contains("scale")));
+    }
 
     fn workspace_root() -> PathBuf {
         crate::workspace_root().to_path_buf()

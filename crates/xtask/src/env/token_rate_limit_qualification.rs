@@ -312,6 +312,7 @@ type Overlays = BTreeMap<String, OverlayView>;
 type ExhaustOutcome = (Vec<String>, bool);
 
 /// Collected qualification artifacts assembled before writing evidence.
+#[derive(Default)]
 struct Collected {
     /// Accepted overlays per consumer gateway.
     overlays: Overlays,
@@ -3562,7 +3563,7 @@ fn teardown(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
     let config = session.config.to_string_lossy().into_owned();
     let state_dir = session.state_dir.to_string_lossy().into_owned();
     let forge = session.forge.to_string_lossy().into_owned();
-    run_timed(
+    let output = spawn_timed(
         &forge,
         &[
             "--config",
@@ -3574,6 +3575,9 @@ fn teardown(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
         ],
         300,
     )?;
+    if !output.status.success() {
+        return Err(format!("Forge down failed with {}", output.status).into());
+    }
     if session.state_dir.exists() {
         fs::remove_dir_all(&session.state_dir)
             .map_err(|error| format!("remove run-scoped Forge state {}: {error}", session.state_dir.display()))?;
@@ -3868,7 +3872,7 @@ fn persist_evidence(
     collected: Collected,
     cleanup_succeeded: Option<bool>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let all_passed = collected.scenarios.iter().all(|scenario| scenario.passed);
+    let all_passed = cleanup_succeeded != Some(false) && collected.scenarios.iter().all(|scenario| scenario.passed);
     let summary = summarize(&collected.scenarios, &collected.distribution);
     let evidence = Evidence {
         schema_version: "1",
@@ -3903,17 +3907,22 @@ fn summarize(scenarios: &[ScenarioResult], distribution: &BTreeMap<String, u32>)
     lines.join("\n")
 }
 
-/// Run explicit cleanup while retaining the drop fallback until it succeeds.
-fn cleanup_after_run(session: &Session, guard: &mut CleanupGuard<'_>) -> Option<bool> {
-    if session.keep {
-        guard.disarmed = true;
-        return None;
+/// Finalize exactly once so evidence and the exit code reflect the same cleanup attempt.
+fn finish_run(guard: &mut CleanupGuard<'_>, mut collected: Collected) -> Result<(), Box<dyn std::error::Error>> {
+    let session = guard.session;
+    let cleanup = (!session.keep).then(|| teardown(session));
+    guard.disarmed = true;
+    let succeeded = cleanup.as_ref().map(Result::is_ok);
+    if let Some(Err(error)) = cleanup {
+        collected
+            .scenarios
+            .push(scenario("teardown", false, error.to_string(), BTreeMap::new()));
     }
-    let succeeded = teardown(session).is_ok();
-    if succeeded {
-        guard.disarmed = true;
+    if persist_evidence(session, collected, succeeded)? {
+        Ok(())
+    } else {
+        Err("qualification or teardown failed, see evidence".into())
     }
-    Some(succeeded)
 }
 
 /// Entry point for `cargo xtask env run-grid-token-rate-limit-qualification`.
@@ -3933,18 +3942,15 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         session: &session,
         disarmed: false,
     };
-    let collected = qualify(&session)?;
-    {
-        let mut ownership = session.ownership.borrow_mut();
-        ownership.owned_clusters = session.names.kind_clusters.values().cloned().collect();
-        ownership.owned_network = true;
+    let mut collected = Collected::default();
+    let result = qualify(&session, &mut collected);
+    if let Err(error) = &result {
+        note(&format!("qualification stopped: {error}"));
+        collected
+            .scenarios
+            .push(scenario("qualification", false, error.to_string(), BTreeMap::new()));
     }
-    let cleanup = cleanup_after_run(&session, &mut guard);
-    let passed = persist_evidence(&session, collected, cleanup)?;
-    if passed {
-        return Ok(());
-    }
-    Err("one or more qualification scenarios failed; see evidence".into())
+    finish_run(&mut guard, collected)
 }
 
 /// Validate tooling, materialize the config, and build the session.
@@ -3981,26 +3987,40 @@ fn prepare(options: &Options) -> Result<Session, Box<dyn std::error::Error>> {
 }
 
 /// Deploy the topology, await convergence, warm the data plane, run scenarios.
-fn qualify(session: &Session) -> Result<Collected, Box<dyn std::error::Error>> {
-    deploy(session)?;
-    let overlays = await_overlay_convergence()?;
-    let mut results = Vec::new();
+fn qualify(session: &Session, collected: &mut Collected) -> Result<(), Box<dyn std::error::Error>> {
+    deploy(session).map_err(|error| {
+        note(&format!("deployment failed: {error}"));
+        "deployment failed before readiness"
+    })?;
+    {
+        let mut ownership = session.ownership.borrow_mut();
+        ownership.owned_clusters = session.names.kind_clusters.values().cloned().collect();
+        ownership.owned_network = true;
+    }
+    collected.overlays = await_overlay_convergence().map_err(|error| {
+        note(&format!("overlay convergence failed: {error}"));
+        "overlay convergence failed before readiness"
+    })?;
     note("warming data plane (both gateways must return 200 + provider-site)");
-    await_data_plane_ready(&mut results)?;
+    await_data_plane_ready(
+        &mut collected.results,
+        |gateway| probe("warmup", gateway, Credential::Valid),
+        |start| {
+            if start.elapsed() >= Duration::from_secs(300) {
+                return false;
+            }
+            std::thread::park_timeout(Duration::from_secs(5));
+            true
+        },
+    )?;
     note("aging authenticated warmup reservations before qualification scenarios");
-    let warmup_window_reset_seconds = reset_window();
+    collected.warmup_window_reset_seconds = reset_window();
     note(&format!(
-        "warmup quota reset completed after {warmup_window_reset_seconds}s of natural window aging"
+        "warmup quota reset completed after {}s of natural window aging",
+        collected.warmup_window_reset_seconds
     ));
-    let mut distribution = BTreeMap::new();
-    let scenarios = run_scenarios(&mut results, &mut distribution);
-    Ok(Collected {
-        overlays,
-        results,
-        distribution,
-        scenarios,
-        warmup_window_reset_seconds,
-    })
+    collected.scenarios = run_scenarios(&mut collected.results, &mut collected.distribution);
+    Ok(())
 }
 
 /// Poll bounded authenticated requests until each gateway returns 200 with a
@@ -4008,11 +4028,18 @@ fn qualify(session: &Session) -> Result<Collected, Box<dyn std::error::Error>> {
 /// evidence; a persistent non-ready state fails the qualification (it is never
 /// hidden or treated as normal). This readiness gate is distinct from overlay
 /// convergence; the overlay existing does not mean routing is live.
-fn await_data_plane_ready(results: &mut Vec<HttpResult>) -> Result<(), Box<dyn std::error::Error>> {
+fn await_data_plane_ready(
+    results: &mut Vec<HttpResult>,
+    mut request: impl FnMut(&str) -> Result<HttpResult, Box<dyn std::error::Error>>,
+    mut wait: impl FnMut(Instant) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     for gateway in CONSUMERS {
         let start = Instant::now();
         loop {
-            let result = probe("warmup", gateway, Credential::Valid)?;
+            let Ok(result) = request(gateway) else {
+                // The transport error can carry request details that do not belong in evidence.
+                return Err(format!("gateway {gateway} warmup probe failed").into());
+            };
             let ready = classify(result.status) == Outcome::Admitted && result.provider_site.is_some();
             note(&format!(
                 "warmup {gateway}: status={} site={:?}",
@@ -4022,10 +4049,9 @@ fn await_data_plane_ready(results: &mut Vec<HttpResult>) -> Result<(), Box<dyn s
             if ready {
                 break;
             }
-            if start.elapsed() >= Duration::from_secs(300) {
+            if !wait(start) {
                 return Err(format!("gateway {gateway} not ready (200 + provider-site) within 300s").into());
             }
-            std::thread::park_timeout(Duration::from_secs(5));
         }
     }
     Ok(())
@@ -4051,6 +4077,94 @@ fn reset_window() -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_failure_overrides_passing_scenarios_unless_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        for keep in [false, true] {
+            let session = stub_session(directory.path(), keep);
+            let mut collected = Collected::default();
+            collected
+                .scenarios
+                .push(scenario("functional", true, "passed".to_owned(), BTreeMap::new()));
+            let mut guard = CleanupGuard {
+                session: &session,
+                disarmed: false,
+            };
+            let outcome = finish_run(&mut guard, collected);
+            assert_eq!(outcome.is_ok(), keep);
+            assert!(guard.disarmed);
+            let json: serde_json::Value = serde_json::from_slice(&fs::read(session.evidence.join("results.json"))?)?;
+            assert_eq!(
+                json.get("cleanup_succeeded").and_then(serde_json::Value::as_bool),
+                (!keep).then_some(false)
+            );
+            let summary = fs::read_to_string(session.evidence.join("summary.txt"))?;
+            assert_eq!(summary.contains("Forge down failed"), !keep);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warmup_deadline_retains_each_observation_and_terminal_failure() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let session = stub_session(directory.path(), false);
+        let mut guard = CleanupGuard {
+            session: &session,
+            disarmed: false,
+        };
+        let mut collected = Collected::default();
+        let mut remaining = 1_u8;
+        let error = await_data_plane_ready(
+            &mut collected.results,
+            |gateway| {
+                Ok(HttpResult {
+                    label: gateway.to_owned(),
+                    status: 503,
+                    provider_site: None,
+                })
+            },
+            |_| {
+                let retry = remaining > 0;
+                remaining = remaining.saturating_sub(1);
+                retry
+            },
+        )
+        .expect_err("the gateway never answers successfully");
+        collected
+            .scenarios
+            .push(scenario("qualification", false, error.to_string(), BTreeMap::new()));
+        assert!(finish_run(&mut guard, collected).is_err());
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(session.evidence.join("results.json"))?)?;
+        for index in 0..2 {
+            assert_eq!(
+                json.pointer(&format!("/http_results/{index}/status"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(503)
+            );
+        }
+        let summary = fs::read_to_string(session.evidence.join("summary.txt"))?;
+        assert!(summary.contains("not ready") && summary.contains("Forge down failed"));
+        Ok(())
+    }
+
+    fn stub_session(directory: &Path, keep: bool) -> Session {
+        Session {
+            forge: PathBuf::from("false"),
+            config: directory.join("config"),
+            state_dir: directory.join("state"),
+            evidence: directory.to_path_buf(),
+            image_tag: "test".to_owned(),
+            keep,
+            names: RunIdentity::new("stub"),
+            ownership: std::cell::RefCell::new(OwnershipPlan {
+                preexisting_clusters: Vec::new(),
+                preexisting_network: false,
+                owned_clusters: Vec::new(),
+                owned_network: false,
+            }),
+        }
+    }
 
     #[test]
     fn parses_status_and_provider_site_despite_kubectl_pod_deleted_suffix() {
