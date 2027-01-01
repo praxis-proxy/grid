@@ -14,9 +14,16 @@
 //! 6. Kill the operator process.
 
 use std::{
+    io::Read as _,
     net::{SocketAddr, UdpSocket},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, kill_process_group, test_kill_process_group},
 };
 
 use super::{image_overrides, kind, kubectl};
@@ -7172,40 +7179,1296 @@ pub(crate) fn wait_for_expected_site_certificate(
 }
 
 /// Patch a `GridSite` with canonical fingerprint and server name for identity-aware probing.
+///
+/// `timeout` is the budget for this trust-patch phase only. The callers' earlier certificate
+/// propagation wait and later `Active` wait have their own budgets. One absolute deadline covers
+/// every read, write, and retry sleep in this phase. The helper re-reads the address, advertised
+/// certificate, and resource version together, then patches only TLS and trust fields with that
+/// resource version as a compare-and-swap precondition. Discovery remains the owner of the address.
 pub(crate) fn patch_gridsite_identity_trust(
     context: &str,
     site_name: &str,
     canonical_fp: &str,
     server_name: &str,
+    timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let patch = serde_json::json!({
+    let started_at = Instant::now();
+    let deadline = started_at + timeout;
+    retry_gridsite_identity_trust_patch(
+        IdentityTrustPatchRequest {
+            context,
+            site_name,
+            canonical_fingerprint: canonical_fp,
+            server_name,
+            started_at,
+            deadline,
+            budget: timeout,
+        },
+        |deadline| read_gridsite_trust_snapshot(context, site_name, deadline),
+        |patch, deadline| apply_gridsite_identity_trust_patch(context, site_name, patch, deadline),
+        |delay| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "retrying one observed GridSite address transition within the caller's setup deadline"
+            )]
+            std::thread::sleep(delay);
+        },
+        Instant::now,
+        |line| eprintln!("{line}"),
+    )
+    .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// The endpoint and certificate observed together from one `GridSite` read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GridSiteTrustSnapshot {
+    /// Kubernetes object revision used as the patch precondition.
+    resource_version: String,
+    /// Current advertised gateway address, if one is present.
+    gateway_address: Option<String>,
+    /// Canonical fingerprint of the advertised public certificate.
+    public_certificate_fingerprint: String,
+}
+
+/// Parse the address, certificate, and resource version from one `GridSite` API response.
+fn parse_gridsite_trust_snapshot(object: &serde_json::Value, site_name: &str) -> Result<GridSiteTrustSnapshot, String> {
+    let resource_version = object
+        .pointer("/metadata/resourceVersion")
+        .and_then(serde_json::Value::as_str)
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| format!("GridSite {site_name} response has no metadata.resourceVersion"))?
+        .to_owned();
+    let gateway_address = object
+        .pointer("/spec/gatewayEndpoint/address")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let certificate_pem = object
+        .pointer("/status/publicCertPem")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|pem| !pem.is_empty())
+        .ok_or_else(|| format!("GridSite {site_name} has no valid status.publicCertPem"))?;
+    let public_certificate_fingerprint = super::certs::pem_to_canonical_fingerprint(certificate_pem);
+    if public_certificate_fingerprint.is_empty() {
+        return Err(format!(
+            "GridSite {site_name} status.publicCertPem is malformed or invalid"
+        ));
+    }
+
+    Ok(GridSiteTrustSnapshot {
+        resource_version,
+        gateway_address,
+        public_certificate_fingerprint,
+    })
+}
+
+/// Read the trust inputs and resource version from one `GridSite` API response.
+fn read_gridsite_trust_snapshot(
+    context: &str,
+    site_name: &str,
+    deadline: Instant,
+) -> Result<GridSiteTrustSnapshot, String> {
+    let request_timeout = kubectl_request_timeout(deadline)?;
+    let mut command = Command::new("kubectl");
+    command.args([
+        "--context",
+        context,
+        &request_timeout,
+        "get",
+        "gridsites",
+        site_name,
+        "-o",
+        "json",
+    ]);
+    let out = run_command_before_deadline(command, deadline, "kubectl get GridSite")
+        .map_err(|error| format!("kubectl get GridSite {site_name} failed: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "kubectl get gridsite {site_name} before trust patch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let object: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|error| format!("GridSite {site_name} response was not valid JSON: {error}"))?;
+    parse_gridsite_trust_snapshot(&object, site_name)
+}
+
+/// Error from one conditional identity-trust patch attempt.
+#[derive(Debug, Eq, PartialEq)]
+enum IdentityTrustPatchError {
+    /// The object changed after it was read; the caller may retry from a new snapshot.
+    Conflict(String),
+    /// The API rejected the patch for a reason that should not be retried.
+    Other(String),
+    /// The deadline expired before the PATCH command was started.
+    NotStarted(String),
+    /// The command missed its deadline, so the API may have applied the patch without returning its result.
+    OutcomeUnknown(String),
+}
+
+/// Build a merge patch that leaves the address to discovery and requires the observed revision.
+fn gridsite_identity_trust_patch(
+    snapshot: &GridSiteTrustSnapshot,
+    canonical_fp: &str,
+    server_name: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": { "resourceVersion": snapshot.resource_version },
         "spec": {
-            "gatewayEndpoint": { "tls": { "mode": "Mutual", "serverName": server_name } },
+            "gatewayEndpoint": {
+                "tls": { "mode": "Mutual", "serverName": server_name }
+            },
             "trust": { "canonicalFingerprints": [canonical_fp] }
         }
     })
-    .to_string();
-    let out = Command::new("kubectl")
-        .args([
-            "--context",
-            context,
-            "patch",
-            "gridsites",
-            site_name,
-            "--type=merge",
-            "-p",
-            &patch,
-        ])
-        .output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "kubectl patch gridsite {site_name} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
+}
+
+/// Apply one trust patch and classify only Kubernetes resource-version conflicts as retryable.
+fn apply_gridsite_identity_trust_patch(
+    context: &str,
+    site_name: &str,
+    patch: &serde_json::Value,
+    deadline: Instant,
+) -> Result<(), IdentityTrustPatchError> {
+    let patch = patch.to_string();
+    let request_timeout = kubectl_request_timeout(deadline).map_err(IdentityTrustPatchError::NotStarted)?;
+    let mut command = Command::new("kubectl");
+    command.args([
+        "--context",
+        context,
+        &request_timeout,
+        "patch",
+        "gridsites",
+        site_name,
+        "--type=merge",
+        "-p",
+        &patch,
+    ]);
+    let out = match run_command_before_deadline(command, deadline, "kubectl patch GridSite") {
+        Ok(output) => output,
+        Err(DeadlineCommandError::Expired(message) | DeadlineCommandError::NotStarted(message)) => {
+            return Err(IdentityTrustPatchError::NotStarted(format!(
+                "kubectl patch GridSite {site_name} was not sent because the command could not be started: {message}"
+            )));
+        },
+        Err(
+            DeadlineCommandError::TimedOut(message)
+            | DeadlineCommandError::CompletedLate(message)
+            | DeadlineCommandError::Descendants(message)
+            | DeadlineCommandError::Failed(message),
+        ) => {
+            return Err(IdentityTrustPatchError::OutcomeUnknown(format!(
+                "kubectl patch GridSite {site_name}: {message}; the PATCH may already have applied, so its outcome is unknown"
+            )));
+        },
+    };
+    if out.status.success() {
+        return Ok(());
     }
-    eprintln!("  [OK] GridSite {site_name:?}: canonicalFingerprints + serverName={server_name:?} patched");
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Err(classify_identity_trust_patch_error(site_name, &stdout, &stderr))
+}
+
+/// Classify stale-resource-version conflicts separately from all other patch failures.
+fn classify_identity_trust_patch_error(site_name: &str, stdout: &str, stderr: &str) -> IdentityTrustPatchError {
+    let response = format!("{stdout}\n{stderr}");
+    if response.contains("Error from server (Conflict):")
+        || is_kubernetes_conflict_status(stdout)
+        || is_kubernetes_conflict_status(stderr)
+    {
+        IdentityTrustPatchError::Conflict(response.trim().to_owned())
+    } else {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        IdentityTrustPatchError::Other(format!("kubectl patch gridsite {site_name} failed: {detail}"))
+    }
+}
+
+/// Return whether a response contains a structured Kubernetes Conflict status.
+fn is_kubernetes_conflict_status(response: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(response.trim()) else {
+        return false;
+    };
+    value.get("kind").and_then(serde_json::Value::as_str) == Some("Status")
+        && (value.get("reason").and_then(serde_json::Value::as_str) == Some("Conflict")
+            || value.get("code").and_then(serde_json::Value::as_u64) == Some(409))
+}
+
+/// Errors raised while enforcing a subprocess deadline.
+#[derive(Debug, Eq, PartialEq)]
+enum DeadlineCommandError {
+    /// No positive time remained before the command could be started.
+    Expired(String),
+    /// The command could not be prepared or spawned, so no API request was sent.
+    NotStarted(String),
+    /// The child was killed and reaped after using the remaining budget.
+    TimedOut(String),
+    /// The child completed, but its completion was observed after the deadline.
+    CompletedLate(String),
+    /// The command exited but left a descendant in its private process group.
+    Descendants(String),
+    /// The command started, but waiting, cleanup, or output capture failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for DeadlineCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Expired(message)
+            | Self::NotStarted(message)
+            | Self::TimedOut(message)
+            | Self::CompletedLate(message)
+            | Self::Descendants(message)
+            | Self::Failed(message) => message,
+        };
+        f.write_str(message)
+    }
+}
+
+/// Produce a positive kubectl request timeout from the time left in the shared deadline.
+fn kubectl_request_timeout(deadline: Instant) -> Result<String, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("trust-patch deadline expired before kubectl could start".to_owned());
+    }
+    Ok(format!("--request-timeout={}ms", remaining.as_millis().max(1)))
+}
+
+/// Maximum bytes retained from each trust-patch subprocess output stream.
+const TRUST_COMMAND_MAX_CAPTURED_BYTES: usize = 4 * 1024 * 1024;
+/// Grace period before killing a subprocess group after sending TERM.
+#[cfg(unix)]
+const TRUST_PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_millis(500);
+/// Maximum cleanup time for reaping a trust-patch subprocess.
+const TRUST_COMMAND_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run a command with file-backed output and enforce the shared absolute deadline.
+fn run_command_before_deadline(
+    mut command: Command,
+    deadline: Instant,
+    label: &str,
+) -> Result<Output, DeadlineCommandError> {
+    if Instant::now() >= deadline {
+        return Err(DeadlineCommandError::Expired(format!(
+            "trust-patch deadline expired before {label} started"
+        )));
+    }
+    let mut stdout_file = tempfile::NamedTempFile::new()
+        .map_err(|error| DeadlineCommandError::NotStarted(format!("create {label} stdout capture: {error}")))?;
+    let mut stderr_file = tempfile::NamedTempFile::new()
+        .map_err(|error| DeadlineCommandError::NotStarted(format!("create {label} stderr capture: {error}")))?;
+    command
+        .stdout(Stdio::from(stdout_file.reopen().map_err(|error| {
+            DeadlineCommandError::NotStarted(format!("open {label} stdout capture: {error}"))
+        })?))
+        .stderr(Stdio::from(stderr_file.reopen().map_err(|error| {
+            DeadlineCommandError::NotStarted(format!("open {label} stderr capture: {error}"))
+        })?));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| DeadlineCommandError::NotStarted(format!("start {label}: {error}")))?;
+
+    let (status, observed_exit_at) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status, Some(Instant::now())),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let termination = terminate_trust_command_group(&mut child, label);
+                    let status = wait_for_trust_child_exit(&mut child, TRUST_COMMAND_CLEANUP_TIMEOUT, label)
+                        .map_err(DeadlineCommandError::Failed)?;
+                    termination.map_err(DeadlineCommandError::Failed)?;
+                    break (status, None);
+                }
+                std::thread::park_timeout(Duration::from_millis(25).min(remaining));
+            },
+            Err(error) => {
+                let termination = terminate_trust_command_group(&mut child, label);
+                let reap = wait_for_trust_child_exit(&mut child, TRUST_COMMAND_CLEANUP_TIMEOUT, label);
+                return Err(DeadlineCommandError::Failed(format!(
+                    "could not wait for {label}: {error}; termination={termination:?}; reap={reap:?}"
+                )));
+            },
+        }
+    };
+
+    // A normally exiting parent can leave descendants holding inherited output handles.
+    let orphaned_descendants =
+        observed_exit_at.is_some() && trust_process_group_exists(&child).map_err(DeadlineCommandError::Failed)?;
+    if orphaned_descendants {
+        terminate_trust_process_group(&mut child, label).map_err(DeadlineCommandError::Failed)?;
+    }
+    let stdout_bytes =
+        read_trust_captured_output(&mut stdout_file, label, "stdout").map_err(DeadlineCommandError::Failed)?;
+    let stderr_bytes =
+        read_trust_captured_output(&mut stderr_file, label, "stderr").map_err(DeadlineCommandError::Failed)?;
+    let output = Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    };
+    let Some(observed_exit_at) = observed_exit_at else {
+        return Err(DeadlineCommandError::TimedOut(format!(
+            "{label} exceeded the trust-patch deadline; command group was terminated and the child reaped: {}",
+            trust_output_diagnostics(&output)
+        )));
+    };
+    if observed_exit_at >= deadline {
+        let completion = if output.status.success() {
+            "reported success"
+        } else {
+            "completed"
+        };
+        return Err(DeadlineCommandError::CompletedLate(format!(
+            "{label} {completion} after the trust-patch deadline (exit status {}): {}",
+            output.status,
+            trust_output_diagnostics(&output)
+        )));
+    }
+    if orphaned_descendants {
+        return Err(DeadlineCommandError::Descendants(format!(
+            "{label} exited with status {} but left descendants in its process group; terminated them: {}",
+            output.status,
+            trust_output_diagnostics(&output)
+        )));
+    }
+    Ok(output)
+}
+
+/// Read a capped output file after its process group has stopped writing.
+fn read_trust_captured_output(
+    file: &mut tempfile::NamedTempFile,
+    label: &str,
+    stream: &str,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    file.as_file_mut()
+        .take((TRUST_COMMAND_MAX_CAPTURED_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {label} {stream}: {error}"))?;
+    if bytes.len() > TRUST_COMMAND_MAX_CAPTURED_BYTES {
+        bytes.truncate(TRUST_COMMAND_MAX_CAPTURED_BYTES);
+        bytes.extend_from_slice(b"\n[output truncated after 4 MiB]\n");
+    }
+    Ok(bytes)
+}
+
+/// Format captured command output for timeout and cleanup diagnostics.
+fn trust_output_diagnostics(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => "no command output".to_owned(),
+        (false, true) => format!("stdout: {stdout}"),
+        (true, false) => format!("stderr: {stderr}"),
+        (false, false) => format!("stdout: {stdout}\nstderr: {stderr}"),
+    }
+}
+
+/// Terminate a command and its private process group, then reap the direct child.
+#[cfg(unix)]
+fn terminate_trust_command_group(child: &mut Child, label: &str) -> Result<(), String> {
+    let result = terminate_trust_process_group(child, label);
+    drop(child.kill());
+    result
+}
+
+/// Kill the direct child when process groups are unavailable.
+#[cfg(not(unix))]
+fn terminate_trust_command_group(child: &mut Child, label: &str) -> Result<(), String> {
+    child.kill().map_err(|error| format!("terminate {label}: {error}"))
+}
+
+/// Terminate all members of the command-owned process group.
+#[cfg(unix)]
+fn terminate_trust_process_group(child: &mut Child, label: &str) -> Result<(), String> {
+    let process_id = child.id();
+    signal_trust_process_group(child, Signal::TERM, label)?;
+    let grace_deadline = Instant::now() + TRUST_PROCESS_GROUP_TERM_GRACE;
+    while Instant::now() < grace_deadline {
+        child
+            .try_wait()
+            .map_err(|error| format!("wait for {label} while terminating descendants: {error}"))?;
+        if !trust_process_group_exists(child)? {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(25));
+    }
+    child
+        .try_wait()
+        .map_err(|error| format!("wait for {label} while terminating descendants: {error}"))?;
+    if trust_process_group_exists(child)? {
+        signal_trust_process_group(child, Signal::KILL, label)?;
+    }
+    let cleanup_deadline = Instant::now() + TRUST_COMMAND_CLEANUP_TIMEOUT;
+    while Instant::now() < cleanup_deadline {
+        child
+            .try_wait()
+            .map_err(|error| format!("wait for {label} while reaping descendants: {error}"))?;
+        if !trust_process_group_exists(child)? {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(25));
+    }
+    if trust_process_group_exists(child)? {
+        return Err(format!(
+            "{label} process group {process_id} remained after TERM and KILL"
+        ));
+    }
     Ok(())
+}
+
+/// Signal the process group whose ID is the direct child's process ID.
+#[cfg(unix)]
+fn signal_trust_process_group(child: &Child, signal: Signal, label: &str) -> Result<(), String> {
+    match kill_process_group(Pid::from_child(child), signal) {
+        Ok(()) | Err(Errno::SRCH) => Ok(()),
+        Err(error) => Err(format!("signal {label} process group with {signal:?}: {error}")),
+    }
+}
+
+/// Check whether any process remains in the command-owned group.
+#[cfg(unix)]
+fn trust_process_group_exists(child: &Child) -> Result<bool, String> {
+    match test_kill_process_group(Pid::from_child(child)) {
+        Ok(()) => Ok(true),
+        Err(Errno::SRCH) => Ok(false),
+        Err(error) => Err(format!("check trust-patch process group {}: {error}", child.id())),
+    }
+}
+
+/// Process groups cannot be inspected on non-Unix platforms.
+#[cfg(not(unix))]
+fn trust_process_group_exists(_child: &Child) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Wait a limited time for a terminated command to exit and be reaped.
+fn wait_for_trust_child_exit(
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let cleanup_deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|error| format!("wait for {label}: {error}"))? {
+            return Ok(status);
+        }
+        if Instant::now() >= cleanup_deadline {
+            return Err(format!(
+                "{label} child did not exit within {timeout:?} after termination"
+            ));
+        }
+        std::thread::park_timeout(Duration::from_millis(25));
+    }
+}
+
+/// Inputs that remain fixed while one `GridSite` trust patch is retried.
+#[derive(Clone, Copy)]
+struct IdentityTrustPatchRequest<'request> {
+    /// Kubernetes context used in diagnostics.
+    context: &'request str,
+    /// `GridSite` name used in diagnostics.
+    site_name: &'request str,
+    /// Expected canonical fingerprint from the staged provider identity.
+    canonical_fingerprint: &'request str,
+    /// Server name that must be installed on the endpoint.
+    server_name: &'request str,
+    /// Start of the trust-patch phase, used to report recovery time.
+    started_at: Instant,
+    /// One deadline shared by every read, write, and retry sleep in this phase.
+    deadline: Instant,
+    /// Caller-provided budget for this phase.
+    budget: Duration,
+}
+
+/// Retry trust setup only while the endpoint is absent or a stale write conflicts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the trust-patch retry keeps its deadline, I/O operations, clock, and diagnostic sink explicit"
+)]
+fn retry_gridsite_identity_trust_patch<Read, Patch, Sleep, Now, Report>(
+    request: IdentityTrustPatchRequest<'_>,
+    mut read: Read,
+    mut patch: Patch,
+    mut sleep: Sleep,
+    mut now: Now,
+    mut report: Report,
+) -> Result<(), String>
+where
+    Read: FnMut(Instant) -> Result<GridSiteTrustSnapshot, String>,
+    Patch: FnMut(&serde_json::Value, Instant) -> Result<(), IdentityTrustPatchError>,
+    Sleep: FnMut(Duration),
+    Now: FnMut() -> Instant,
+    Report: FnMut(&str),
+{
+    const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+    let mut last_condition = "trust-patch phase has not started".to_owned();
+    let mut absent_address_retries = 0_usize;
+    let mut conflict_retries = 0_usize;
+    let mut logged_absent_address = false;
+
+    loop {
+        trust_patch_remaining(
+            request.deadline,
+            &mut now,
+            request.site_name,
+            request.budget,
+            &last_condition,
+        )?;
+        let snapshot = read(request.deadline).map_err(|error| {
+            format!(
+                "failed to read GridSite {:?} in context {:?} for trust patch; last observed condition: {last_condition}: {error}",
+                request.site_name, request.context,
+            )
+        })?;
+        if snapshot.public_certificate_fingerprint != request.canonical_fingerprint {
+            return Err(format!(
+                "GridSite {:?} in context {:?} advertised certificate changed before trust patch: expected {}, observed {}",
+                request.site_name,
+                request.context,
+                request.canonical_fingerprint,
+                snapshot.public_certificate_fingerprint
+            ));
+        }
+
+        if !snapshot
+            .gateway_address
+            .as_deref()
+            .is_some_and(|address| !address.trim().is_empty())
+        {
+            "spec.gatewayEndpoint.address is absent".clone_into(&mut last_condition);
+            if !logged_absent_address {
+                report(&format!(
+                    "  [WAIT] context {:?}, GridSite {:?}: spec.gatewayEndpoint.address is absent; waiting to patch trust fields",
+                    request.context, request.site_name
+                ));
+                logged_absent_address = true;
+            }
+            absent_address_retries += 1;
+            sleep_within_trust_deadline(&request, &mut now, &mut sleep, &last_condition, RETRY_INTERVAL)?;
+            continue;
+        }
+
+        if conflict_retries == 0 {
+            "gateway address present and expected certificate matched; conditional PATCH pending"
+                .clone_into(&mut last_condition);
+        }
+        let patch_doc = gridsite_identity_trust_patch(&snapshot, request.canonical_fingerprint, request.server_name);
+        trust_patch_remaining(
+            request.deadline,
+            &mut now,
+            request.site_name,
+            request.budget,
+            &last_condition,
+        )?;
+        match patch(&patch_doc, request.deadline) {
+            Ok(()) => {
+                if now() >= request.deadline {
+                    return Err(format!(
+                        "kubectl PATCH for GridSite {:?} in context {:?} reported success after the trust-patch deadline; the PATCH may already have applied, so its outcome is unknown",
+                        request.site_name, request.context
+                    ));
+                }
+                if absent_address_retries > 0 || conflict_retries > 0 {
+                    report(&format!(
+                        "  [RECOVERED] context {:?}, GridSite {:?}: trust fields applied after {:.3}s; retries by reason: absent address={}, resourceVersion conflict={}",
+                        request.context,
+                        request.site_name,
+                        now().saturating_duration_since(request.started_at).as_secs_f64(),
+                        absent_address_retries,
+                        conflict_retries
+                    ));
+                }
+                return Ok(());
+            },
+            Err(IdentityTrustPatchError::Conflict(message)) => {
+                last_condition = format!("last resourceVersion conflict: {message}");
+                conflict_retries += 1;
+                sleep_within_trust_deadline(&request, &mut now, &mut sleep, &last_condition, RETRY_INTERVAL)?;
+            },
+            Err(IdentityTrustPatchError::Other(message)) => return Err(message),
+            Err(IdentityTrustPatchError::NotStarted(message)) => {
+                return Err(format!("{message}; last condition before PATCH: {last_condition}"));
+            },
+            Err(IdentityTrustPatchError::OutcomeUnknown(message)) => {
+                return Err(format!("{message}; last condition before this PATCH: {last_condition}"));
+            },
+        }
+    }
+}
+
+/// Return the remaining phase budget or a diagnostic containing the last observed condition.
+fn trust_patch_remaining<Now>(
+    deadline: Instant,
+    now: &mut Now,
+    site_name: &str,
+    budget: Duration,
+    last_condition: &str,
+) -> Result<Duration, String>
+where
+    Now: FnMut() -> Instant,
+{
+    let remaining = deadline.saturating_duration_since(now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "trust-patch phase timed out after {:.3}s for GridSite {site_name:?}; last condition: {last_condition}",
+            budget.as_secs_f64()
+        ));
+    }
+    Ok(remaining)
+}
+
+/// Sleep for at most one retry interval and never start a sleep after the phase deadline.
+fn sleep_within_trust_deadline<Now, Sleep>(
+    request: &IdentityTrustPatchRequest<'_>,
+    now: &mut Now,
+    sleep: &mut Sleep,
+    last_condition: &str,
+    interval: Duration,
+) -> Result<(), String>
+where
+    Now: FnMut() -> Instant,
+    Sleep: FnMut(Duration),
+{
+    let remaining = trust_patch_remaining(request.deadline, now, request.site_name, request.budget, last_condition)?;
+    sleep(interval.min(remaining));
+    Ok(())
+}
+
+#[cfg(test)]
+mod identity_trust_patch_tests {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        fs,
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    use super::{
+        DeadlineCommandError, GridSiteTrustSnapshot, IdentityTrustPatchError, classify_identity_trust_patch_error,
+        is_kubernetes_conflict_status, kubectl_request_timeout, parse_gridsite_trust_snapshot,
+        retry_gridsite_identity_trust_patch, run_command_before_deadline,
+    };
+
+    fn ready_snapshot(resource_version: &str) -> GridSiteTrustSnapshot {
+        ready_snapshot_with_fingerprint(resource_version, "expected-fingerprint")
+    }
+
+    fn ready_snapshot_with_fingerprint(resource_version: &str, fingerprint: &str) -> GridSiteTrustSnapshot {
+        GridSiteTrustSnapshot {
+            resource_version: resource_version.to_owned(),
+            gateway_address: Some("10.0.0.8:8443".to_owned()),
+            public_certificate_fingerprint: fingerprint.to_owned(),
+        }
+    }
+
+    fn missing_address_snapshot(resource_version: &str) -> GridSiteTrustSnapshot {
+        GridSiteTrustSnapshot {
+            resource_version: resource_version.to_owned(),
+            gateway_address: None,
+            public_certificate_fingerprint: "expected-fingerprint".to_owned(),
+        }
+    }
+
+    fn request<'request>(
+        context: &'request str,
+        site_name: &'request str,
+        started_at: Instant,
+        budget: Duration,
+    ) -> super::IdentityTrustPatchRequest<'request> {
+        super::IdentityTrustPatchRequest {
+            context,
+            site_name,
+            canonical_fingerprint: "expected-fingerprint",
+            server_name: "provider-east.grid.internal",
+            started_at,
+            deadline: started_at + budget,
+            budget,
+        }
+    }
+
+    #[test]
+    fn retries_after_a_stale_read_and_keeps_the_address_out_of_the_patch() -> Result<(), String> {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let snapshots = RefCell::new(VecDeque::from([ready_snapshot("1"), ready_snapshot("3")]));
+        let read_count = Cell::new(0_usize);
+        let patch_count = Cell::new(0_usize);
+        let elapsed = Cell::new(Duration::ZERO);
+        let applied_patch = RefCell::new(None);
+        let reports = RefCell::new(Vec::new());
+
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| {
+                read_count.set(read_count.get() + 1);
+                snapshots
+                    .borrow_mut()
+                    .pop_front()
+                    .ok_or_else(|| "unexpected extra GridSite read".to_owned())
+            },
+            |patch, _| {
+                patch_count.set(patch_count.get() + 1);
+                if patch_count.get() == 1 {
+                    Err(IdentityTrustPatchError::Conflict(
+                        "Status reason=Conflict, code=409".to_owned(),
+                    ))
+                } else {
+                    *applied_patch.borrow_mut() = Some(patch.clone());
+                    Ok(())
+                }
+            },
+            |delay| elapsed.set(elapsed.get() + delay),
+            || started_at + elapsed.get(),
+            |line| reports.borrow_mut().push(line.to_owned()),
+        );
+
+        assert!(
+            result.is_ok(),
+            "trust setup should recover from a stale resource version: {result:?}"
+        );
+        assert_eq!(read_count.get(), 2, "a conflict must refresh all trust inputs");
+        assert_eq!(patch_count.get(), 2, "a conflict must retry the patch once");
+        let applied = applied_patch
+            .borrow()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "no trust patch was applied".to_owned())?;
+        assert_eq!(
+            applied
+                .pointer("/metadata/resourceVersion")
+                .and_then(serde_json::Value::as_str),
+            Some("3"),
+            "the patch must use the refreshed resource version"
+        );
+        assert!(
+            applied.pointer("/spec/gatewayEndpoint/address").is_none(),
+            "the patch must leave the discovery-owned address untouched"
+        );
+        assert_eq!(
+            applied
+                .pointer("/spec/gatewayEndpoint/tls/serverName")
+                .and_then(serde_json::Value::as_str),
+            Some("provider-east.grid.internal")
+        );
+        assert_eq!(
+            applied
+                .pointer("/spec/trust/canonicalFingerprints/0")
+                .and_then(serde_json::Value::as_str),
+            Some("expected-fingerprint")
+        );
+        assert!(
+            reports
+                .borrow()
+                .iter()
+                .any(|line| line.contains("resourceVersion conflict=1")),
+            "recovery diagnostics should identify the retry reason: {:?}",
+            reports.borrow()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_missing_address_times_out_without_patching() -> Result<(), String> {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_millis(750));
+        let read_count = Cell::new(0_usize);
+        let patch_count = Cell::new(0_usize);
+        let elapsed = Cell::new(Duration::ZERO);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| {
+                read_count.set(read_count.get() + 1);
+                Ok(missing_address_snapshot("1"))
+            },
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Ok(())
+            },
+            |delay| elapsed.set(elapsed.get() + delay),
+            || started_at + elapsed.get(),
+            |_| {},
+        );
+
+        let Err(error) = result else {
+            return Err("trust patch unexpectedly succeeded without a gateway address".to_owned());
+        };
+        assert!(error.contains("spec.gatewayEndpoint.address is absent"), "{error}");
+        assert!(
+            error.contains("provider-east"),
+            "timeout should identify the GridSite: {error}"
+        );
+        assert!(read_count.get() > 0, "the helper should inspect the current GridSite");
+        assert_eq!(patch_count.get(), 0, "the helper must not patch an absent endpoint");
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_after_conflict_reports_the_conflict() -> Result<(), String> {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_millis(250));
+        let elapsed = Cell::new(Duration::ZERO);
+        let patch_count = Cell::new(0_usize);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| Ok(ready_snapshot("14")),
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Err(IdentityTrustPatchError::Conflict(
+                    "Error from server (Conflict): stale resourceVersion".to_owned(),
+                ))
+            },
+            |delay| elapsed.set(elapsed.get() + delay),
+            || started_at + elapsed.get(),
+            |_| {},
+        );
+        let error = result
+            .err()
+            .ok_or_else(|| "conflict retry unexpectedly passed its deadline".to_owned())?;
+        assert!(error.contains("last resourceVersion conflict"), "{error}");
+        assert!(error.contains("stale resourceVersion"), "{error}");
+        assert_eq!(
+            patch_count.get(),
+            1,
+            "a conflict at the deadline must not cause another patch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_patch_error_mentioning_modified_object_fails_immediately() -> Result<(), String> {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let patch_count = Cell::new(0_usize);
+        let elapsed = Cell::new(Duration::ZERO);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| Ok(ready_snapshot("7")),
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Err(classify_identity_trust_patch_error(
+                    "provider-east",
+                    "",
+                    "admission webhook rejected request: the object has been modified by an unrelated actor",
+                ))
+            },
+            |delay| elapsed.set(elapsed.get() + delay),
+            || started_at + elapsed.get(),
+            |_| {},
+        );
+
+        let Err(error) = result else {
+            return Err("unrelated patch error was unexpectedly accepted".to_owned());
+        };
+        assert!(error.contains("admission webhook rejected"), "{error}");
+        assert_eq!(patch_count.get(), 1, "unrelated API errors must not be retried");
+        assert_eq!(
+            elapsed.get(),
+            Duration::ZERO,
+            "unrelated API errors must fail immediately"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_certificate_prevents_patch() {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let patch_count = Cell::new(0_usize);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| Ok(ready_snapshot_with_fingerprint("8", "changed-fingerprint")),
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Ok(())
+            },
+            |_| {},
+            Instant::now,
+            |_| {},
+        );
+        assert!(result.is_err(), "a changed advertised certificate must fail");
+        assert_eq!(patch_count.get(), 0, "certificate mismatch must prevent PATCH");
+    }
+
+    #[test]
+    fn malformed_certificate_prevents_patch() -> Result<(), String> {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let object = serde_json::json!({
+            "metadata": { "resourceVersion": "9" },
+            "spec": { "gatewayEndpoint": { "address": "10.0.0.8:8443" } },
+            "status": { "publicCertPem": "not a PEM certificate" }
+        });
+        let patch_count = Cell::new(0_usize);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| parse_gridsite_trust_snapshot(&object, "provider-east"),
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Ok(())
+            },
+            |_| {},
+            Instant::now,
+            |_| {},
+        );
+        let error = result
+            .err()
+            .ok_or_else(|| "malformed publicCertPem was accepted".to_owned())?;
+        assert!(error.contains("malformed or invalid"), "{error}");
+        assert_eq!(patch_count.get(), 0, "malformed certificate must prevent PATCH");
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_missing_address_emits_first_observation_and_recovery_counts() {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let snapshots = RefCell::new(VecDeque::from([missing_address_snapshot("11"), ready_snapshot("12")]));
+        let elapsed = Cell::new(Duration::ZERO);
+        let reports = RefCell::new(Vec::new());
+        let patch_count = Cell::new(0_usize);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| {
+                snapshots
+                    .borrow_mut()
+                    .pop_front()
+                    .ok_or_else(|| "unexpected extra read".to_owned())
+            },
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Ok(())
+            },
+            |delay| elapsed.set(elapsed.get() + delay),
+            || started_at + elapsed.get(),
+            |line| reports.borrow_mut().push(line.to_owned()),
+        );
+
+        assert!(
+            result.is_ok(),
+            "the endpoint should be patched after recovery: {result:?}"
+        );
+        assert_eq!(patch_count.get(), 1);
+        let reports = reports.borrow();
+        assert_eq!(
+            reports.len(),
+            2,
+            "one initial observation and one recovery line should be emitted: {reports:?}"
+        );
+        let first = reports.first().map_or("", String::as_str);
+        let second = reports.get(1).map_or("", String::as_str);
+        assert!(
+            first.contains("context \"kind-provider\", GridSite \"provider-east\""),
+            "{first}"
+        );
+        assert!(first.contains("address is absent"), "{first}");
+        assert!(second.contains("[RECOVERED]"), "{second}");
+        assert!(second.contains("after 0.250s"), "{second}");
+        assert!(second.contains("absent address=1"), "{second}");
+        assert!(second.contains("resourceVersion conflict=0"), "{second}");
+    }
+
+    #[test]
+    fn first_attempt_success_has_no_retry_diagnostic() {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let reports = RefCell::new(Vec::new());
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| Ok(ready_snapshot("13")),
+            |_, _| Ok(()),
+            |_| {},
+            Instant::now,
+            |line| reports.borrow_mut().push(line.to_owned()),
+        );
+        assert!(result.is_ok(), "first-attempt trust setup should pass: {result:?}");
+        assert!(
+            reports.borrow().is_empty(),
+            "ordinary first-attempt success should be quiet"
+        );
+    }
+
+    #[test]
+    fn missing_certificate_prevents_patch() -> Result<(), String> {
+        let started_at = Instant::now();
+        let request = request("kind-provider", "provider-east", started_at, Duration::from_secs(2));
+        let object = serde_json::json!({
+            "metadata": { "resourceVersion": "9" },
+            "spec": { "gatewayEndpoint": { "address": "10.0.0.8:8443" } },
+            "status": {}
+        });
+        let patch_count = Cell::new(0_usize);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| parse_gridsite_trust_snapshot(&object, "provider-east"),
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                Ok(())
+            },
+            |_| {},
+            Instant::now,
+            |_| {},
+        );
+        let error = result
+            .err()
+            .ok_or_else(|| "missing publicCertPem was accepted".to_owned())?;
+        assert!(error.contains("no valid status.publicCertPem"), "{error}");
+        assert_eq!(patch_count.get(), 0, "missing certificate must prevent PATCH");
+        Ok(())
+    }
+
+    #[test]
+    fn late_patch_success_is_reported_as_ambiguous() -> Result<(), String> {
+        let started_at = Instant::now();
+        let budget = Duration::from_secs(1);
+        let request = request("kind-provider", "provider-east", started_at, budget);
+        let elapsed = Cell::new(Duration::ZERO);
+        let patch_count = Cell::new(0_usize);
+        let result = retry_gridsite_identity_trust_patch(
+            request,
+            |_| Ok(ready_snapshot("10")),
+            |_, _| {
+                patch_count.set(patch_count.get() + 1);
+                elapsed.set(budget);
+                Ok(())
+            },
+            |_| {},
+            || started_at + elapsed.get(),
+            |_| {},
+        );
+        let Err(error) = result else {
+            return Err("late PATCH success was reported as ordinary success".to_owned());
+        };
+        assert!(
+            error.contains("reported success after the trust-patch deadline"),
+            "{error}"
+        );
+        assert!(error.contains("outcome is unknown"), "{error}");
+        assert_eq!(patch_count.get(), 1, "an ambiguous PATCH must not be replayed");
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_get_is_killed_and_reaped_at_deadline() {
+        let started = Instant::now();
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let result = run_command_before_deadline(command, started + Duration::from_millis(150), "kubectl get GridSite");
+        assert!(matches!(result, Err(DeadlineCommandError::TimedOut(_))), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled get exceeded its deadline materially"
+        );
+    }
+
+    #[test]
+    fn stalled_patch_is_killed_and_reaped_at_deadline() {
+        let started = Instant::now();
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let result =
+            run_command_before_deadline(command, started + Duration::from_millis(150), "kubectl patch GridSite");
+        assert!(matches!(result, Err(DeadlineCommandError::TimedOut(_))), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled patch exceeded its deadline materially"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_exit_with_descendant_holding_stdout_and_stderr_is_cleaned() -> Result<(), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let child_pid_path = directory.path().join("descendant.pid");
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "sleep 3 & child=$!; echo \"$child\" > \"$1\"; echo parent-stdout; echo parent-stderr >&2; exit 0",
+            "trust-patch-test",
+        ]);
+        command.arg(&child_pid_path);
+        let started = Instant::now();
+        let result = run_command_before_deadline(
+            command,
+            started + Duration::from_secs(2),
+            "parent with output-holding descendant",
+        );
+        let elapsed = started.elapsed();
+        let cleanup_error = match result {
+            Err(DeadlineCommandError::Descendants(error)) => error,
+            other => return Err(format!("expected descendant cleanup failure, got {other:?}")),
+        };
+        assert!(
+            cleanup_error.contains("left descendants in its process group"),
+            "{cleanup_error}"
+        );
+        assert!(
+            cleanup_error.contains("parent-stdout"),
+            "captured stdout missing: {cleanup_error}"
+        );
+        assert!(
+            cleanup_error.contains("parent-stderr"),
+            "captured stderr missing: {cleanup_error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "output capture waited on the descendant: {elapsed:?}"
+        );
+
+        let child_pid = fs::read_to_string(&child_pid_path)
+            .map_err(|io_error| format!("read descendant pid: {io_error}"))?
+            .trim()
+            .parse::<u32>()
+            .map_err(|parse_error| format!("parse descendant pid: {parse_error}"))?;
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{child_pid}/stat")) {
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, tail)| tail.chars().next())
+                .ok_or_else(|| "could not parse descendant process state".to_owned())?;
+            assert!(
+                matches!(state, 'Z' | 'X'),
+                "descendant {child_pid} must be stopped after process-group cleanup, state={state}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Verify that timeout cleanup reaches a descendant the parent is waiting for.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_terminates_waiting_parent_and_descendant() -> Result<(), String> {
+        let outcome = run_descendant_cleanup_case(
+            r#"sleep 30 &
+                child=$!
+                printf '%s\n' "$child" > "$1/descendant.pid"
+                printf '%s\n' descendant-test-stderr >&2
+                wait "$child""#,
+        )?;
+        assert!(matches!(outcome, DeadlineCommandError::TimedOut(_)), "{outcome:?}");
+        Ok(())
+    }
+
+    /// Verify that a parent observed exiting on time keeps its descendant diagnosis.
+    #[cfg(unix)]
+    #[test]
+    fn on_time_parent_with_term_resistant_descendant_reports_descendants() -> Result<(), String> {
+        let outcome = run_descendant_cleanup_case(
+            r#"(trap '' TERM
+                 : > "$1/ready"
+                 exec sleep 30) &
+                printf '%s\n' "$!" > "$1/descendant.pid"
+                while [ ! -f "$1/ready" ]; do sleep 0.01; done
+                printf '%s\n' descendant-test-stderr >&2
+                exit 0"#,
+        )?;
+        assert!(matches!(outcome, DeadlineCommandError::Descendants(_)), "{outcome:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn request_timeout_is_positive_and_expires_with_the_deadline() {
+        let request_timeout = kubectl_request_timeout(Instant::now() + Duration::from_secs(1));
+        assert!(request_timeout.is_ok_and(|value| value.starts_with("--request-timeout=") && value.ends_with("ms")));
+        let expired = kubectl_request_timeout(Instant::now());
+        assert!(
+            expired.is_err(),
+            "an expired deadline must not produce a request timeout"
+        );
+    }
+
+    #[test]
+    fn only_explicit_kubernetes_conflicts_are_retryable() {
+        assert_eq!(
+            classify_identity_trust_patch_error(
+                "provider-east",
+                "",
+                "Error from server (Conflict): Operation cannot be fulfilled: object was modified"
+            ),
+            IdentityTrustPatchError::Conflict(
+                "Error from server (Conflict): Operation cannot be fulfilled: object was modified".to_owned()
+            )
+        );
+        assert!(is_kubernetes_conflict_status(
+            r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}"#
+        ));
+        assert_eq!(
+            classify_identity_trust_patch_error(
+                "provider-east",
+                "",
+                "admission webhook rejected request: the object has been modified"
+            ),
+            IdentityTrustPatchError::Other(
+                "kubectl patch gridsite provider-east failed: admission webhook rejected request: the object has been modified".to_owned()
+            )
+        );
+        assert_eq!(
+            classify_identity_trust_patch_error("provider-east", "", "Error from server (Invalid): bad address"),
+            IdentityTrustPatchError::Other(
+                "kubectl patch gridsite provider-east failed: Error from server (Invalid): bad address".to_owned()
+            )
+        );
+    }
+
+    // Test Utilities
+
+    /// Run one process-group scenario and verify capture, termination, and signal scope.
+    #[cfg(unix)]
+    fn run_descendant_cleanup_case(script: &str) -> Result<DeadlineCommandError, String> {
+        use rustix::{
+            io::Errno,
+            process::{Pid, test_kill_process},
+        };
+
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let mut control = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "trust-patch-test"]).arg(directory.path());
+        let started = Instant::now();
+        let result =
+            run_command_before_deadline(command, started + Duration::from_millis(400), "descendant cleanup test");
+        let elapsed = started.elapsed();
+        let control_status = control.try_wait();
+        drop(control.kill());
+        control
+            .wait()
+            .map_err(|error| format!("reap independent control process: {error}"))?;
+        assert!(
+            control_status
+                .map_err(|error| format!("inspect independent control process: {error}"))?
+                .is_none(),
+            "process-group cleanup stopped the independent control process"
+        );
+        assert!(elapsed < Duration::from_secs(5), "cleanup took {elapsed:?}");
+
+        let outcome = result
+            .err()
+            .ok_or_else(|| "expected a cleanup or timeout error".to_owned())?;
+        assert!(outcome.to_string().contains("descendant-test-stderr"), "{outcome}");
+        let pid = fs::read_to_string(directory.path().join("descendant.pid"))
+            .map_err(|error| format!("read descendant PID: {error}"))?
+            .trim()
+            .parse()
+            .map_err(|error| format!("parse descendant PID: {error}"))?;
+        let pid = Pid::from_raw(pid).ok_or_else(|| "descendant PID was zero".to_owned())?;
+        assert_eq!(test_kill_process(pid), Err(Errno::SRCH), "descendant survived cleanup");
+        Ok(outcome)
+    }
 }
 
 /// Patch the trusted deployment geography of an auto-discovered `GridSite`.

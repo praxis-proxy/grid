@@ -5231,6 +5231,7 @@ dependencies = [
  "pem",
  "prettyplease 0.3.0",
  "rand 0.10.3",
+ "rustix",
  "schemars 0.8.22",
  "schemars 1.2.3",
  "serde",

@@ -3486,7 +3486,7 @@ fn authorize_provider_sites_for_edges() -> Result<(), Box<dyn std::error::Error>
             let canonical_fp = certs::site_certificate_fingerprint(provider)?;
             operator::wait_for_expected_site_certificate(&context, &site_name, &canonical_fp, TRUST_TIMEOUT)?;
             let server_name = format!("{provider}.grid.internal");
-            operator::patch_gridsite_identity_trust(&context, &site_name, &canonical_fp, &server_name)?;
+            operator::patch_gridsite_identity_trust(&context, &site_name, &canonical_fp, &server_name, TRUST_TIMEOUT)?;
             let region = provider_region(provider)?;
             let zone = format!("{provider}-1");
             operator::patch_gridsite_geography(&context, &site_name, region, &zone)?;
