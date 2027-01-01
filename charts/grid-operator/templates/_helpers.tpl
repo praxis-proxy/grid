@@ -410,14 +410,14 @@ no selector Service waits on readiness for peers.
 The Services carrying signals that route to the lease holder alone.
 */}}
 {{- define "grid-operator.holderSignalsServices" -}}
-{{- if and (.Values.signals).enabled .Values.signals.service.enabled }}{{ include "grid-operator.fullname" . }}-signals{{ end }}
+{{- if and (.Values.signals).enabled .Values.signals.service.enabled }}{{ include "grid-operator.serviceName" (list . "signals") }}{{ end }}
 {{- end }}
 
 {{/*
 The Services carrying SWIM that route to the lease holder alone.
 */}}
 {{- define "grid-operator.holderSwimServices" -}}
-{{- if .Values.swim.service.enabled }}{{ include "grid-operator.fullname" . }}-swim{{ end }}
+{{- if .Values.swim.service.enabled }}{{ include "grid-operator.serviceName" (list . "swim") }}{{ end }}
 {{- end }}
 
 {{/* The OpenShift monitoring namespaces metricsFrom falls back to when empty. */}}
@@ -428,4 +428,19 @@ The Services carrying SWIM that route to the lease holder alone.
 - namespaceSelector:
     matchLabels:
       kubernetes.io/metadata.name: openshift-monitoring
+{{- end }}
+
+{{/*
+Keep existing Service names that fit. On overflow retain the purpose suffix
+and a digest of the full name so similar release prefixes stay distinct.
+*/}}
+{{- define "grid-operator.serviceName" -}}
+{{- $base := include "grid-operator.fullname" (index . 0) -}}
+{{- $suffix := index . 1 -}}
+{{- $name := printf "%s-%s" $base $suffix -}}
+{{- if gt (len $name) 63 -}}
+{{- printf "%s-%s-%s" (trunc (int (sub 53 (len $suffix))) $base | trimSuffix "-") (sha256sum $name | trunc 8) $suffix -}}
+{{- else -}}
+{{- $name -}}
+{{- end -}}
 {{- end }}

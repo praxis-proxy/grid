@@ -142,14 +142,15 @@ writes. inferenceProviders keyed by name become the list the template reads.
 {{- range $name := keys $v.inferenceProviders | sortAlpha }}
 {{- $p := deepCopy (get $v.inferenceProviders $name | default dict) }}
 {{- include "grid-site.normalize-inference-provider" $p }}
-{{- $model := $p.model | default $name }}
+{{- if and (not (hasKey $p "models")) (or $p.model (not $p.modelDiscovery)) }}
+{{- $_ := set $p "models" (list (dict "name" ($p.model | default $name) "capabilities" (list "text_generation"))) }}
+{{- end }}
 {{- $_ := unset $p "model" }}
 {{- $list = append $list (merge $p (dict
   "name" $name
   "gridNetworkRef" $net.name
   "providerKind" "vllm"
-  "backendKind" "local_model"
-  "models" (list (dict "name" $model "capabilities" (list "text_generation"))))) }}
+  "backendKind" "local_model")) }}
 {{- end }}
 {{- $_ := set $v "inferenceProviders" $list }}
 {{- else if kindIs "slice" $v.inferenceProviders }}

@@ -121,7 +121,7 @@ spec:
               value: {{ $podAdvertise | quote }}
             {{- if and .Values.swim.service.enabled (eq .Values.swim.service.type "LoadBalancer") }}
             - name: GRID_SWIM_SERVICE_NAME
-              value: {{ printf "%s-swim" (include "grid-operator.fullname" .) | quote }}
+              value: {{ include "grid-operator.serviceName" (list . "swim") | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -202,10 +202,10 @@ spec:
             {{- if (.Values.signals).enabled }}
             - name: GRID_SIGNALS_LOCAL_ADDR
               {{- /* Follows whichever Service carries the port: the signals one when rendered, else SWIM. */}}
-              value: {{ printf "%s-%s.$(POD_NAMESPACE).svc:%v" (include "grid-operator.fullname" .) (ternary "signals" "swim" .Values.signals.service.enabled) .Values.signals.port | quote }}
+              value: {{ printf "%s.$(POD_NAMESPACE).svc:%v" (include "grid-operator.serviceName" (list . (ternary "signals" "swim" .Values.signals.service.enabled))) .Values.signals.port | quote }}
             {{- if .Values.signals.service.enabled }}
             - name: GRID_SIGNALS_SERVICE_NAME
-              value: {{ printf "%s-signals" (include "grid-operator.fullname" .) | quote }}
+              value: {{ include "grid-operator.serviceName" (list . "signals") | quote }}
             {{- end }}
             {{- /* Behind a Route the Service is a ClusterIP with no ingress to discover, so the
                    gossiped endpoint is the Route host on the router's TLS port. */}}

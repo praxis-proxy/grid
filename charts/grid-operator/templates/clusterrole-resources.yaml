@@ -18,9 +18,9 @@ rules:
     resourceNames:
       - {{ .Values.gateway.serviceName | default "provider-gateway" | quote }}
       {{- if ne (dig "membership" "source" "Swim" .Values.grid) "Local" }}
-      - {{ printf "%s-swim" (include "grid-operator.fullname" .) | quote }}
+      - {{ include "grid-operator.serviceName" (list . "swim") | quote }}
       {{- end }}
-      - {{ printf "%s-signals" (include "grid-operator.fullname" .) | quote }}
+      - {{ include "grid-operator.serviceName" (list . "signals") | quote }}
     verbs: ["get"]
   # A rotation rolls the gateway, which loads its upstream client certificate only at start.
   # Unconditional: any identified site renews once the operator config names a signer.

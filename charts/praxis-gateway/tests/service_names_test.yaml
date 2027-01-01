@@ -1,0 +1,32 @@
+suite: Service name limits
+templates:
+  - templates/service-metrics.yaml
+set:
+  image.flavor: grid-gateway
+  metricsListener.enabled: true
+  metricsListener.existingSecret: metrics-cert
+tests:
+  - it: preserves suffixes with a 55 character base
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-metrics
+        template: templates/service-metrics.yaml
+  - it: preserves suffixes with a 56 character base
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-9a35c382-metrics
+        template: templates/service-metrics.yaml
+  - it: preserves suffixes with a 63 character base
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-12daf28b-metrics
+        template: templates/service-metrics.yaml

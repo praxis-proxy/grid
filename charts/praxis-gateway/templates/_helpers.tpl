@@ -935,3 +935,16 @@ chart's own {fullname}-config for render and inline.
 {{- define "praxis-gateway.ha" -}}
 {{- if gt (int .Values.replicaCount) 1 }}true{{ end }}
 {{- end }}
+
+{{/*
+The metrics Service and its scrape DNS name share a single DNS label.
+*/}}
+{{- define "praxis-gateway.metricsService" -}}
+{{- $base := include "praxis-gateway.fullname" . -}}
+{{- $name := printf "%s-metrics" $base -}}
+{{- if gt (len $name) 63 -}}
+{{- printf "%s-%s-metrics" ($base | trunc 46 | trimSuffix "-") (sha256sum $name | trunc 8) -}}
+{{- else -}}
+{{- $name -}}
+{{- end -}}
+{{- end }}
