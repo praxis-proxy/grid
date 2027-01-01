@@ -14,5 +14,9 @@ thiserror = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 
+[[bench]]
+name = "backend_registration"
+harness = false
+
 [lints]
 workspace = true
