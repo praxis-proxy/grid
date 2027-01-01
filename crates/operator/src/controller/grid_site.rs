@@ -900,6 +900,12 @@ fn rfc3339_now() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        convert::Infallible,
+        future::ready,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
     use super::*;
 
     #[test]
@@ -940,6 +946,51 @@ mod tests {
             matches!(network_fetch_error("net", api(503)), OperatorError::Kube(_)),
             "an apiserver fault is not a missing GridNetwork"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_requeues_without_writes_when_grid_network_is_missing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let not_found =
+            serde_json::to_vec(&kube::core::Status::failure("GridNetwork not found", "NotFound").with_code(404))?;
+        let requested = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&requested);
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            assert_eq!(
+                request.method(),
+                http::Method::GET,
+                "a missing network must not trigger a write"
+            );
+            assert_eq!(
+                request.uri().path(),
+                "/apis/grid.praxis.fast/v1alpha1/gridnetworks/test-net",
+                "reconcile must look up the referenced GridNetwork"
+            );
+            assert!(!observed.swap(true, Ordering::Relaxed), "only one lookup is expected");
+
+            let mut response = http::Response::new(kube::client::Body::from(not_found.clone()));
+            *response.status_mut() = http::StatusCode::NOT_FOUND;
+            ready(Ok::<_, Infallible>(response))
+        });
+        let (_sender, gateway_address) = tokio::sync::watch::channel(None);
+        let ctx = SiteContext {
+            client: Arc::new(Client::new(service, "default")),
+            membership: crate::cli::Membership::Local,
+            site_name: Some("test-site".to_owned()),
+            gateway_address,
+        };
+
+        let action = Box::pin(reconcile(Arc::new(site_no_egress(None)), Arc::new(ctx))).await?;
+        assert!(
+            requested.load(Ordering::Relaxed),
+            "reconcile must observe the API's 404"
+        );
+        assert_eq!(
+            action,
+            Action::requeue(REQUEUE_INTERVAL),
+            "the site must retry when its network is missing"
+        );
+        Ok(())
     }
 
     #[test]
