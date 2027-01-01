@@ -47,6 +47,11 @@ metrics:
 # (spec 9) Health thresholds, rendered into /etc/fleet/config.yaml.
 thresholds: {gpuUtilWarn: 90, queueWarn: 50, latencyWarnMs: 5000, redAfterFailures: 2}
 
+# Three 15-second Prometheus scrape intervals. Match this to the source's
+# scrape cadence plus the grace period for one missed scrape and one poll.
+freshness: {sampleStaleAfterSeconds: 45}
+sampleTimes: {}
+
 # (spec 9) The hub glyph. Leave name empty to hide it.
 hub: {name: "", region: "", lat: null, lng: null}
 

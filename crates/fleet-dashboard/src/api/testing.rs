@@ -63,6 +63,9 @@ fn test_config() -> Config {
     Config {
         hub: None,
         poll_interval_seconds: 15,
+        sample_stale_after_seconds: 45,
+        metrics_mode: "perSite".to_owned(),
+        demo: false,
         version: "test".to_owned(),
         thresholds: Thresholds {
             gpu_util_warn: 90.0,

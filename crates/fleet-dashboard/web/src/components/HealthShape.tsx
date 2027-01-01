@@ -5,12 +5,12 @@ export interface HealthShapeProps {
   health: Health
   /** Box size in CSS px; the shape fills it. */
   size?: number
-  /** Accessible name; defaults to "Healthy", "Degraded" or "Down". Pass "" to hide from assistive tech. */
+  /** Accessible name; defaults to the health label. Pass "" to hide from assistive tech. */
   label?: string
   className?: string
 }
 
-/** Circle, triangle or square in the health color: the shape carries the meaning when color cannot. */
+/** Shape and color carry health meaning together when color cannot. */
 export default function HealthShape({ health, size = 10, label, className }: HealthShapeProps) {
   const geometry = healthShapeGeometry(health, size)
   const color = healthColor(health)

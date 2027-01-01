@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderValue, header::CACHE_CONTROL},
     response::{
         IntoResponse as _, Response,
@@ -13,7 +13,7 @@ use axum::{
 use futures::StreamExt as _;
 use tokio::sync::watch;
 
-use super::{routes::AppState, shutdown_requested};
+use super::{representation::Representation, routes::AppState, shutdown_requested};
 use crate::model::FleetSnapshot;
 
 /// Comment frames this often so proxies keep the connection open.
@@ -24,13 +24,13 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 /// marker are read in one step, so a poll landing while the stream starts is
 /// neither lost nor sent twice. The headers stop reverse proxies from
 /// buffering or caching the frames.
-pub(super) async fn stream(State(state): State<AppState>) -> Response {
+pub(super) async fn stream(State(state): State<AppState>, Query(view): Query<Representation>) -> Response {
     let mut updates = state.collector.subscribe();
     let current = updates.borrow_and_update().clone();
     let frames = futures::stream::iter([current])
         .chain(futures::stream::unfold(updates, next))
         .filter_map(futures::future::ready)
-        .map(|snapshot| Ok::<_, std::convert::Infallible>(frame(&snapshot)))
+        .map(move |snapshot| Ok::<_, std::convert::Infallible>(frame(&view.fleet(&snapshot))))
         .take_until(shutdown_requested(state.shutting_down));
     let mut response = Sse::new(frames)
         .keep_alive(KeepAlive::new().interval(HEARTBEAT).text("ping"))
@@ -70,7 +70,27 @@ mod tests {
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
-    use crate::api::testing::{app, app_with_shutdown, get};
+    use crate::api::testing::{app, app_with_shutdown, body_json, get};
+
+    #[tokio::test]
+    async fn snapshot_detail_and_stream_use_the_requested_health_representation() {
+        let (app, collector) = app(false).await;
+        for _ in 0..4 {
+            collector.poll().await;
+        }
+        for (suffix, health, unknown) in [("", "yellow", 0), ("?freshness=true", "unknown", 1)] {
+            let read = |path: &str| app.clone().oneshot(get(&format!("/api/v1/{path}{suffix}")));
+            let snapshot = body_json(read("fleet").await.unwrap()).await;
+            let detail = body_json(read("sites/spoke1").await.unwrap()).await;
+            let mut body = read("stream").await.unwrap().into_body();
+            let event: serde_json::Value = serde_json::from_str(&next_event(&mut body).await).unwrap();
+            assert_eq!(event, snapshot);
+            assert_eq!(snapshot["sites"][0]["health"], health);
+            assert_eq!(snapshot["summary"]["sitesUnknown"], unknown);
+            assert_eq!(snapshot["summary"]["activeTenants"].is_null(), unknown == 1);
+            assert_eq!(detail["health"], health);
+        }
+    }
 
     #[tokio::test]
     async fn the_stream_sends_the_current_snapshot_then_each_new_one() {

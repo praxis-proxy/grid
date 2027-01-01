@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 
 const PARAM = 'site'
+const HUB_SELECTION_PREFIX = '__grid_hub__:'
+
+export function hubSelectionKey(name: string): string {
+  return `${HUB_SELECTION_PREFIX}${name}`
+}
 
 /** Where a selection came from, so the map pans for roster and deep-link picks but not for its own clicks. */
 export type SelectionSource = 'url' | 'map' | 'roster'

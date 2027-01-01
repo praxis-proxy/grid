@@ -2,6 +2,8 @@ import type { SiteTenant } from '../../api/types'
 
 export interface TenantBarProps {
   tenants: SiteTenant[]
+  reported?: boolean
+  emptyMessage?: string
 }
 
 /** Accent shades only (spec palette); a fleet with more tenants than shades repeats them at reduced opacity. */
@@ -17,8 +19,8 @@ function tenantStyle(i: number): { background: string; opacity: number } {
 }
 
 /** Stacked share bar with a legend, then the list with exact percentages. */
-export default function TenantBar({ tenants }: TenantBarProps) {
-  if (tenants.length === 0) return <p className="text-xs text-ink-2">No tenant breakdown configured</p>
+export default function TenantBar({ tenants, reported = true, emptyMessage }: TenantBarProps) {
+  if (tenants.length === 0) return <p className="text-xs text-ink-2">{emptyMessage ?? (reported ? 'No tenant series in this poll' : 'No tenant series available')}</p>
   const description = tenants.map((t) => `${t.name} ${Math.round(t.sharePct)}%`).join(', ')
   return (
     <div>

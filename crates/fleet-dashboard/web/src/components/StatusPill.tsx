@@ -9,16 +9,26 @@ export interface StatusPillProps {
   onFilterChange: (health: Health | null) => void
 }
 
-const COUNT_KEY: Record<Health, keyof FleetSummary> = { green: 'sitesGreen', yellow: 'sitesYellow', red: 'sitesRed' }
-const TONE: Record<Health, string> = { green: 'text-healthy', yellow: 'text-degraded', red: 'text-down' }
+const COUNT_KEY: Record<Health, keyof FleetSummary> = {
+  unknown: 'sitesUnknown',
+  green: 'sitesGreen',
+  yellow: 'sitesYellow',
+  red: 'sitesRed',
+}
+const TONE: Record<Health, string> = {
+  unknown: 'text-unknown',
+  green: 'text-healthy',
+  yellow: 'text-degraded',
+  red: 'text-down',
+}
 const DISPLAY: Health[] = [...HEALTH_ORDER].reverse()
 
-/** Healthy / degraded / down counts. Each count filters the roster; pressing it again clears the filter. */
+/** Unknown / healthy / degraded / down counts; each count filters the roster. */
 export default function StatusPill({ summary, filter, onFilterChange }: StatusPillProps) {
   return (
     <div role="group" aria-label="Fleet status" className="inline-flex h-7 items-center overflow-hidden rounded-full border border-line bg-surface text-xs">
       {DISPLAY.map((health) => {
-        const count = summary ? summary[COUNT_KEY[health]] : null
+        const count = summary ? (summary[COUNT_KEY[health]] ?? 0) : null
         const pressed = filter === health
         return (
           <button

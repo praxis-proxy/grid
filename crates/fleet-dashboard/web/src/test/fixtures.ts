@@ -15,12 +15,20 @@ export function makeSite(overrides: Partial<Site> = {}): Site {
     dc: 'aws-us-east-2',
     lat: 40.09,
     lng: -82.75,
+    locationSource: 'explicitCoordinates',
+    metricFreshness: {},
     placed: true,
     address: 'gateway.apps.aigrid-ds-spoke1.example.internal',
+    metricsSource: 'https://thanos.aigrid-ds-spoke1.example',
+    metricsReachable: true,
+    readyEndpoints: 4,
+    missingMetrics: [],
+    failedQueries: [],
     health: 'green',
     reasons: [],
     gpus: { total: 64, utilPct: 67 },
     models: [{ name: 'llama-3.1-70b', running: 6 }],
+    modelsReported: true,
     rps: 42.5,
     p50LatencyMs: 812,
     tokensPerSec: 3140,
@@ -29,6 +37,7 @@ export function makeSite(overrides: Partial<Site> = {}): Site {
       { name: 'research', sharePct: 60 },
       { name: 'platform', sharePct: 40 },
     ],
+    tenantsReported: true,
     lastSeen: '2026-09-06T12:00:00Z',
     lastError: '',
     ...overrides,
@@ -38,7 +47,7 @@ export function makeSite(overrides: Partial<Site> = {}): Site {
 export function makeSnapshot(overrides: Partial<FleetSnapshot> = {}): FleetSnapshot {
   return {
     generatedAt: '2026-09-06T12:00:00Z',
-    hub: { name: 'aigrid-ds-hub', region: 'us-east-1', lat: 38.95, lng: -77.45 },
+    hub: { name: 'aigrid-ds-hub', region: 'us-east-1', lat: 38.95, lng: -77.45, locationSource: 'explicitCoordinates' },
     sites: [makeSite()],
     summary: {
       gpuTotal: 64,
@@ -48,6 +57,7 @@ export function makeSnapshot(overrides: Partial<FleetSnapshot> = {}): FleetSnaps
       activeModels: 1,
       activeTenants: 2,
       sitesGreen: 1,
+      sitesUnknown: 0,
       sitesYellow: 0,
       sitesRed: 0,
     },
@@ -83,8 +93,11 @@ export function makeSeries(range: SeriesRange = '1h'): SeriesResponse {
 }
 
 export const testConfig: AppConfig = {
-  hub: { name: 'aigrid-ds-hub', region: 'us-east-1', lat: 38.95, lng: -77.45 },
+  hub: { name: 'aigrid-ds-hub', region: 'us-east-1', lat: 38.95, lng: -77.45, locationSource: 'explicitCoordinates' },
   pollIntervalSeconds: 5,
+  sampleStaleAfterSeconds: 45,
+  metricsMode: 'perSite',
+  demo: false,
   version: 'test',
   thresholds: { gpuUtilWarn: 90, queueWarn: 50, latencyWarnMs: 5000 },
   user: null,

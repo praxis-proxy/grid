@@ -9,8 +9,8 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-    geocode,
-    model::{self, Hub},
+    geocode::{self, Coordinates},
+    model::{self, Hub, LocationSource},
     queries::Thresholds,
 };
 
@@ -64,9 +64,17 @@ struct HubYaml {
     lng: Option<f64>,
 }
 
+/// Freshness classification settings as written in the config file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct FreshnessYaml {
+    /// Maximum age in seconds before a retained Prometheus sample is stale.
+    sample_stale_after_seconds: Option<u64>,
+}
+
 /// The file's root.
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct FileYaml {
     /// Threshold overrides.
     thresholds: Option<ThresholdsYaml>,
@@ -74,10 +82,14 @@ struct FileYaml {
     hub: Option<HubYaml>,
     /// PromQL overrides by key.
     queries: BTreeMap<String, String>,
+    /// Source-sample timestamp queries for custom PromQL expressions.
+    sample_times: BTreeMap<String, String>,
+    /// Freshness classification configuration.
+    freshness: Option<FreshnessYaml>,
 }
 
 /// The effective configuration: file values over defaults.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConfigFile {
     /// When a site turns yellow or red.
     pub thresholds: Thresholds,
@@ -85,6 +97,22 @@ pub struct ConfigFile {
     pub hub: Option<Hub>,
     /// PromQL overrides by key.
     pub queries: BTreeMap<String, String>,
+    /// PromQL expressions that return raw source-sample timestamps.
+    pub sample_times: BTreeMap<String, String>,
+    /// Age after which a retained Prometheus value is shown as stale.
+    pub sample_stale_after_seconds: u64,
+}
+
+impl Default for ConfigFile {
+    fn default() -> Self {
+        Self {
+            thresholds: Thresholds::default(),
+            hub: None,
+            queries: BTreeMap::new(),
+            sample_times: BTreeMap::new(),
+            sample_stale_after_seconds: 45,
+        }
+    }
 }
 
 impl ConfigFile {
@@ -112,6 +140,10 @@ impl ConfigFile {
         }
         config.hub = raw.hub.filter(|hub| !hub.name.is_empty()).map(hub_from);
         config.queries = raw.queries;
+        config.sample_times = raw.sample_times;
+        if let Some(seconds) = raw.freshness.and_then(|freshness| freshness.sample_stale_after_seconds) {
+            config.sample_stale_after_seconds = seconds;
+        }
         Ok(config)
     }
 
@@ -143,17 +175,27 @@ fn merge_thresholds(into: &mut Thresholds, from: &ThresholdsYaml) {
     }
 }
 
-/// The hub glyph; a hub missing either coordinate is placed by its region.
+/// Resolves a complete valid explicit pair first, then an approximate region location.
 fn hub_from(hub: HubYaml) -> Hub {
-    let (lat, lng) = match (hub.lat, hub.lng) {
-        (Some(lat), Some(lng)) => (Some(lat), Some(lng)),
-        (lat, lng) => geocode::lookup(&hub.region).map_or((lat, lng), |at| (Some(at.latitude), Some(at.longitude))),
-    };
+    let explicit = hub
+        .lat
+        .zip(hub.lng)
+        .and_then(|(latitude, longitude)| Coordinates::checked(latitude, longitude));
+    let (coordinates, location_source) = explicit.map_or_else(
+        || {
+            geocode::lookup(&hub.region).map_or((None, None), |coordinates| {
+                (Some(coordinates), Some(LocationSource::RegionEstimate))
+            })
+        },
+        |coordinates| (Some(coordinates), Some(LocationSource::ExplicitCoordinates)),
+    );
+    let (lat, lng) = coordinates.map_or((None, None), |at| (Some(at.latitude), Some(at.longitude)));
     Hub {
         name: hub.name,
         region: hub.region,
         lat,
         lng,
+        location_source,
     }
 }
 
@@ -162,12 +204,13 @@ fn hub_from(hub: HubYaml) -> Hub {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{ConfigError, ConfigFile};
+    use super::{ConfigError, ConfigFile, LocationSource};
 
     #[test]
     fn no_path_gives_the_defaults() {
         let config = ConfigFile::load(None).unwrap();
         assert_eq!(config.thresholds.gpu_util_warn, 90.0);
+        assert_eq!(config.sample_stale_after_seconds, 45);
         assert!(config.hub.is_none() && config.queries.is_empty(), "{config:?}");
     }
 
@@ -193,6 +236,7 @@ mod tests {
             ("aigrid-ds-hub", Some(38.95)),
             "a hub with only a region is geocoded"
         );
+        assert_eq!(hub.location_source, Some(LocationSource::RegionEstimate));
         assert_eq!(
             config.queries.get("gpuUtil").map(String::as_str),
             Some("avg(custom_util)")
@@ -218,6 +262,53 @@ mod tests {
         let path = temp_file("hub", "hub:\n  name: hq\n  region: us-east-1\n  lat: 1.5\n  lng: 2.5\n");
         let hub = ConfigFile::load(Some(&path)).unwrap().hub.unwrap();
         assert_eq!((hub.lat, hub.lng), (Some(1.5), Some(2.5)));
+        assert_eq!(hub.location_source, Some(LocationSource::ExplicitCoordinates));
+    }
+
+    #[test]
+    fn invalid_or_partial_hub_coordinates_fall_back_to_region_or_remain_unknown() {
+        let known = temp_file(
+            "invalid-known",
+            "hub:\n  name: hq\n  region: us-east-2\n  lat: 91\n  lng: 0\n",
+        );
+        let hub = ConfigFile::load(Some(&known)).unwrap().hub.unwrap();
+        assert_eq!((hub.lat, hub.lng), (Some(40.09), Some(-82.75)));
+        assert_eq!(hub.location_source, Some(LocationSource::RegionEstimate));
+
+        let unknown = temp_file(
+            "invalid-unknown",
+            "hub:\n  name: hq\n  region: nowhere-9\n  lat: .nan\n  lng: 0\n",
+        );
+        let unknown_hub = ConfigFile::load(Some(&unknown)).unwrap().hub.unwrap();
+        assert_eq!(
+            (unknown_hub.lat, unknown_hub.lng, unknown_hub.location_source),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn sample_freshness_threshold_and_custom_timestamp_queries_load_from_config() {
+        let path = temp_file(
+            "freshness",
+            "freshness:\n  sampleStaleAfterSeconds: 75\nsampleTimes:\n  gpuUtil: min(timestamp(custom_util))\n",
+        );
+        let config = ConfigFile::load(Some(&path)).unwrap();
+        assert_eq!(config.sample_stale_after_seconds, 75);
+        assert_eq!(
+            config.sample_times.get("gpuUtil").map(String::as_str),
+            Some("min(timestamp(custom_util))")
+        );
+    }
+
+    #[test]
+    fn rejects_misspelled_freshness_threshold() {
+        let path = temp_file("freshness-typo", "freshness:\n  sampleStaleAfterSecond: 75\n");
+        assert!(
+            ConfigFile::load(Some(&path))
+                .unwrap_err()
+                .to_string()
+                .contains("sampleStaleAfterSecond")
+        );
     }
 
     #[test]

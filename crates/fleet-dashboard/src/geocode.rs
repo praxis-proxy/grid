@@ -10,6 +10,18 @@ pub struct Coordinates {
     pub longitude: f64,
 }
 
+impl Coordinates {
+    /// A WGS84 coordinate pair, or `None` when either value cannot identify a point on Earth.
+    #[must_use]
+    pub fn checked(latitude: f64, longitude: f64) -> Option<Self> {
+        (latitude.is_finite()
+            && longitude.is_finite()
+            && (-90.0..=90.0).contains(&latitude)
+            && (-180.0..=180.0).contains(&longitude))
+        .then_some(Self { latitude, longitude })
+    }
+}
+
 /// Region code -> (latitude, longitude) of its principal data-center metro,
 /// rounded to 0.01 degree.
 const TABLE: &[(&str, f64, f64)] = &[
@@ -152,5 +164,24 @@ mod tests {
     fn unknown_and_empty_regions_resolve_to_none() {
         assert_eq!(lookup("moon-base-1"), None, "unknown region");
         assert_eq!(lookup(""), None, "empty region");
+    }
+
+    #[test]
+    fn coordinates_reject_non_finite_and_out_of_range_values() {
+        for (latitude, longitude) in [(f64::NAN, 0.0), (0.0, f64::INFINITY), (90.01, 0.0), (0.0, -180.01)] {
+            assert_eq!(
+                Coordinates::checked(latitude, longitude),
+                None,
+                "{latitude}, {longitude}"
+            );
+        }
+        assert_eq!(
+            Coordinates::checked(-90.0, 180.0),
+            Some(Coordinates {
+                latitude: -90.0,
+                longitude: 180.0
+            }),
+            "the WGS84 coordinate boundary is valid"
+        );
     }
 }

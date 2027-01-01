@@ -1,8 +1,8 @@
 import type { Site } from '../api/types'
 
-const RANK: Record<Site['health'], number> = { red: 0, yellow: 1, green: 2 }
+const RANK: Record<Site['health'], number> = { red: 0, yellow: 1, unknown: 2, green: 3 }
 
-/** Unhealthy sites, down first, then degraded; ties by display name so chips never reorder between polls. */
+/** Sites needing attention, observed problems before unknown health; stable by display name. */
 export function attentionSites(sites: readonly Site[]): Site[] {
   return sites
     .filter((site) => site.health !== 'green')

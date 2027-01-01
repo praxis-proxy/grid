@@ -22,7 +22,7 @@ export default function SummaryStrip({ summary, sites, hourly, series, seriesErr
     <footer
       aria-label="Fleet summary"
       data-stale={stale || undefined}
-      className="grid h-[200px] grid-cols-[560px_minmax(0,1fr)] gap-3 border-t border-line bg-surface p-3 data-stale:[filter:saturate(0.4)]"
+      className="grid h-[200px] min-w-0 grid-cols-[560px_minmax(0,1fr)] gap-3 border-t border-line bg-surface p-3 data-stale:[filter:saturate(0.4)] max-md:h-auto max-md:min-h-[360px] max-md:grid-cols-1 max-md:gap-3 max-md:p-2"
     >
       <SummaryTiles summary={summary} sites={sites} hourly={hourly} loading={loading} />
       <FleetCharts series={series} range={range} error={seriesError} onRangeChange={onRangeChange} gpuUtilWarn={gpuUtilWarn} />

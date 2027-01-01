@@ -1,7 +1,8 @@
+import { normalizeSite, normalizeSnapshot } from './compat'
 import type { AppConfig, FleetSnapshot, SeriesRange, SeriesResponse, SiteDetail } from './types'
 
 export const API_BASE = '/api/v1'
-export const STREAM_URL = `${API_BASE}/stream`
+export const STREAM_URL = `${API_BASE}/stream?freshness=true`
 
 export class ApiError extends Error {
   readonly status: number
@@ -37,11 +38,11 @@ export function fetchConfig(signal?: AbortSignal): Promise<AppConfig> {
 }
 
 export function fetchFleet(signal?: AbortSignal): Promise<FleetSnapshot> {
-  return getJson<FleetSnapshot>(`${API_BASE}/fleet`, signal)
+  return getJson<FleetSnapshot>(`${API_BASE}/fleet?freshness=true`, signal).then(normalizeSnapshot)
 }
 
 export function fetchSite(name: string, signal?: AbortSignal): Promise<SiteDetail> {
-  return getJson<SiteDetail>(`${API_BASE}/sites/${encodeURIComponent(name)}`, signal)
+  return getJson<SiteDetail>(`${API_BASE}/sites/${encodeURIComponent(name)}?freshness=true`, signal).then(normalizeSite)
 }
 
 export function fetchSeries(range: SeriesRange, signal?: AbortSignal): Promise<SeriesResponse> {

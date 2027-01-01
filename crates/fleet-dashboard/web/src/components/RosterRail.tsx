@@ -21,6 +21,7 @@ export interface RosterRailProps {
   forced?: boolean
   /** Renders skeleton rows instead of sites while the first snapshot loads. */
   loading?: boolean
+  unavailable?: boolean
 }
 
 const SKELETON_ROWS = 6
@@ -41,6 +42,7 @@ export default function RosterRail({
   onCollapsedChange,
   forced = false,
   loading = false,
+  unavailable = false,
 }: RosterRailProps) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<SortKey>('worst')
@@ -56,7 +58,7 @@ export default function RosterRail({
     setActive(selected)
   }
   const visible = useMemo(() => sortSites(filterSites(sites, query, healthFilter), sort), [sites, query, healthFilter, sort])
-  const now = useNow(sites.some((site) => site.health === 'red'))
+  const now = useNow(sites.some((site) => site.metricsReachable === false))
   const cursor = active ?? selected
 
   // Keep the selected row in view when the selection is made elsewhere (map, attention strip, deep link).
@@ -173,6 +175,8 @@ export default function RosterRail({
           ))}
         </ul>
       ) : (
+        <>
+        {sites.length === 0 ? <p role="status" className="px-3 py-4 text-center text-xs text-ink-2">{unavailable ? 'Site inventory unavailable.' : 'No sites are registered in the hub inventory.'}</p> : null}
         <ul
           role="listbox"
           aria-label="Site list"
@@ -186,11 +190,12 @@ export default function RosterRail({
           ))}
           {visible.length === 0 && sites.length > 0 ? <li className="px-3 py-4 text-center text-xs text-ink-2">No sites match</li> : null}
         </ul>
+        </>
       )}
       <div className="border-t border-line px-3 py-1.5 text-xs text-ink-2">
-        {loading
+        {loading || unavailable
           ? `-- sites · -- GPUs · polled every ${pollIntervalSeconds} s`
-          : `${sites.length} sites · ${fleetGpuTotal(sites)} GPUs · polled every ${pollIntervalSeconds} s`}
+          : `${sites.length} sites · ${fleetGpuTotal(sites) ?? '--'} GPUs · polled every ${pollIntervalSeconds} s`}
       </div>
     </nav>
   )

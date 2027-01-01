@@ -19,7 +19,12 @@ export default function AttentionStrip({ sites, selected, onSelect }: AttentionS
     <ul aria-label="Sites needing attention" className="flex flex-wrap gap-2">
       {needing.map((site) => {
         const age = site.health === 'red' ? ageSeconds(site.lastSeen, now) : null
-        const tone = site.health === 'red' ? 'border-down/60 text-down' : 'border-degraded/60 text-degraded'
+        const tone =
+          site.health === 'red'
+            ? 'border-down/60 text-down'
+            : site.health === 'yellow'
+              ? 'border-degraded/60 text-degraded'
+              : 'border-unknown/60 text-ink-2'
         return (
           <li key={site.name}>
             <button

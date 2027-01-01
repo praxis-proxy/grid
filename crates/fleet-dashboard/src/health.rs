@@ -1,4 +1,4 @@
-//! Turns one site's metrics into green, yellow, or red with human-readable
+//! Turns one site's metrics into unknown, green, yellow, or red with human-readable
 //! reasons. No I/O, so it is exhaustively unit tested.
 
 use crate::{model::Health, queries::Thresholds};
@@ -20,8 +20,6 @@ pub struct Inputs {
     pub replicas_down: Option<f64>,
     /// Median request latency in milliseconds, when reported.
     pub p50_latency_ms: Option<f64>,
-    /// Required keys that returned no data.
-    pub missing: Vec<String>,
 }
 
 /// The worst level reached and every reason that fired, so the panel can
@@ -36,10 +34,10 @@ pub struct Verdict {
 
 impl Verdict {
     /// Records `reason`, promoting the level when `to` is worse than the
-    /// current one. Red is final; yellow only replaces green.
+    /// current one.
     fn raise(&mut self, to: Health, reason: String) {
         self.reasons.push(reason);
-        if to == Health::Red || self.health == Health::Green {
+        if health_rank(to) > health_rank(self.health) {
             self.health = to;
         }
     }
@@ -70,12 +68,25 @@ impl Verdict {
     }
 }
 
+/// Orders health from unknown evidence through an observed outage.
+fn health_rank(health: Health) -> u8 {
+    match health {
+        Health::Unknown => 0,
+        Health::Green => 1,
+        Health::Yellow => 2,
+        Health::Red => 3,
+    }
+}
+
 /// Derives a site's health. An unreachable site reports only that, since its
-/// other metrics are stale; otherwise every threshold and every missing key
-/// contributes a reason.
+/// other metrics are stale. Missing inference readiness is unknown; only
+/// observed threshold breaches or source outages are degraded.
 #[must_use]
 pub fn derive(inputs: &Inputs, thresholds: &Thresholds) -> Verdict {
-    let mut verdict = Verdict::default();
+    let mut verdict = Verdict {
+        health: Health::Unknown,
+        ..Verdict::default()
+    };
     if !inputs.reachable {
         let failures = inputs.consecutive_failures;
         let level = if failures >= thresholds.red_after_failures {
@@ -86,10 +97,12 @@ pub fn derive(inputs: &Inputs, thresholds: &Thresholds) -> Verdict {
         verdict.raise(level, format!("metrics unreachable ({failures} consecutive failures)"));
         return verdict;
     }
-    verdict.check_metrics(inputs, thresholds);
-    for key in &inputs.missing {
-        verdict.raise(Health::Yellow, format!("no data for {key}"));
+    if inputs.ready_endpoints.is_some() {
+        verdict.health = Health::Green;
+    } else {
+        verdict.reasons.push("No inference telemetry".to_owned());
     }
+    verdict.check_metrics(inputs, thresholds);
     verdict
 }
 
@@ -188,13 +201,38 @@ mod tests {
     }
 
     #[test]
-    fn missing_required_data_is_yellow() {
+    fn absent_readiness_is_unknown_when_the_metrics_api_responds() {
         let inputs = Inputs {
-            gpu_util: None,
-            missing: vec!["gpuUtil".to_owned()],
+            ready_endpoints: None,
             ..healthy()
         };
-        assert_verdict(&inputs, Health::Yellow, &["no data for gpuUtil"]);
+        assert_verdict(&inputs, Health::Unknown, &["No inference telemetry"]);
+    }
+
+    #[test]
+    fn observed_threshold_breach_is_degraded_even_when_readiness_is_missing() {
+        let inputs = Inputs {
+            ready_endpoints: None,
+            queue_depth: Some(50.0),
+            ..healthy()
+        };
+        assert_verdict(
+            &inputs,
+            Health::Yellow,
+            &["No inference telemetry", "queue depth 50 >= 50"],
+        );
+    }
+
+    #[test]
+    fn missing_optional_metrics_do_not_degrade_measured_endpoint_health() {
+        let inputs = Inputs {
+            gpu_util: None,
+            queue_depth: None,
+            replicas_down: None,
+            p50_latency_ms: None,
+            ..healthy()
+        };
+        assert_verdict(&inputs, Health::Green, &[]);
     }
 
     #[test]
@@ -238,7 +276,6 @@ mod tests {
             queue_depth: Some(3.0),
             replicas_down: Some(0.0),
             p50_latency_ms: Some(800.0),
-            missing: Vec::new(),
         }
     }
 

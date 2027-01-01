@@ -18,8 +18,7 @@ function stubMatchMedia(matchesNarrow: boolean): void {
 }
 
 // Leaflet cannot lay out in jsdom; FleetMap has its own tests with a mocked Leaflet.
-// The map tools toolbar is reproduced here (matching MapTools' own roles/names) so
-// document-order assertions against the real "Links" toolbar stay meaningful (F12).
+// The map tools toolbar is reproduced here so document-order assertions stay meaningful.
 vi.mock('./components/FleetMap', () => ({
   default: ({ sites, selected, onSelect }: { sites: Site[]; selected: string | null; onSelect: (name: string, source: 'map') => void }) => (
     <div data-testid="fleet-map" data-sites={sites.length} data-selected={selected ?? ''}>
@@ -29,8 +28,8 @@ vi.mock('./components/FleetMap', () => ({
         </button>
       ))}
       <div role="toolbar" aria-label="Map tools">
-        <div role="group" aria-label="Links">
-          <button type="button">selected</button>
+        <div role="group" aria-label="Labels">
+          <button type="button">all</button>
         </div>
       </div>
     </div>
@@ -72,9 +71,12 @@ describe('App', () => {
     expect(screen.getByRole('list', { name: 'Loading fleet summary' })).toBeInTheDocument()
   })
 
-  it('shows the hub, passes placed sites to the map and lists every site in the roster', async () => {
+  it('shows data sources, passes placed sites to the map and lists every site in the roster', async () => {
     render(<App />)
-    expect(await screen.findByText('aigrid-ds-hub')).toBeInTheDocument()
+    const sources = await screen.findByRole('group', { name: 'Dashboard data sources' })
+    expect(sources).toHaveTextContent('Inventory · epp-clusters')
+    expect(sources).toHaveTextContent('Metrics · site Prometheus')
+    expect(screen.queryByText('aigrid-ds-hub')).not.toBeInTheDocument()
     const lab = await screen.findByRole('option', { name: /Lab rack/ })
     expect(lab).toHaveTextContent('no position')
     expect(screen.getByRole('option', { name: /Ohio/ })).not.toHaveTextContent('no position')
@@ -97,6 +99,8 @@ describe('App', () => {
     stubFetchRoutes({ '/api/v1/config': testConfig })
     render(<App />)
     expect(await screen.findByText('Fleet data unavailable')).toBeInTheDocument()
+    expect(screen.getByText('Site inventory unavailable.')).toBeInTheDocument()
+    expect(screen.queryByText(/No sites are registered/)).not.toBeInTheDocument()
     expect(screen.getByText('not found')).toBeInTheDocument()
     stubFetchRoutes({ '/api/v1/config': testConfig, '/api/v1/fleet': makeSnapshot(), '/api/v1/series': makeSeries('1h') })
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
@@ -176,8 +180,8 @@ describe('App', () => {
     })
     render(<App />)
     const chip = await screen.findByRole('button', { name: /Ohio/ })
-    const links = screen.getByRole('group', { name: 'Links' })
-    expect(chip.compareDocumentPosition(links) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const labels = screen.getByRole('group', { name: 'Labels' })
+    expect(chip.compareDocumentPosition(labels) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('keeps the roster and the map in sync in both directions', async () => {
@@ -223,8 +227,8 @@ describe('App', () => {
 
   it('fills the summary tiles from the snapshot', async () => {
     render(<App />)
-    await screen.findByText('aigrid-ds-hub')
-    expect(within(screen.getByRole('group', { name: 'GPUs' })).getByText('64')).toBeInTheDocument()
+    const gpus = await screen.findByRole('group', { name: 'GPUs' })
+    expect(within(gpus).getByText('64')).toBeInTheDocument()
     expect(within(screen.getByRole('group', { name: 'Utilization' })).getByText('67%')).toBeInTheDocument()
     expect(within(screen.getByRole('group', { name: 'Sites' })).getByText('1 placed · 1 unplaced')).toBeInTheDocument()
   })

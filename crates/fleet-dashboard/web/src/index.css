@@ -15,6 +15,7 @@
   --color-ink-3: #5b6b7a;
   --color-accent: #2fc4d1;
   --color-healthy: #38b26a;
+  --color-unknown: #8a99a6;
   --color-degraded: #e0a21c;
   --color-down: #de4b3f;
   --color-land: #1a2228;
@@ -44,6 +45,17 @@ body,
   overflow: hidden;
   background: var(--color-bg);
   color: var(--color-ink);
+}
+
+@media (max-width: 767px) {
+  html,
+  body,
+  #root {
+    height: auto;
+    min-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
 }
 
 .leaflet-container {
@@ -88,6 +100,21 @@ body,
 }
 .fleet-node__label span + span {
   color: var(--color-ink-2);
+}
+.fleet-node--label-above .fleet-node__label {
+  top: auto;
+  bottom: 100%;
+  margin-top: 0;
+  margin-bottom: 2px;
+}
+@media (max-width: 639px) {
+  .fleet-node--hub .fleet-node__label {
+    opacity: 0;
+  }
+  .fleet-node--hub:hover .fleet-node__label,
+  .fleet-node--hub:focus-within .fleet-node__label {
+    opacity: 1;
+  }
 }
 /* Cluster glyphs (leaflet.markercluster with our own icon) */
 .fleet-cluster {

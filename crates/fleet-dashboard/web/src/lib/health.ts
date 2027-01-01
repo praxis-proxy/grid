@@ -1,6 +1,7 @@
 import type { Health } from '../api/types'
 
 export const HEALTH_COLORS: Record<Health, string> = {
+  unknown: '#8a99a6',
   green: '#38b26a',
   yellow: '#e0a21c',
   red: '#de4b3f',
@@ -12,32 +13,34 @@ export const COAST_COLOR = '#2c3944'
 export const GAUGE_TRACK_COLOR = '#2c3944'
 
 const HEALTH_LABELS: Record<Health, string> = {
+  unknown: 'Unknown',
   green: 'Healthy',
   yellow: 'Degraded',
   red: 'Down',
 }
 
 /** Health always carries a shape as well as a color (spec section 2). */
-export type HealthShapeKind = 'circle' | 'triangle' | 'square'
+export type HealthShapeKind = 'circle' | 'triangle' | 'square' | 'diamond'
 
 const HEALTH_SHAPES: Record<Health, HealthShapeKind> = {
+  unknown: 'diamond',
   green: 'circle',
   yellow: 'triangle',
   red: 'square',
 }
 
-export const HEALTH_ORDER: Health[] = ['red', 'yellow', 'green']
+export const HEALTH_ORDER: Health[] = ['red', 'yellow', 'unknown', 'green']
 
 export function healthColor(health: Health): string {
   return HEALTH_COLORS[health]
 }
 
-/** Capitalised, for badges and accessible names: "Healthy", "Degraded", "Down". */
+/** Capitalised, for badges and accessible names. */
 export function healthLabel(health: Health): string {
   return HEALTH_LABELS[health]
 }
 
-/** Lower-case, for running text: "healthy", "degraded", "down". */
+/** Lower-case, for running text. */
 export function healthWord(health: Health): string {
   return HEALTH_LABELS[health].toLowerCase()
 }
@@ -62,6 +65,16 @@ export function healthShapeGeometry(health: Health, size: number, x = 0, y = 0):
       return { kind: 'circle', cx: x + half, cy: y + half, r: half }
     case 'triangle':
       return { kind: 'polygon', points: `${x + half},${y} ${x + size},${y + size} ${x},${y + size}` }
+    case 'diamond':
+      return {
+        kind: 'polygon',
+        points: [
+          String(x + half) + ',' + String(y),
+          String(x + size) + ',' + String(y + half),
+          String(x + half) + ',' + String(y + size),
+          String(x) + ',' + String(y + half),
+        ].join(' '),
+      }
     case 'square':
       return { kind: 'polygon', points: `${x},${y} ${x + size},${y} ${x + size},${y + size} ${x},${y + size}` }
   }

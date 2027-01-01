@@ -125,6 +125,16 @@ impl Client {
         }
     }
 
+    /// Sanitized origin of this metrics API.
+    #[must_use]
+    pub(crate) fn origin(&self) -> String {
+        reqwest::Url::parse(&self.base_url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization())
+            .filter(|origin| origin != "null")
+            .unwrap_or_else(|| "Prometheus endpoint not configured".to_owned())
+    }
+
     /// Evaluates `promql` at `at`. Samples that are not finite are dropped;
     /// they carry no information for the dashboard.
     ///

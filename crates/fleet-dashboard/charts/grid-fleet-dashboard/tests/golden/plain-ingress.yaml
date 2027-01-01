@@ -31,6 +31,8 @@ data:
       latencyWarnMs: 5000
       queueWarn: 50
       redAfterFailures: 2
+    freshness:
+      sampleStaleAfterSeconds: 45
     hub:
       lat: null
       lng: null
@@ -48,6 +50,8 @@ data:
       rps: sum(rate(vllm:request_success_total[1m]))
       tenants: ""
       tokensPerSec: sum(rate(vllm:generation_tokens_total[1m]))
+    sampleTimes:
+      {}
 ---
 # Source: grid-fleet-dashboard/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -134,7 +138,7 @@ spec:
         app.kubernetes.io/name: grid-fleet-dashboard
         app.kubernetes.io/instance: grid-fleet-dashboard
       annotations:
-        checksum/config: 729ea4d8eee6cefb285ed7b171920a4a91338cf01f45d210a05cf55d9599f0d8
+        checksum/config: 6c39c830737616c39cea9e5b0d0a148d9f6f7c5c11f272080c32e1ad0fd955f1
     spec:
       serviceAccountName: grid-fleet-dashboard
       securityContext:

@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use crate::geocode::{self, Coordinates};
+use crate::{
+    geocode::{self, Coordinates},
+    model::LocationSource,
+};
 
 /// One entry of the EPP file-discovery schema, reduced to the fields the
 /// dashboard reads; the rest of the schema is ignored on decode.
@@ -53,6 +56,8 @@ pub struct Site {
     pub lat: Option<f64>,
     /// Longitude in degrees, when placed.
     pub lng: Option<f64>,
+    /// How the marker coordinates were supplied, absent when no valid location is known.
+    pub location_source: Option<LocationSource>,
 }
 
 /// Returns the valid entries and one message per skipped entry. A YAML syntax
@@ -105,7 +110,14 @@ fn resolve(spec: &EndpointSpec) -> Site {
     let label = |key: &str| spec.labels.get(key).filter(|value| !value.is_empty()).cloned();
     let name = spec.name.clone();
     let region = label("region").unwrap_or_default();
-    let coordinates = explicit_coordinates(&spec.labels).or_else(|| geocode::lookup(&region));
+    let (coordinates, location_source) = explicit_coordinates(&spec.labels).map_or_else(
+        || {
+            geocode::lookup(&region).map_or((None, None), |coordinates| {
+                (Some(coordinates), Some(LocationSource::RegionEstimate))
+            })
+        },
+        |coordinates| (Some(coordinates), Some(LocationSource::ExplicitCoordinates)),
+    );
     Site {
         display_name: label("displayName").unwrap_or_else(|| name.clone()),
         cluster_value: label("clusterLabel").unwrap_or_else(|| name.clone()),
@@ -115,6 +127,7 @@ fn resolve(spec: &EndpointSpec) -> Site {
         address: spec.address.clone(),
         lat: coordinates.map(|at| at.latitude),
         lng: coordinates.map(|at| at.longitude),
+        location_source,
         name,
         region,
     }
@@ -124,13 +137,13 @@ fn resolve(spec: &EndpointSpec) -> Site {
 fn explicit_coordinates(labels: &BTreeMap<String, String>) -> Option<Coordinates> {
     let latitude = labels.get("lat")?.parse().ok()?;
     let longitude = labels.get("lng")?.parse().ok()?;
-    Some(Coordinates { latitude, longitude })
+    Coordinates::checked(latitude, longitude)
 }
 
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "test assertions on known document structure")]
 mod tests {
-    use super::{Site, build, parse_endpoints};
+    use super::{LocationSource, Site, build, parse_endpoints};
 
     const SAMPLE: &str = r#"
 endpoints:
@@ -220,7 +233,42 @@ endpoints:
     fn an_unknown_region_is_kept_but_unplaced() {
         let site = &sites()[2];
         assert_eq!((site.lat, site.lng), (None, None), "{site:?}");
+        assert_eq!(site.location_source, None, "no coordinates means no location source");
         assert_eq!(site.display_name, "spoke3", "display name falls back to the name");
+    }
+
+    #[test]
+    fn invalid_explicit_coordinates_fall_back_to_a_known_region_or_remain_unplaced() {
+        let data = "endpoints:
+  - name: known
+    address: gw-known
+    labels: {region: us-east-2, lat: '91', lng: '0'}
+  - name: unknown
+    address: gw-unknown
+    labels: {region: nowhere-9, lat: 'NaN', lng: '0'}
+  - name: partial
+    address: gw-partial
+    labels: {region: nowhere-9, lat: '1'}
+";
+        let (specs, errors) = parse_endpoints(data.as_bytes());
+        assert!(errors.is_empty(), "all fixture entries parse: {errors:?}");
+        let sites = build(&specs);
+        assert_eq!(sites.len(), 3, "all fixture sites are retained: {sites:?}");
+        assert_eq!(
+            (sites[0].lat, sites[0].lng, sites[0].location_source),
+            (Some(40.09), Some(-82.75), Some(LocationSource::RegionEstimate)),
+            "invalid explicit coordinates defer to the known region estimate"
+        );
+        assert_eq!(
+            (sites[1].lat, sites[1].lng, sites[1].location_source),
+            (None, None, None),
+            "invalid coordinates and unknown region stay unplaced"
+        );
+        assert_eq!(
+            (sites[2].lat, sites[2].lng),
+            (None, None),
+            "a partial pair is not a location"
+        );
     }
 
     #[test]

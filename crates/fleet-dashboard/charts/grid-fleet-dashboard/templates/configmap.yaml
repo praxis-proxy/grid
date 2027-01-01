@@ -9,7 +9,11 @@ data:
   config.yaml: |
     thresholds:
       {{- toYaml .Values.thresholds | nindent 6 }}
+    freshness:
+      sampleStaleAfterSeconds: {{ .Values.freshness.sampleStaleAfterSeconds }}
     hub:
       {{- toYaml .Values.hub | nindent 6 }}
     queries:
       {{- toYaml .Values.queries | nindent 6 }}
+    sampleTimes:
+{{ toYaml .Values.sampleTimes | indent 6 }}
