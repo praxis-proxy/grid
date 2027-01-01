@@ -731,6 +731,49 @@ mod tests {
     }
 
     #[test]
+    fn serving_reload_replaces_the_model_inventory_at_the_candidate_limit() {
+        let work = fresh_work("model-inventory");
+        let plain = Plain::start();
+        let mut serving = Mount::new(work.join("serving"));
+        let mut revision: serde_yaml::Value = serde_yaml::from_str(
+            "local_site: local\nwindow_secs: 60\nload_window_ms: 30000\npeers: []\ncandidates: []",
+        )
+        .expect("serving configuration");
+        let candidates = revision["candidates"].as_sequence_mut().expect("candidate list");
+        for index in 0..1_024 {
+            candidates.push(
+                serde_yaml::from_str(&format!(
+                    "kind: inference_model\nname: model-{index}\nsite: local\ncluster: pool-east"
+                ))
+                .expect("valid candidate"),
+            );
+        }
+        serving.write(&[(
+            "serving-config.json",
+            serde_yaml::to_string(&revision).expect("yaml").as_bytes(),
+        )]);
+        let (listen, admin) = (free_port(), free_port());
+        let praxis = routed_praxis(listen, admin, &plain.addr, "");
+        let gateway = Gateway::start_with_config(&work, &serving, listen, admin, &praxis);
+        gateway.eventually("the gateway listens", || {
+            TcpStream::connect(("127.0.0.1", listen)).is_ok()
+        });
+        let request = |model: &str| chat(listen, model, Some(model));
+        assert_eq!(request("model-0"), 200);
+        assert_eq!(request("model-1023"), 200);
+        assert_eq!(request("replacement"), 404);
+
+        revision["candidates"][0]["name"] = serde_yaml::Value::from("replacement");
+        gateway.serve(&mut serving, &revision);
+        assert_eq!(request("model-0"), 404, "the replaced model is withdrawn");
+        assert_eq!(request("replacement"), 200, "the replacement routes immediately");
+        assert_eq!(request("model-1023"), 200, "the retained model still routes");
+        assert_eq!(plain.requests.load(Ordering::SeqCst), 4);
+        drop(gateway);
+        std::fs::remove_dir_all(&work).expect("remove test mounts");
+    }
+
+    #[test]
     fn a_hop_declared_on_a_plaintext_cluster_never_reaches_it() {
         let work = fresh_work("plaintext-hop");
         let plain = Plain::start();

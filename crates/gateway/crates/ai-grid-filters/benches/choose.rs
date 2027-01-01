@@ -183,6 +183,49 @@ fn choose(bencher: Bencher<'_, '_>, sites: u32) {
     measure(bencher, sites, Shape::Measured);
 }
 
+/// A single measured match in a growing inventory on the same site and cluster.
+#[divan::bench(args = [1, 16, 128, 1_024])]
+#[expect(clippy::expect_used, reason = "bench setup")]
+fn model_inventory(bencher: Bencher<'_, '_>, models: u32) {
+    let single = snapshot(1, Shape::Measured);
+    let first = single.candidates.first().expect("one candidate");
+    let mut candidates = vec![first.clone()];
+    for index in 1..models {
+        let mut other = first.clone();
+        other.name = Arc::from(format!("other-{index}"));
+        other.stable_id = Arc::clone(&other.name);
+        candidates.push(other);
+    }
+
+    let mut inventory = RouteSnapshot::from_static(candidates, single.local_site);
+    inventory.scores.fill(0.0);
+    measure_fresh(bencher, inventory);
+}
+
+/// Publish a new inventory of the same size, including the work moved off the request path.
+#[divan::bench(args = [1, 16, 128, 1_024])]
+#[expect(clippy::expect_used, reason = "bench setup and reload must succeed")]
+fn reload_inventory(bencher: Bencher<'_, '_>, models: u32) {
+    let mut config = load_serving_config("testdata/serving-config.json").expect("serving fixture");
+    config.peers.clear();
+    config.candidates.truncate(1);
+    let first = config.candidates.first().expect("one candidate").clone();
+    for index in 1..models {
+        let mut other = first.clone();
+        other.name = format!("other-{index}");
+        config.candidates.push(other);
+    }
+    let mut changed = config.clone();
+    "replacement".clone_into(&mut changed.candidates.first_mut().expect("one candidate").name);
+    let runtime = spawn_grid_routing(&config, &DialConfig::default(), Binding::default()).expect("runtime");
+    let mut next = &changed;
+    bencher.bench_local(|| {
+        let outcome = runtime.reload(next).expect("valid inventory").expect("changed model");
+        next = if std::ptr::eq(next, &config) { &changed } else { &config };
+        outcome
+    });
+}
+
 /// The queue fallback when no site is queue-free.
 #[divan::bench(args = [2, 4, 16, 64])]
 fn backlogged(bencher: Bencher<'_, '_>, sites: u32) {

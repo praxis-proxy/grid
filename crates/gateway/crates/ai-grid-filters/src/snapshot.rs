@@ -6,6 +6,8 @@
 //! ([`RouteSnapshot::from_store`]) run off the request path, so the hot path
 //! snapshots resolved order once rather than reading raw signals per request.
 
+mod lookup;
+
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
@@ -43,7 +45,7 @@ const _: () = assert!(
     reason = "score observability metadata is not part of the request-path API"
 )]
 pub struct RouteSnapshot {
-    /// Candidates in priority order. `select_admitted` takes the front match.
+    /// Candidates in priority order, parallel to the scores and decision counters.
     pub candidates: Vec<RouteCandidate>,
 
     /// This gateway's own site identifier.
@@ -60,6 +62,9 @@ pub struct RouteSnapshot {
 
     /// Each candidate's site decision counters, parallel to `candidates`.
     pub decisions: Vec<SiteDecisions>,
+
+    /// Positions within this revision, finalized after any health demotions.
+    index: lookup::Index,
 
     /// Models answering 503 because every healthy site serving them is past full.
     pub shedding: BTreeSet<Arc<str>>,
@@ -94,6 +99,17 @@ impl RouteSnapshot {
     ///
     /// The order is whatever the caller supplies (config order). Used before
     /// any signals exist and as the cold-start fallback.
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    ///
+    /// use ai_grid_filters::RouteSnapshot;
+    ///
+    /// let withdrawn = RouteSnapshot::from_static(Vec::new(), Arc::from("east"));
+    /// assert!(withdrawn.candidates.is_empty());
+    /// assert!(withdrawn.scores.is_empty());
+    /// assert!(withdrawn.decisions.is_empty());
+    /// ```
     pub fn from_static(candidates: Vec<RouteCandidate>, local_site: Arc<str>) -> Self {
         let scores = vec![f64::INFINITY; candidates.len()];
         let score_unavailable = vec![None; candidates.len()];
@@ -107,6 +123,7 @@ impl RouteSnapshot {
             local_site,
             scores,
             score_unavailable,
+            index: lookup::Index::new(),
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
             admitted_pairs,
@@ -116,9 +133,72 @@ impl RouteSnapshot {
     /// Whether `model` is still shed after expiring candidates are removed at request time.
     pub(crate) fn is_shedding(&self, model: &str, now_ms: i64) -> bool {
         self.shedding.contains(model)
-            && self.candidates.iter().zip(&self.scores).any(|(candidate, score)| {
-                candidate.name.as_ref() == model && !candidate.expired_at(now_ms) && sheds_on(candidate, *score)
-            })
+            && self
+                .rows(CapabilityKind::InferenceModel, Some(model))
+                .any(|(position, candidate)| {
+                    !candidate.expired_at(now_ms)
+                        && self
+                            .scores
+                            .get(position)
+                            .is_some_and(|score| sheds_on(candidate, *score))
+                })
+    }
+
+    /// Whether no candidate of any kind remains live in this revision.
+    pub(crate) fn expired_at(&self, now_ms: i64) -> bool {
+        let Some(index) = self.index() else {
+            return self.candidates.iter().all(|candidate| candidate.expired_at(now_ms));
+        };
+        index
+            .last_live
+            .and_then(|position| self.candidates.get(position))
+            .is_none_or(|candidate| candidate.expired_at(now_ms))
+    }
+
+    /// The index belongs to the immutable shared revision that built it.
+    fn index(&self) -> Option<&lookup::CapabilityIndex> {
+        // A caller can reclaim the snapshot with Arc::try_unwrap, edit its public
+        // vectors and share it again. Never use the previous allocation's positions.
+        self.index.get().filter(|index| index.owner.strong_count() != 0)
+    }
+
+    /// Prepare the ordered index for this shared snapshot.
+    pub(crate) fn prepare_index(self: &Arc<Self>) {
+        self.index.get_or_init(|| lookup::CapabilityIndex::new(self));
+    }
+
+    /// Publish the final order with its index ready before the first request.
+    pub(crate) fn shared(self) -> Arc<Self> {
+        let shared = Arc::new(self);
+        shared.prepare_index();
+        shared
+    }
+
+    /// Snapshot positions and candidates for `kind`, restricted to `name` when supplied.
+    /// Keep the published order and leave admission and expiry to each caller.
+    pub(crate) fn rows<'snap, 'request>(
+        &'snap self,
+        kind: CapabilityKind,
+        name: Option<&'request str>,
+    ) -> impl Iterator<Item = (usize, &'snap RouteCandidate)> + Clone + 'request
+    where
+        'snap: 'request,
+    {
+        let indexed = self.index().zip(name);
+        let first = match indexed {
+            Some((index, key)) => index.heads(kind).get(key).copied(),
+            None => (!self.candidates.is_empty()).then_some(0),
+        };
+        std::iter::successors(first, move |&position| match indexed {
+            Some((index, _)) => index.next.get(position).copied().flatten(),
+            None => position.checked_add(1).filter(|&next| next < self.candidates.len()),
+        })
+        .filter_map(move |position| {
+            let candidate = self.candidates.get(position)?;
+            let matches = indexed.is_some()
+                || (candidate.kind == kind && name.is_none_or(|name| candidate.name.as_ref() == name));
+            matches.then_some((position, candidate))
+        })
     }
 
     /// Order candidates least-loaded-first from the live store, then wrap them.
@@ -584,6 +664,7 @@ impl RouteSnapshot {
             scores,
             score_unavailable,
             local_site,
+            index: lookup::Index::new(),
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
             admitted_pairs,
@@ -1571,6 +1652,78 @@ mod tests {
             stable_id: None,
             weight: None,
         }
+    }
+
+    #[test]
+    fn indexed_rows_follow_each_kind_and_name_in_snapshot_order() {
+        let mut tool = cand("same", "local", "tool");
+        tool.kind = CapabilityKind::McpTool;
+        let candidates = validate_candidates(vec![
+            cand("same", "local", "east"),
+            cand("other", "local", "west"),
+            tool,
+            cand("same", "local", "south"),
+            cand("same", "local", "north"),
+        ])
+        .unwrap();
+        let mut snapshot = RouteSnapshot::from_static(candidates, Arc::from("local"));
+        snapshot.candidates[1].name = Arc::from("renamed");
+        let shared = snapshot.shared();
+
+        assert!(shared.index().is_some(), "a published revision is ready before serving");
+        for kind in [CapabilityKind::InferenceModel, CapabilityKind::McpTool] {
+            for name in [None, Some("same"), Some("renamed"), Some("other"), Some("missing")] {
+                let expected: Vec<_> = shared
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.kind == kind && name.is_none_or(|value| row.name.as_ref() == value))
+                    .map(|(position, _)| position)
+                    .collect();
+                let actual: Vec<_> = shared.rows(kind, name).map(|(position, _)| position).collect();
+                assert_eq!(actual, expected, "{kind:?} {name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reclaiming_and_republishing_a_snapshot_cannot_reuse_old_positions() {
+        let candidates = validate_candidates(vec![cand("old", "local", "a"), cand("other", "local", "b")]).unwrap();
+        let shared = RouteSnapshot::from_static(candidates, Arc::from("local")).shared();
+        let kind = CapabilityKind::InferenceModel;
+        assert_eq!(shared.rows(kind, Some("old")).count(), 1);
+        let mut reclaimed = Arc::try_unwrap(shared).unwrap();
+        reclaimed.candidates[0].name = Arc::from("new");
+        reclaimed.candidates[0].expires_at_ms = Some(1);
+        reclaimed.candidates[1].expires_at_ms = Some(1);
+        let replaced = Arc::new(reclaimed);
+        replaced.prepare_index();
+
+        assert_eq!(replaced.rows(kind, Some("old")).count(), 0);
+        assert_eq!(replaced.rows(kind, Some("new")).next().unwrap().0, 0);
+        assert!(replaced.expired_at(1_000));
+    }
+
+    #[test]
+    fn snapshot_expiry_tracks_the_last_live_row_across_kinds() {
+        let mut tool = cand("same", "local", "tool");
+        tool.kind = CapabilityKind::McpTool;
+        let mut candidates =
+            validate_candidates(vec![cand("same", "local", "east"), tool, cand("same", "local", "west")]).unwrap();
+        candidates[0].expires_at_ms = Some(50_000);
+        candidates[1].expires_at_ms = Some(80_000);
+        candidates[2].expires_at_ms = Some(60_000);
+        let expiring = RouteSnapshot::from_static(candidates.clone(), Arc::from("local")).shared();
+        assert!(!expiring.expired_at(49_999));
+        assert!(expiring.expired_at(50_000));
+
+        candidates[0].expires_at_ms = None;
+        let permanent = RouteSnapshot::from_static(candidates, Arc::from("local")).shared();
+        assert!(!permanent.expired_at(i64::MAX));
+        let empty = RouteSnapshot::from_static(Vec::new(), Arc::from("local")).shared();
+        assert!(empty.expired_at(0));
+        assert_eq!(empty.rows(CapabilityKind::InferenceModel, None).count(), 0);
+        assert_eq!(empty.rows(CapabilityKind::InferenceModel, Some("same")).count(), 0);
     }
 
     #[test]

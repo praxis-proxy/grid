@@ -350,7 +350,7 @@ impl Control {
                     .with_local_site(&config.local_site)
                     .with_revision_guard(i64::try_from(config.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX)),
             ),
-            snapshot: Arc::new(ArcSwap::from_pointee(cold_start)),
+            snapshot: Arc::new(ArcSwap::new(cold_start.shared())),
             topology: Arc::new(ArcSwap::from_pointee(topology)),
             swap: Arc::new(Mutex::new(gauged)),
             window_secs: config.window_secs,
@@ -501,16 +501,16 @@ impl Control {
         // Order under the lock, so a concurrent refresh never publishes an older down set or load.
         let mut gauged = self.swap.lock().unwrap_or_else(PoisonError::into_inner);
         let current = self.snapshot.load_full();
-        let ordered = Arc::new(topology.order(
+        let ordered = topology.order(
             &self.store,
             self.store.timeline_ms(),
             &self.health,
             &current.shedding,
             &mut gauged,
             &self.tuning.availability(),
-        ));
+        );
         self.topology.store(topology);
-        self.snapshot.store(ordered);
+        self.snapshot.store(ordered.shared());
         drop(gauged);
     }
 
@@ -817,7 +817,7 @@ where
             &mut gauged,
             &tuning.availability(),
         );
-        snapshot.store(Arc::new(ordered));
+        snapshot.store(ordered.shared());
         drop(gauged);
     })
 }
