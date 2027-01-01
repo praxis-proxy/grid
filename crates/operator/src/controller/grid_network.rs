@@ -1064,6 +1064,11 @@ fn ready_condition_patch<'provider>(
     verdict: &readiness::Verdict,
 ) -> Option<(&'provider str, Value)> {
     let name = provider.metadata.name.as_deref()?;
+    let version = provider
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
     let now = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .ok()?;
@@ -1073,7 +1078,7 @@ fn ready_condition_patch<'provider>(
         serde_json::json!({
             "apiVersion": "grid.praxis.fast/v1alpha1",
             "kind": "InferenceProvider",
-            "metadata": { "name": name },
+            "metadata": { "name": name, "resourceVersion": version },
             "status": { "conditions": conditions }
         }),
     ))
@@ -8387,6 +8392,19 @@ mod tests {
     }
 
     #[test]
+    fn readiness_never_applies_an_unversioned_snapshot() {
+        let mut provider = make_inference_provider("demo", "net");
+        let verdict = readiness::Verdict {
+            reason: readiness::Reason::Ready,
+            message: String::new(),
+        };
+        for version in [None, Some(String::new())] {
+            provider.metadata.resource_version = version;
+            assert!(ready_condition_patch(&provider, &verdict).is_none());
+        }
+    }
+
+    #[test]
     #[expect(
         clippy::expect_used,
         clippy::indexing_slicing,
@@ -8409,9 +8427,10 @@ mod tests {
             "type": "MetricsReachable", "status": "True", "reason": "MetricsReachable", "message": "",
             "lastTransitionTime": "2026-10-03T00:00:00Z", "observedGeneration": 1
         });
-        let current = provider_with_status(&serde_json::json!({
+        let mut current = provider_with_status(&serde_json::json!({
             "conditions": [ready_condition_json("False", "NoEndpointsReady"), metrics, live, reachable]
         }));
+        current.metadata.resource_version = Some("23".to_owned());
         assert!(
             ready_condition_patch(&current, &down).is_none(),
             "the conditions already say so, so there is nothing to write"
@@ -8421,6 +8440,7 @@ mod tests {
             message: "1 ready endpoints".to_owned(),
         };
         let (_, patch) = ready_condition_patch(&current, &up).expect("a transition is written");
+        assert_eq!(patch["metadata"]["resourceVersion"], "23");
         assert_eq!(patch["status"]["conditions"][0]["status"], "True");
         assert_eq!(
             patch["status"]["conditions"][1]["type"], "MetricsAvailable",
@@ -9274,6 +9294,7 @@ mod tests {
             .as_bytes()
             .to_vec();
         let mut provider = make_inference_provider("provider-a", "net");
+        provider.metadata.resource_version = Some("7".to_owned());
         provider.spec.endpoint =
             crate::resources::test_doubles::start_delayed_http_server(response, Duration::from_millis(25)).await;
         provider.spec.metrics_config = Some(crate::crd::inference_provider::MetricsConfig {

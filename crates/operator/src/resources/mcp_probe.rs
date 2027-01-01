@@ -644,13 +644,30 @@ async fn run_probe_session(
         Ok(Ok(running)) => running,
     };
 
-    match tokio::time::timeout(timeout, Box::pin(running.list_tools(None))).await {
-        Err(_elapsed) => McpProbeOutcome::Unreachable,
-        Ok(Err(service_err)) => classify_list_tools_failure(observed_status_from_service_error(&service_err)),
-        Ok(Ok(page)) => {
-            McpProbeOutcome::Success(bound_and_normalize_discovered_tools(discovered_tool_names(&page.tools)))
-        },
-    }
+    let list = async {
+        let mut request = None;
+        let mut names = Vec::new();
+        let mut cursors = std::collections::BTreeSet::new();
+        for _page in 0..MAX_DISCOVERED_TOOLS {
+            let page = match running.list_tools(request).await {
+                Ok(page) => page,
+                Err(error) => return classify_list_tools_failure(observed_status_from_service_error(&error)),
+            };
+            names.extend(discovered_tool_names(&page.tools));
+            names = bound_and_normalize_discovered_tools(names);
+            let Some(cursor) = page.next_cursor else {
+                return McpProbeOutcome::Success(names);
+            };
+            if !cursors.insert(cursor.clone()) {
+                return McpProbeOutcome::InvalidResponse;
+            }
+            request = Some(rmcp::model::PaginatedRequestParams::default().with_cursor(Some(cursor)));
+        }
+        McpProbeOutcome::InvalidResponse
+    };
+    tokio::time::timeout(timeout, Box::pin(list))
+        .await
+        .unwrap_or(McpProbeOutcome::Unreachable)
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,6 +1739,7 @@ mod integration_tests {
     #[derive(Clone)]
     struct FixedToolsServer {
         tools: Vec<String>,
+        repeat_cursor: bool,
         required_bearer: Option<String>,
     }
 
@@ -1732,7 +1750,7 @@ mod integration_tests {
 
         async fn list_tools(
             &self,
-            _request: Option<PaginatedRequestParams>,
+            request: Option<PaginatedRequestParams>,
             context: RequestContext<rmcp::RoleServer>,
         ) -> Result<ListToolsResult, rmcp::ErrorData> {
             if let Some(expected) = &self.required_bearer {
@@ -1748,16 +1766,25 @@ mod integration_tests {
                     return Err(rmcp::ErrorData::invalid_request("missing or wrong bearer token", None));
                 }
             }
+            let cursor = request.and_then(|params| params.cursor);
+            let first = cursor.is_none() && self.tools.len() > 1;
+            let offset = usize::from(cursor.is_some());
             let tools = self
                 .tools
                 .iter()
+                .skip(offset)
+                .take(if first { 1 } else { self.tools.len() })
                 .map(|name| {
                     let mut tool = Tool::default();
                     tool.name = name.clone().into();
                     tool
                 })
                 .collect();
-            Ok(ListToolsResult::with_all_items(tools))
+            let mut result = ListToolsResult::with_all_items(tools);
+            if first || self.repeat_cursor {
+                result.next_cursor = Some("second".to_owned());
+            }
+            Ok(result)
         }
     }
 
@@ -1769,7 +1796,13 @@ mod integration_tests {
     /// function returns, mirroring the fire-and-forget test-server pattern
     /// already used by `metrics_scraper`/`tls_probe` in this crate.
     async fn spawn_mcp_server(tools: &[&str], required_bearer: Option<&str>) -> String {
+        serve_tools(tools, required_bearer, false).await
+    }
+
+    /// Serve two pages, optionally returning a cyclic continuation.
+    async fn serve_tools(tools: &[&str], required_bearer: Option<&str>, repeat_cursor: bool) -> String {
         let handler = FixedToolsServer {
+            repeat_cursor,
             tools: tools.iter().map(|t| (*t).to_owned()).collect(),
             required_bearer: required_bearer.map(str::to_owned),
         };
@@ -1803,8 +1836,28 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn probe_against_real_server_discovers_tools_sorted() {
-        let endpoint = spawn_mcp_server(&["read_file", "list_directory"], None).await;
+    async fn repeated_cursor_never_publishes_a_partial_catalog() {
+        let endpoint = serve_tools(&["read_file", "list_directory"], None, true).await;
+        let kube_client = unused_kube_client();
+
+        let outcome = probe_via_pipeline_for_tests(
+            &kube_client,
+            ProbeRequest {
+                endpoint: &endpoint,
+                timeout: std::time::Duration::from_secs(5),
+                tls_config: None,
+                provider_identity: "it-discovers-tools",
+                auth_token: None,
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, McpProbeOutcome::InvalidResponse);
+    }
+
+    #[tokio::test]
+    async fn probe_against_real_server_discovers_tools_sorted_across_pages() {
+        let endpoint = spawn_mcp_server(&["read_file", "list_directory", "read_file"], None).await;
         let kube_client = unused_kube_client();
 
         let outcome = probe_via_pipeline_for_tests(

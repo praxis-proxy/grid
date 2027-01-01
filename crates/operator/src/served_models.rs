@@ -493,7 +493,7 @@ pub(crate) async fn discover(
         })
         .collect::<Vec<_>>();
     store.refresh(polled, config.ttl);
-    publish_discovery_status(&api, &providers, store, &status_updates, config.interval).await;
+    publish_discovery_status(&api, &providers, store, &status_updates, config).await;
     Ok(())
 }
 
@@ -506,9 +506,9 @@ async fn publish_discovery_status(
     providers: &[InferenceProvider],
     store: &ServedModelStore,
     polled: &[ProviderPollStatus],
-    interval: Duration,
+    config: &DiscoveryConfig,
 ) {
-    for provider in providers {
+    let batch = stream::iter(providers).for_each_concurrent(config.concurrency.max(1), |provider| async move {
         let name = provider.metadata.name.as_deref();
         let failure_reason = name.and_then(|name| {
             polled
@@ -519,18 +519,23 @@ async fn publish_discovery_status(
         let inventory = store.fresh_inventory(provider);
         if let Some(desired) = DiscoveryStatusPatch::for_provider(provider, inventory, failure_reason) {
             let current = provider.status.as_ref();
-            if desired.should_apply_patch(current, interval) {
-                match patch_discovery_status(api, provider, &desired).await {
-                    Ok(()) => {},
-                    Err(error) if error.is_conflict() => {
+            if desired.should_apply_patch(current, config.interval) {
+                match tokio::time::timeout(config.timeout, patch_discovery_status(api, provider, &desired)).await {
+                    Err(_elapsed) => tracing::warn!(provider = %desired.name, "model discovery status patch timed out"),
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) if error.is_conflict() => {
                         tracing::debug!(provider = %desired.name, "model discovery status changed before patch");
                     },
-                    Err(error) => {
+                    Ok(Err(error)) => {
                         tracing::warn!(provider = %desired.name, %error, "failed to patch model discovery status");
                     },
                 }
             }
         }
+    });
+    let budget = config.interval.min(config.ttl) / 2;
+    if tokio::time::timeout(budget, batch).await.is_err() {
+        tracing::warn!("model discovery status batch timed out, remaining updates will retry next round");
     }
 }
 
@@ -1531,6 +1536,45 @@ mod tests {
             serde_json::json!({}),
             "omitted fields are removed by the apply"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_status_writes_cannot_block_the_next_inventory_refresh() -> Result<(), tokio::time::error::Elapsed>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&hits);
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            assert_eq!(request.method(), http::Method::PATCH);
+            observed.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<http::Response<kube::client::Body>, std::convert::Infallible>>()
+        });
+        let api = Api::all(Client::new(service, "default"));
+        let providers = ["p", "other"].map(|name| {
+            let mut p = discovery_provider(name, &serde_json::json!({}));
+            p.metadata.resource_version = Some("7".to_owned());
+            p
+        });
+        let store = ServedModelStore::new();
+        store.refresh(round(&[("p", Some(&["alpha"])), ("other", Some(&["beta"]))]), TTL);
+        assert!(
+            store
+                .fresh_inventory(providers.last().unwrap_or_else(|| std::process::abort()))
+                .is_some()
+        );
+        let config = DiscoveryConfig {
+            interval: Duration::from_millis(200),
+            ..DiscoveryConfig::default()
+        };
+        let job = publish_discovery_status(&api, &providers, &store, &[], &config);
+        tokio::time::timeout(Duration::from_secs(2), job).await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            providers
+                .iter()
+                .all(|provider| store.fresh_inventory(provider).is_some())
+        );
+        Ok(())
     }
 
     #[tokio::test]
