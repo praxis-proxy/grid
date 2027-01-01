@@ -10,6 +10,9 @@ Kubernetes, the operator, or an EPP metrics endpoint on the request path.
 
 ## Responsibility Boundary
 
+For exact EPP release metrics, labels and validation scope, see the
+[EPP metric compatibility matrix](../operations/epp-compatibility.md).
+
 AGN and llm-d make different decisions:
 
 ```text

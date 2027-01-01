@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 clap = { workspace = true }
+grid-signals = { path = "../signals" }
 certs = { path = "../certs" }
 hex = { workspace = true }
 pem = "4.0.0"

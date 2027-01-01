@@ -2,6 +2,14 @@
 
 Internal test topology for the AGN llm-d pool-metrics E2E scenario.
 
+See the [EPP metric compatibility matrix][epp-compatibility]
+for the pinned v0.9.0, v0.10.0 and v0.11.0 metric contracts, pool-label
+selection, fairness-ID controls, and the limits of the registry-based tests.
+The deployed topology defaults to v0.11.0; the matrix does not claim a full
+Kind qualification of every release.
+
+[epp-compatibility]: ../../../../docs/operations/epp-compatibility.md
+
 ## xtask command
 
 ```console

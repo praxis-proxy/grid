@@ -352,6 +352,55 @@ fn apply_if_match(target: &mut Option<f64>, configured: Option<&String>, metric_
 mod tests {
     use super::*;
 
+    #[test]
+    fn pinned_epp_releases_supply_pool_scoped_normalized_scoring_signals() -> Result<(), Box<dyn std::error::Error>> {
+        for (version, text) in [
+            ("v0.9.0", include_str!("../../../tests/fixtures/epp/v0.9.0.prom")),
+            ("v0.10.0", include_str!("../../../tests/fixtures/epp/v0.10.0.prom")),
+            ("v0.11.0", include_str!("../../../tests/fixtures/epp/v0.11.0.prom")),
+        ] {
+            for (pool, queue, kv, ready) in [("pool-a", 0.5, 0.25, 2.0), ("pool-b", 1.0, 0.75, 4.0)] {
+                let names = MetricNames {
+                    healthy: Some("llm_d_epp_ready_endpoints".to_owned()),
+                    kv_cache_utilization: Some("llm_d_epp_average_kv_cache_utilization".to_owned()),
+                    pool_name: Some(pool.to_owned()),
+                    queue_capacity: Some(4.0),
+                    queue_depth: Some("llm_d_epp_average_queue_size".to_owned()),
+                    ..MetricNames::default()
+                };
+                let parsed = parse_prometheus_text(text, &names)?;
+                assert_eq!(
+                    parsed.queue_depth,
+                    Some(queue),
+                    "{version}/{pool}: normalize raw queue count"
+                );
+                assert_eq!(
+                    parsed.kv_cache_utilization,
+                    Some(kv),
+                    "{version}/{pool}: KV is a fraction"
+                );
+                assert_eq!(
+                    parsed.healthy,
+                    Some(ready),
+                    "{version}/{pool}: select the correct ready count"
+                );
+                assert!(
+                    parsed.into_backend_metrics().healthy,
+                    "{version}/{pool}: positive ready count"
+                );
+                let absent = MetricNames {
+                    pool_name: Some("missing-pool".to_owned()),
+                    ..names
+                };
+                assert!(
+                    parse_prometheus_text(text, &absent).is_err(),
+                    "{version}: unrelated pools cannot satisfy a scrape"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn names_for_all_signals() -> MetricNames {
         MetricNames {
             error_rate: Some("test_error_rate".to_owned()),
