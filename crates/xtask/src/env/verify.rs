@@ -211,7 +211,7 @@ fn backend_endpoint(def: &ClusterDef, model: &str) -> BackendEndpoint {
 fn backend_ready(name: &str, def: &ClusterDef, model: &str) -> bool {
     match def.backend {
         ProviderBackend::InferenceSim => kind::is_model_deployment_ready(name, model),
-        ProviderBackend::MockOpenai => kind::is_provider_backend_ready(name, def),
+        ProviderBackend::MockOpenai => kind::is_deployment_ready(name, kind::MOCK_OPENAI_SVC),
     }
 }
 

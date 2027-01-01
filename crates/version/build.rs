@@ -50,7 +50,7 @@ fn tree_state() -> String {
     // Empty output is a clean tree only when the command succeeded. Reading a
     // failed `git status` as clean would label an unknown tree as clean, which
     // is the one answer that cannot be checked later.
-    match run_checked("git", &["status", "--porcelain"]) {
+    match run_checked("git", &["--no-optional-locks", "status", "--porcelain"]) {
         Some(status) if status.is_empty() => "clean".to_owned(),
         Some(_) => "dirty".to_owned(),
         None => "unknown".to_owned(),
@@ -100,24 +100,30 @@ fn main() {
     rerun_on_git_change();
 }
 
-/// Rebuild when the commit or the tree changes, resolved through git so a worktree
-/// (where `.git` is a file) and a branch commit (which moves a ref, not HEAD) both count.
-///
-/// Without git, name this script instead: a missing path reads as always stale and
-/// would rebuild every dependent binary on every build.
+/// Git metadata tracks commits, but no fixed set of existing paths can signal
+/// a new untracked file. Direct Cargo builds in a checkout must sample Git on
+/// every invocation. Make and image builds supply the state explicitly.
 fn rerun_on_git_change() {
-    let mut paths = vec!["HEAD".to_owned(), "index".to_owned(), "packed-refs".to_owned()];
-    if let Some(head_ref) = run("git", &["rev-parse", "--symbolic-full-name", "HEAD"]) {
-        paths.push(head_ref);
+    println!("cargo:rerun-if-changed=build.rs");
+    if run("git", &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        return;
     }
-    let mut any = false;
-    for path in &paths {
-        if let Some(resolved_path) = run("git", &["rev-parse", "--git-path", path]) {
-            println!("cargo:rerun-if-changed={resolved_path}");
-            any = true;
+    if std::env::var("GRID_GIT_TREE_STATE")
+        .ok()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        if let Ok(output) = std::env::var("OUT_DIR") {
+            // An intentionally absent output requests a fresh status check without
+            // recursively watching target, ignored files or the entire checkout.
+            println!("cargo:rerun-if-changed={output}/check-local-git-status");
         }
+        return;
     }
-    if !any {
-        println!("cargo:rerun-if-changed=build.rs");
+    for path in ["HEAD", "packed-refs", "refs/heads", "refs/tags"] {
+        if let Some(resolved) = run("git", &["rev-parse", "--git-path", path])
+            && std::path::Path::new(&resolved).exists()
+        {
+            println!("cargo:rerun-if-changed={resolved}");
+        }
     }
 }

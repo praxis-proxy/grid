@@ -1496,7 +1496,7 @@ fn env_status(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     all_ok = report_cluster_status(&cfg, all_ok);
     all_ok = report_provider_status(all_ok);
-    all_ok = report_cert_status(all_ok);
+    all_ok = report_cert_status(&cfg, all_ok);
 
     let summary = if all_ok {
         "all components healthy"
@@ -1511,17 +1511,18 @@ fn env_status(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn report_cluster_status(cfg: &EnvConfig, mut all_ok: bool) -> bool {
     eprintln!("clusters:");
     for name in &cfg.clusters.names {
-        let ok = kind::is_cluster_running(name);
+        let ok = kind::is_cluster_running(name).unwrap_or_else(|error| {
+            eprintln!("  grid-{name}: {error}");
+            false
+        });
         all_ok = all_ok && ok;
         eprintln!("  grid-{name}: {}", status_label(ok));
-        if ok
-            && let Some(def) = cfg.clusters.definitions.get(name)
-            && def.role.is_provider()
-        {
-            let deploy_ok = kind::is_provider_backend_ready(name, def);
-            all_ok = all_ok && deploy_ok;
-            let deploy = kind::provider_backend_deployment_name(def);
-            eprintln!("    {deploy}: {}", status_label(deploy_ok));
+        if ok && let Some(def) = cfg.clusters.definitions.get(name) {
+            for deploy in kind::backend_deployments(def) {
+                let ready = kind::is_deployment_ready(name, &deploy);
+                all_ok = all_ok && ready;
+                eprintln!("    {deploy}: {}", status_label(ready));
+            }
         }
     }
     all_ok
@@ -1539,9 +1540,9 @@ fn report_provider_status(mut all_ok: bool) -> bool {
 }
 
 /// Report certificate status.
-fn report_cert_status(mut all_ok: bool) -> bool {
+fn report_cert_status(cfg: &EnvConfig, mut all_ok: bool) -> bool {
     eprintln!("certificates:");
-    let ok = certs::certs_exist();
+    let ok = certs::certs_exist(&cfg.clusters.names);
     all_ok = all_ok && ok;
     eprintln!("  CA + site certs: {}", status_label(ok));
     all_ok
@@ -8052,6 +8053,76 @@ mod llmd_compat_routing_tests {
             resolve_consumer_site(&cfg).is_err(),
             "must error when no consumer cluster exists"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod local_environment_tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
+
+    use super::*;
+
+    #[test]
+    fn environment_status_and_teardown_use_isolated_tools() -> Result<(), Box<dyn std::error::Error>> {
+        if let Ok(action) = std::env::var("GRID_STUB_ENV_TEST") {
+            let here = std::env::current_dir()?;
+            assert_eq!(std::env::var_os("PATH"), Some(here.join("fakes").into_os_string()));
+            let path = Path::new("test.toml");
+            match action.as_str() {
+                "status" => env_status(path)?,
+                "down" => assert!(env_down(path).is_err_and(|error| error.to_string().contains("kind get clusters"))),
+                "empty" => env_down(path)?,
+                _ => return Err("unknown test action".into()),
+            }
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let commands = root.join("fakes");
+        fs::create_dir(&commands)?;
+        for (name, body) in [
+            (
+                "kind",
+                r#"case "$GRID_STUB_ENV_TEST" in status) printf 'grid-cluster-a\ngrid-cluster-b\ngrid-cluster-c\n';; empty) exit 0;; *) exit 1;; esac"#,
+            ),
+            (
+                "kubectl",
+                r#"echo "$*" >> lookups; case "$*" in *mistral*) echo 0;; *) echo 1;; esac"#,
+            ),
+            ("docker", "echo running"),
+        ] {
+            let tool = commands.join(name);
+            fs::write(&tool, format!("#!/bin/sh\n{body}\n"))?;
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o700))?;
+        }
+        let certs = root.join("tests/env/certs");
+        fs::create_dir_all(&certs)?;
+        fs::write(certs.join("ca.pem"), "placeholder")?;
+        fs::write(certs.join("ca-key.pem"), "placeholder")?;
+        fs::copy(
+            crate::workspace_root().join("tests/env/config.toml"),
+            root.join("test.toml"),
+        )?;
+        for action in ["status", "down", "empty"] {
+            let child = Command::new(std::env::current_exe()?)
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", &commands)
+                .env("GRID_STUB_ENV_TEST", action)
+                .args(["--nocapture", "environment_status_and_teardown_use_isolated_tools"])
+                .output()?;
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{stderr}");
+            if action == "status" {
+                assert!(stderr.contains("some components not ready"), "{stderr}");
+                assert!(stderr.contains("inference-sim-mistral-7b: not ready"));
+                assert!(stderr.contains("CA + site certs: not ready"));
+                assert!(fs::read_to_string(root.join("lookups"))?.contains("mistral"));
+            }
+            assert_eq!(certs.exists(), action != "empty");
+        }
+        Ok(())
     }
 }
 

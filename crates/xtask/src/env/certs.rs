@@ -183,9 +183,12 @@ pub(crate) fn cleanup() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Check whether the certificates directory exists and has a CA cert.
-pub(crate) fn certs_exist() -> bool {
-    Path::new(CERTS_DIR).join("ca.pem").exists()
+/// Check for the CA and every configured site's certificate and key.
+pub(crate) fn certs_exist(names: &[String]) -> bool {
+    let dir = Path::new(CERTS_DIR);
+    dir.join("ca.pem").is_file()
+        && dir.join("ca-key.pem").is_file()
+        && names.iter().all(|name| identity_exists(dir, name))
 }
 
 /// Compute the DER-based SHA-256 fingerprint of a PEM certificate file.
