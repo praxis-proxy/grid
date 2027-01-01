@@ -513,6 +513,15 @@ fn has_aging_members(tracked: &HashMap<String, TrackedMember>) -> bool {
     tracked.values().any(|t| t.status_changed_at.is_some())
 }
 
+/// Ordered updates to the local provider snapshot. A withdrawal must
+/// follow every broadcast already accepted from a reconcile.
+enum StatePublication {
+    /// Replace or refresh retained state.
+    Update(Box<swim::StateBroadcast>),
+    /// Remove a grid and acknowledge publication of its empty snapshot.
+    Withdraw(WithdrawalRequest),
+}
+
 /// A controller request to withdraw one `GridNetwork` scope.
 struct WithdrawalRequest {
     /// Persisted `GridNetwork` ID used as the retained-state scope.
@@ -538,11 +547,11 @@ pub(crate) type PeerPins = BTreeMap<String, Vec<Vec<u8>>>;
 #[cfg(test)]
 pub(crate) struct DetachedRuntime {
     /// State broadcasts the handle published.
-    pub(crate) broadcasts: mpsc::Receiver<swim::StateBroadcast>,
+    broadcasts: mpsc::Receiver<StatePublication>,
     /// Trust updates the handle sent, held so sends succeed.
     trust_updates: mpsc::UnboundedReceiver<GridTrustUpdate>,
-    /// Withdrawals the handle queued, acknowledged on demand.
-    withdrawals: mpsc::Receiver<WithdrawalRequest>,
+    /// Seed replacements received from the controller.
+    pub(crate) seeds: mpsc::Receiver<Vec<SocketAddr>>,
 }
 
 #[cfg(test)]
@@ -571,9 +580,19 @@ impl DetachedRuntime {
         sent
     }
 
+    /// Take an immediately available provider update in submission order.
+    pub(crate) fn next_broadcast(&mut self) -> Option<swim::StateBroadcast> {
+        match self.broadcasts.try_recv().ok()? {
+            StatePublication::Update(broadcast) => Some(*broadcast),
+            StatePublication::Withdraw(_) => None,
+        }
+    }
+
     /// Acknowledge the next queued withdrawal as published, returning its grid ID.
     pub(crate) async fn publish_withdrawal(&mut self) -> Option<String> {
-        let request = self.withdrawals.recv().await?;
+        let StatePublication::Withdraw(request) = self.broadcasts.recv().await? else {
+            return None;
+        };
         request.published.send(()).ok()?;
         Some(request.grid_id)
     }
@@ -629,7 +648,7 @@ struct RuntimeChannels {
     /// When a `StateBroadcast` is received here the runtime calls
     /// `SwimNode::publish_state_broadcast` and immediately gossips so that
     /// peers receive the broadcast on the next outbound message.
-    broadcast_rx: mpsc::Receiver<swim::StateBroadcast>,
+    broadcast_rx: mpsc::Receiver<StatePublication>,
 
     /// Replaces the signed-gossip trust configuration for one grid.
     trust_update_rx: mpsc::UnboundedReceiver<GridTrustUpdate>,
@@ -645,12 +664,6 @@ struct RuntimeChannels {
 
     /// Asks the loop to leave the cluster and stop.
     leave_rx: mpsc::Receiver<()>,
-
-    /// Asks the loop to withdraw anti-entropy for a deleted `GridNetwork` scope.
-    ///
-    /// Each request carries the persisted grid ID and waits for local
-    /// publication of the authoritative-empty snapshot.
-    withdraw_rx: mpsc::Receiver<WithdrawalRequest>,
 }
 
 /// Period between bounded anti-entropy publications of local provider state.
@@ -1047,16 +1060,13 @@ pub struct SwimHandle {
     model_inventories_rx: watch::Receiver<Vec<swim::ModelInventory>>,
 
     /// Channel for sending CRDT state broadcasts to the runtime loop.
-    broadcast_tx: mpsc::Sender<swim::StateBroadcast>,
+    broadcast_tx: mpsc::Sender<StatePublication>,
 
     /// Channel for replacing one grid's signed-gossip trust configuration.
     trust_update_tx: mpsc::UnboundedSender<GridTrustUpdate>,
 
     /// Channel for signed model inventory frame broadcasts.
     inventory_broadcast_tx: mpsc::Sender<swim::ModelInventoryBroadcast>,
-
-    /// Channel for withdrawing anti-entropy state for a deleted `GridNetwork` scope.
-    withdraw_tx: mpsc::Sender<WithdrawalRequest>,
 
     /// Channel for queuing seed addresses to announce at runtime.
     seed_tx: mpsc::Sender<Vec<SocketAddr>>,
@@ -1084,7 +1094,7 @@ impl SwimHandle {
     pub(crate) fn detached(site_name: &str) -> (Self, DetachedRuntime) {
         let (broadcast_tx, broadcasts) = mpsc::channel(8);
         let (trust_update_tx, trust_updates) = mpsc::unbounded_channel();
-        let (withdraw_tx, withdrawals) = mpsc::channel(1);
+        let (seed_tx, seeds) = mpsc::channel(1);
         let handle = Self {
             publisher_reservation: (1, 2),
             site_name: site_name.to_owned(),
@@ -1096,8 +1106,7 @@ impl SwimHandle {
             broadcast_tx,
             trust_update_tx,
             inventory_broadcast_tx: mpsc::channel(1).0,
-            withdraw_tx,
-            seed_tx: mpsc::channel(1).0,
+            seed_tx,
             key_tx: watch::channel(KeyState::Plain).0,
             gateway_tx: watch::channel(None).0,
             runtime_tx: watch::channel(true).0,
@@ -1108,7 +1117,7 @@ impl SwimHandle {
             DetachedRuntime {
                 broadcasts,
                 trust_updates,
-                withdrawals,
+                seeds,
             },
         )
     }
@@ -1198,6 +1207,11 @@ impl SwimHandle {
         if seeds.is_empty() {
             return Ok(());
         }
+        self.replace_seeds(seeds)
+    }
+
+    /// Replace the runtime retry set, including an explicit removal of all seeds.
+    pub(crate) fn replace_seeds(&self, seeds: Vec<SocketAddr>) -> Result<(), SeedAnnounceError> {
         self.seed_tx.try_send(seeds).map_err(|e| match e {
             TrySendError::Full(_) => SeedAnnounceError::ChannelFull,
             TrySendError::Closed(_) => SeedAnnounceError::ChannelClosed,
@@ -1305,10 +1319,12 @@ impl SwimHandle {
     /// currently full, or [`BroadcastError::ChannelClosed`] if the runtime task
     /// has exited.
     pub fn publish_state_broadcast(&self, broadcast: swim::StateBroadcast) -> Result<(), BroadcastError> {
-        self.broadcast_tx.try_send(broadcast).map_err(|e| match e {
-            TrySendError::Full(_) => BroadcastError::ChannelFull,
-            TrySendError::Closed(_) => BroadcastError::ChannelClosed,
-        })
+        self.broadcast_tx
+            .try_send(StatePublication::Update(Box::new(broadcast)))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => BroadcastError::ChannelFull,
+                TrySendError::Closed(_) => BroadcastError::ChannelClosed,
+            })
     }
 
     /// Replace the signer, peer pins, and locally authorized provider-network name for one grid.
@@ -1399,8 +1415,8 @@ impl SwimHandle {
     /// means the runtime exited before local publication completed.
     pub fn withdraw_scope(&self, grid_id: String) -> Result<oneshot::Receiver<()>, BroadcastError> {
         let (published, receipt) = oneshot::channel();
-        self.withdraw_tx
-            .try_send(WithdrawalRequest { grid_id, published })
+        self.broadcast_tx
+            .try_send(StatePublication::Withdraw(WithdrawalRequest { grid_id, published }))
             .map_err(|e| match e {
                 TrySendError::Full(_) => BroadcastError::ChannelFull,
                 TrySendError::Closed(_) => BroadcastError::ChannelClosed,
@@ -1493,7 +1509,6 @@ pub(crate) fn test_handle() -> (SwimHandle, watch::Receiver<Option<String>>) {
         inventory_broadcast_tx: mpsc::channel(1).0,
         gateway_tx,
         runtime_tx: watch::channel(true).0,
-        withdraw_tx: mpsc::channel(16).0,
         leave_tx: mpsc::channel(1).0,
     };
     drop((snapshot_tx, state_tx));
@@ -1611,11 +1626,10 @@ pub async fn start(config: SwimConfig) -> Result<Arc<SwimHandle>, SwimRuntimeErr
     let (snapshot_tx, snapshot_rx) = watch::channel(MembershipSnapshot::default());
     let (state_tx, state_rx) = watch::channel(GridStateSnapshot::new(site_name.clone()));
     let (timer_tx, timer_rx) = mpsc::channel::<TimerEvent>(256);
-    let (broadcast_tx, broadcast_rx) = mpsc::channel::<swim::StateBroadcast>(32);
+    let (broadcast_tx, broadcast_rx) = mpsc::channel::<StatePublication>(32);
     let (trust_update_tx, trust_update_rx) = mpsc::unbounded_channel::<GridTrustUpdate>();
     let (inventory_broadcast_tx, inventory_broadcast_rx) = mpsc::channel::<swim::ModelInventoryBroadcast>(256);
     let (model_inventories_tx, model_inventories_rx) = watch::channel(Vec::new());
-    let (withdraw_tx, withdraw_rx) = mpsc::channel::<WithdrawalRequest>(16);
     let (seed_tx, seed_rx) = mpsc::channel::<Vec<SocketAddr>>(16);
     let (leave_tx, leave_rx) = mpsc::channel::<()>(1);
     let (key_tx, key_rx) = watch::channel(config.key.clone());
@@ -1630,7 +1644,6 @@ pub async fn start(config: SwimConfig) -> Result<Arc<SwimHandle>, SwimRuntimeErr
         inventory_broadcast_rx,
         seed_rx,
         leave_rx,
-        withdraw_rx,
     };
 
     tracing::info!(
@@ -1678,7 +1691,6 @@ pub async fn start(config: SwimConfig) -> Result<Arc<SwimHandle>, SwimRuntimeErr
         broadcast_tx,
         trust_update_tx,
         inventory_broadcast_tx,
-        withdraw_tx,
         seed_tx,
         key_tx,
         gateway_tx,
@@ -1891,7 +1903,29 @@ async fn run_loop(
                 )
                 .await;
             }
-            Some(mut bc) = channels.broadcast_rx.recv() => {
+            Some(publication) = channels.broadcast_rx.recv() => {
+                let mut bc = match publication {
+                    StatePublication::Update(state) => *state,
+                    StatePublication::Withdraw(request) => {
+                        queue_withdrawal(&mut pending_withdrawals, &mut retained_state_broadcasts, request);
+                        publish_pending_withdrawals(
+                            &mut pending_withdrawals,
+                            &mut retained_state_broadcasts,
+                            &mut revisions,
+                            &mut node,
+                            &site_name,
+                            &socket,
+                            &channels.timer_tx,
+                            &mut tracked,
+                            &channels.snapshot_tx,
+                            &state_tx,
+                            &key,
+                            &trust,
+                        )
+                        .await;
+                        continue;
+                    },
+                };
                 if bc
                     .grid_id
                     .as_deref()
@@ -1986,24 +2020,6 @@ async fn run_loop(
                 .await;
                 tracing::info!("SWIM left the cluster");
                 return;
-            }
-            Some(request) = channels.withdraw_rx.recv() => {
-                queue_withdrawal(&mut pending_withdrawals, &mut retained_state_broadcasts, request);
-                publish_pending_withdrawals(
-                    &mut pending_withdrawals,
-                    &mut retained_state_broadcasts,
-                    &mut revisions,
-                    &mut node,
-                    &site_name,
-                    &socket,
-                    &channels.timer_tx,
-                    &mut tracked,
-                    &channels.snapshot_tx,
-                    &state_tx,
-                    &key,
-                    &trust,
-                )
-                .await;
             }
             Some(seeds) = channels.seed_rx.recv() => {
                 // Announce to CRD-declared seed peers at runtime.
@@ -3398,7 +3414,6 @@ mod tests {
             key_tx,
             gateway_tx,
             runtime_tx: watch::channel(true).0,
-            withdraw_tx: mpsc::channel(16).0,
             leave_tx: mpsc::channel(1).0,
         };
         (handle, snapshot_tx, state_tx, inventories_tx)
@@ -3603,7 +3618,6 @@ mod tests {
             key_tx,
             gateway_tx,
             runtime_tx: watch::channel(true).0,
-            withdraw_tx: mpsc::channel(16).0,
             leave_tx: mpsc::channel(1).0,
         };
         drop((snapshot_tx, state_tx));
@@ -3637,7 +3651,6 @@ mod tests {
             key_tx,
             gateway_tx,
             runtime_tx: watch::channel(true).0,
-            withdraw_tx: mpsc::channel(16).0,
             leave_tx: mpsc::channel(1).0,
         };
 
@@ -4020,7 +4033,6 @@ mod tests {
             key_tx,
             gateway_tx,
             runtime_tx: watch::channel(true).0,
-            withdraw_tx: mpsc::channel(16).0,
             leave_tx: mpsc::channel(1).0,
         };
         drop((snapshot_tx, state_tx));
@@ -4055,7 +4067,6 @@ mod tests {
             key_tx,
             gateway_tx,
             runtime_tx: watch::channel(true).0,
-            withdraw_tx: mpsc::channel(16).0,
             leave_tx: mpsc::channel(1).0,
         };
         drop(seed_rx);
@@ -4071,6 +4082,20 @@ mod tests {
     // -----------------------------------------------------------------------
     // start (integration smoke test, requires tokio runtime)
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn withdrawal_follows_already_queued_state_and_allows_recreation() -> Result<(), Box<dyn std::error::Error>> {
+        let (handle, mut runtime) = SwimHandle::detached("site-a");
+        let state = || provider_broadcast(0.1).with_grid_id(Some("grid".to_owned()));
+        handle.publish_state_broadcast(state())?;
+        let receipt = handle.withdraw_scope("grid".to_owned())?;
+        handle.publish_state_broadcast(state())?;
+        assert!(runtime.next_broadcast().is_some());
+        assert_eq!(runtime.publish_withdrawal().await.as_deref(), Some("grid"));
+        receipt.await?;
+        assert!(runtime.next_broadcast().is_some());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn start_binds_and_returns_handle() {
