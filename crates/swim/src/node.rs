@@ -624,6 +624,89 @@ impl SwimNode {
 }
 
 // ---------------------------------------------------------------------------
+// State publication
+// ---------------------------------------------------------------------------
+
+/// Publishes a node's latest merged state to readers at runtime boundaries.
+///
+/// Use a dedicated output channel for each publisher. Multiple writes between
+/// calls to [`publish`] coalesce into the latest snapshot. Readers are notified
+/// only when it compares unequal to their channel's current value.
+///
+/// ```
+/// use crdt::GridStateSnapshot;
+/// use swim::{NodeId, StateBroadcast, SwimNode, node::StatePublisher};
+/// use tokio::sync::watch;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut node = SwimNode::new(NodeId::new("east".into(), "127.0.0.1:7946".parse()?));
+/// let (sender, mut reader) = watch::channel(node.state_snapshot());
+/// let mut publisher = StatePublisher::new(&node, sender);
+/// publisher.publish();
+/// assert!(!reader.has_changed()?);
+///
+/// let mut state = GridStateSnapshot::new("east".into());
+/// state.increment_tenant_spend("tenant", 10);
+/// let update = StateBroadcast::new("east".into(), 1, state, None);
+/// node.publish_state_broadcast(&update)?;
+/// publisher.publish();
+/// assert!(reader.has_changed()?);
+/// assert_eq!(*reader.borrow_and_update(), node.state_snapshot());
+///
+/// node.publish_state_broadcast(&update)?;
+/// publisher.publish();
+/// assert!(!reader.has_changed()?);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`publish`]: Self::publish
+pub struct StatePublisher {
+    /// The node's merged state, including local writes and evictions.
+    source: watch::Receiver<GridStateSnapshot>,
+    /// The last state made visible to consumers.
+    target: watch::Sender<GridStateSnapshot>,
+}
+
+impl StatePublisher {
+    /// Pair `node` with a channel for which this publisher is the only writer.
+    /// The first publication also checks state that predates this publisher.
+    pub fn new(node: &SwimNode, target: watch::Sender<GridStateSnapshot>) -> Self {
+        let mut source = node.state_rx.clone();
+        source.mark_changed();
+        Self { source, target }
+    }
+
+    /// Publish any pending change, even if the node has since been dropped.
+    pub fn publish(&mut self) {
+        if matches!(self.source.has_changed(), Ok(false)) {
+            return;
+        }
+
+        let state = self.source.borrow_and_update();
+        let changed = self.target.send_if_modified(|current| {
+            if *current == *state {
+                return false;
+            }
+            current.clone_from(&state);
+            true
+        });
+
+        // A NaN metric makes even a fresh clone unequal. Preserve the existing
+        // notification rule until a later write replaces that metric.
+        if changed
+            && state
+                .providers
+                .values()
+                .any(|provider| provider.metrics.ne(&provider.metrics))
+        {
+            drop(state);
+            self.source.mark_changed();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Foca configuration
 // ---------------------------------------------------------------------------
 
@@ -645,6 +728,8 @@ fn grid_config() -> foca::Config {
 
 #[cfg(test)]
 mod tests {
+    use std::{hint::black_box, io::Write as _, time::Instant};
+
     use crdt::{Capability, ProviderMetricsSnapshot, ProviderPhase, ProviderState};
 
     use super::*;
@@ -724,6 +809,103 @@ mod tests {
             "initial snapshot must have no capabilities"
         );
         assert!(snap.providers.is_empty(), "initial snapshot must have no providers");
+    }
+
+    #[test]
+    fn state_publication_coalesces_updates_and_rechecks_only_pending_writes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut node = SwimNode::new(local_id("local", 19_103));
+        let (target, mut reader) = watch::channel(node.state_snapshot());
+        let mut publisher = StatePublisher::new(&node, target);
+        publisher.publish();
+        assert!(!reader.has_changed()?, "initial empty views agree");
+
+        let site = "site-a".to_owned();
+        let update = StateBroadcast::new(site.clone(), 2, provider_snap(&site, 0.2), None);
+        node.publish_state_broadcast(&update)?;
+        node.publish_state_broadcast(&StateBroadcast::new(site.clone(), 3, provider_snap(&site, 0.3), None))?;
+        node.publish_state_broadcast(&update)?;
+        assert!(!reader.has_changed()?, "the reader waits for the publication boundary");
+        publisher.publish();
+        assert!(reader.has_changed()?, "a stale replay cannot hide a pending write");
+        assert_eq!(*reader.borrow_and_update(), node.state_snapshot());
+        assert!(
+            !publisher.source.has_changed()?,
+            "publication consumed the latest version"
+        );
+
+        node.evict_origin("unknown");
+        assert!(
+            publisher.source.has_changed()?,
+            "even an empty eviction writes the inner watch"
+        );
+        publisher.publish();
+        assert!(!reader.has_changed()?, "equal writes must not wake readers");
+        assert!(!publisher.source.has_changed()?, "an equal write is checked only once");
+
+        node.enforce_signed_grid("grid", "net");
+        publisher.publish();
+        assert!(reader.has_changed()?, "trust purges publish without another packet");
+        assert!(reader.borrow_and_update().providers.is_empty());
+        assert!(matches!(
+            node.publish_state_broadcast(&update),
+            Err(PublishStateBroadcastError::Queue(_))
+        ));
+        publisher.publish();
+        assert!(!reader.has_changed()?, "a refused write must not wake readers");
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_at_capacity_publishes_the_displaced_origin_removal() -> Result<(), Box<dyn std::error::Error>> {
+        let mut node = SwimNode::with_origin_capacity(local_id("local", 19_103), 1);
+        node.publish_state_broadcast(&StateBroadcast::new("a".into(), 1, provider_snap("a", 0.2), None))?;
+        let (target, mut reader) = watch::channel(GridStateSnapshot::new("local".into()));
+        let mut publisher = StatePublisher::new(&node, target);
+        publisher.publish();
+        assert_eq!(
+            reader.borrow_and_update().providers.len(),
+            1,
+            "existing state is published"
+        );
+
+        node.publish_state_broadcast(&StateBroadcast::new(
+            "b".into(),
+            1,
+            GridStateSnapshot::new("b".into()),
+            Some("b:8443".into()),
+        ))?;
+        drop(node);
+        publisher.publish();
+        assert!(
+            reader.has_changed()?,
+            "the last write is visible even after node shutdown"
+        );
+        assert!(reader.borrow().providers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn state_publication_preserves_partial_equality_for_nan_metrics() -> Result<(), Box<dyn std::error::Error>> {
+        let mut node = SwimNode::new(local_id("local", 19_103));
+        let (target, mut reader) = watch::channel(node.state_snapshot());
+        let mut publisher = StatePublisher::new(&node, target);
+        node.publish_state_broadcast(&StateBroadcast::new("a".into(), 1, provider_snap("a", f64::NAN), None))?;
+        publisher.publish();
+        assert!(reader.has_changed()?);
+        reader.mark_unchanged();
+        publisher.publish();
+        assert!(
+            reader.has_changed()?,
+            "a snapshot containing NaN compares unequal to its clone"
+        );
+
+        node.evict_origin("a");
+        publisher.publish();
+        assert!(reader.borrow_and_update().providers.is_empty());
+        publisher.publish();
+        assert!(!reader.has_changed()?, "publication returns to normal after removal");
+        Ok(())
     }
 
     #[test]
@@ -1918,7 +2100,84 @@ mod tests {
         assert!(msg.contains("99"), "error message must include the actual version");
     }
 
+    #[test]
+    #[ignore = "run cargo test --release -p swim benchmark_state_publication -- --ignored --nocapture"]
+    fn benchmark_state_publication() -> Result<(), Box<dyn std::error::Error>> {
+        let mut initial = GridStateSnapshot::new("local".into());
+        for index in 0_usize..1_024 {
+            let site = format!("site-{:02}", index % 32);
+            let (_, mut provider) = provider_snap(&site, 0.2)
+                .providers
+                .pop_first()
+                .ok_or("missing provider")?;
+            provider.provider_id = format!("provider-{index:05}");
+            provider.models.push("model-y".into());
+            initial.upsert_provider(provider);
+        }
+        let mut output = std::io::stdout().lock();
+        writeln!(output, "sample,write_period,operations,always_compare_ns,versioned_ns")?;
+        for (period, operations) in [(0, 500), (100, 500), (1, 50)] {
+            for sample in 0_u32..11 {
+                let run = |versioned| publication_batch(&initial, period, operations, versioned);
+                let (baseline, versioned) = if sample.is_multiple_of(2) {
+                    (run(false)?, run(true)?)
+                } else {
+                    let versioned = run(true)?;
+                    (run(false)?, versioned)
+                };
+                if sample != 0 {
+                    writeln!(output, "{sample},{period},{operations},{baseline},{versioned}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------------
     // Test Utilities
+    // ---------------------------------------------------------------------------
+
+    /// Time a hot snapshot pair, writing the last provider every `period` calls (zero means never).
+    fn publication_batch(
+        initial: &GridStateSnapshot,
+        period: u64,
+        operations: u64,
+        versioned: bool,
+    ) -> Result<u128, Box<dyn std::error::Error>> {
+        let (writer, source) = watch::channel(initial.clone());
+        let (target, mut reader) = watch::channel(initial.clone());
+        let mut publisher = StatePublisher { source, target };
+        let started = Instant::now();
+        for sequence in 1..=operations {
+            if period != 0 && sequence.is_multiple_of(period) {
+                writer.send_modify(|state| {
+                    if let Some(mut entry) = state.providers.last_entry() {
+                        entry.get_mut().revision = sequence.saturating_add(1);
+                    }
+                });
+            }
+            if versioned {
+                black_box(&mut publisher).publish();
+            } else {
+                let state = black_box(&publisher.source).borrow();
+                publisher.target.send_if_modified(|current| {
+                    let changed = *current != *state;
+                    if changed {
+                        current.clone_from(&state);
+                    }
+                    changed
+                });
+            }
+        }
+        let elapsed = started.elapsed().as_nanos();
+        assert_eq!(reader.has_changed()?, period != 0, "only writes wake readers");
+        assert_eq!(
+            *reader.borrow_and_update(),
+            *writer.borrow(),
+            "publish the final revision"
+        );
+        Ok(elapsed)
+    }
 
     /// An inventory matching the signed provider test advertisement.
     fn grid_provider_inventory(grid: &str, network: &str) -> ModelInventory {
