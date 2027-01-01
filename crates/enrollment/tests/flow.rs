@@ -325,6 +325,52 @@ async fn an_expiry_outside_one_second_to_seven_days_is_refused() {
 }
 
 #[tokio::test]
+async fn mint_rejects_a_null_expiry_and_accepts_omission_for_the_same_site() {
+    let app = service();
+    let (status, body) = call_as_admin(
+        &app,
+        "POST",
+        "/v1alpha1/enrollmenttokens",
+        Some(json!({ "siteName": "site-ttl", "gridNetworkRef": "demo-grid", "expiresInSecs": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_token_request");
+
+    let (omitted_status, _) = mint_status(&app, "site-ttl").await;
+    assert_eq!(
+        omitted_status,
+        StatusCode::CREATED,
+        "the rejected request must leave the name available"
+    );
+}
+
+#[tokio::test]
+async fn mint_distinguishes_malformed_json_from_media_type_and_body_limit_rejections() {
+    let app = service();
+    let oversized = " ".repeat(certs::MAX_CSR_PEM_BYTES * 2 + 1);
+    for (content_type, body, status) in [
+        ("application/json", "{", StatusCode::BAD_REQUEST),
+        ("text/plain", "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ("application/json", oversized.as_str(), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let request = Request::post("/v1alpha1/enrollmenttokens")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", content_type)
+            .body(Body::from(body.to_owned()))
+            .expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = response.into_body().collect().await.expect("body").to_bytes();
+            let error: enrollment::generated::Error = serde_json::from_slice(&bytes).expect("documented JSON error");
+            assert_eq!(error.error, enrollment::generated::ErrorError::InvalidTokenRequest);
+        }
+    }
+}
+
+#[tokio::test]
 async fn minting_requires_a_grid_admin() {
     let app = service();
     let (status, body) = call(

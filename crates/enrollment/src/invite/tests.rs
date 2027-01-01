@@ -157,6 +157,16 @@ fn invites_parse_from_values_json_and_validate_names() {
 }
 
 #[test]
+fn invite_expiry_may_be_omitted_but_must_be_an_integer_when_present() {
+    let omitted = parse_invites(r#"[{"siteName":"site-d","gridNetworkRef":"grid"}]"#).expect("valid invite");
+    assert!(matches!(omitted.as_slice(), [invite] if invite.expires_in_secs.is_none()));
+    assert!(
+        parse_invites(r#"[{"siteName":"site-d","gridNetworkRef":"grid","expiresInSecs":null}]"#).is_err(),
+        "an explicit null expiry is outside the enrollment schema"
+    );
+}
+
+#[test]
 fn the_invite_secret_carries_the_token_and_its_id() {
     let minted = MintedToken {
         token_id: uuid::Uuid::nil(),

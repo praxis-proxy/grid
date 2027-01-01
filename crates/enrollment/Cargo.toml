@@ -60,6 +60,7 @@ serde = { workspace = true }
 ring = { workspace = true, optional = true }
 sqlx = { workspace = true }
 serde_json = { workspace = true }
+json-serde = "1.1.1"
 thiserror = { workspace = true }
 time = { workspace = true, features = ["parsing", "serde-well-known"] }
 tokio = { workspace = true }

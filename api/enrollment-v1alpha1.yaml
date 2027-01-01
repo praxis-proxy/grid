@@ -467,6 +467,7 @@ components:
         |---|---|---|
         | invalid_csr | 400 | The signing request does not parse or verify, or its key is not EC P-256 or P-384. |
         | invalid_site_name | 400 | The site name is not a DNS label. |
+        | invalid_token_request | 400 | The token mint request is malformed JSON or does not match the request schema. |
         | invalid_token_ttl | 400 | The token lifetime is out of range. |
         | missing_grid_network | 400 | The token request names no grid. |
         | unauthorized | 401 | No grid-admin credential, or one not accepted. |
@@ -492,6 +493,7 @@ components:
           enum:
             - invalid_csr
             - invalid_site_name
+            - invalid_token_request
             - invalid_token_ttl
             - missing_grid_network
             - unauthorized
