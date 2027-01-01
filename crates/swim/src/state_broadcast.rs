@@ -2643,6 +2643,19 @@ mod tests {
         .collect()
     }
 
+    /// Build `count` unique model names that each fill the name limit.
+    fn padded_models(prefix: &str, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                let head = format!("{prefix}-{index:03}-");
+                format!(
+                    "{head}{}",
+                    "x".repeat(crate::MAX_MODEL_NAME_BYTES.saturating_sub(head.len()))
+                )
+            })
+            .collect()
+    }
+
     /// Deliver one encoded inventory frame to the handler.
     fn receive_inventory(
         handler: &mut StateBroadcastHandler,
@@ -3188,7 +3201,8 @@ mod tests {
     {
         let (private_key, public_key) = generate_signing_key_and_pubkey();
         let (mut handler, _inventories) = pinned_handler(public_key);
-        let current = signed_frames(&["model-a".to_owned(), "model-b".to_owned()], "uid-p", 2, &private_key);
+        let current = signed_frames(&padded_models("model", 7), "uid-p", 2, &private_key);
+        assert!(current.len() >= 2, "the inventory must span several frames");
         let first = current.first().unwrap_or_else(|| std::process::abort());
 
         assert!(
@@ -3199,10 +3213,12 @@ mod tests {
             receive_inventory(&mut handler, first)?.is_none(),
             "an identical pending frame must not be re-queued"
         );
-        assert!(
-            receive_inventory(&mut handler, current.get(1).unwrap_or_else(|| std::process::abort()))?.is_some(),
-            "the frame completing an inventory must continue gossiping"
-        );
+        for (index, frame) in current.iter().enumerate().skip(1) {
+            assert!(
+                receive_inventory(&mut handler, frame)?.is_some(),
+                "frame {index}, including the one completing the inventory, must continue gossiping"
+            );
+        }
 
         let stale = signed_frames(&["old-model".to_owned()], "uid-p", 1, &private_key)
             .pop()
@@ -3232,14 +3248,21 @@ mod tests {
 
         let next_state = dynamic_provider_state("site-p", "grid-p", "uid-p", 2, &private_key);
         receive(&mut handler, &next_state);
-        let next = signed_frames(&["model-b".to_owned(), "model-c".to_owned()], "uid-p", 2, &private_key);
-        receive_inventory(&mut handler, next.first().unwrap_or_else(|| std::process::abort()))
-            .unwrap_or_else(|_| std::process::abort());
+        let expected = padded_models("model", 7);
+        let next = signed_frames(&expected, "uid-p", 2, &private_key);
+        assert!(next.len() >= 2, "the inventory must span several frames");
+        let (completing, pending) = next.split_last().unwrap_or_else(|| std::process::abort());
+        for frame in pending {
+            receive_inventory(&mut handler, frame).unwrap_or_else(|_| std::process::abort());
+        }
 
-        assert_eq!(inventories_rx.borrow().first(), Some(&held));
+        assert_eq!(
+            inventories_rx.borrow().first(),
+            Some(&held),
+            "a partially received inventory must not replace the held one"
+        );
 
-        receive_inventory(&mut handler, next.get(1).unwrap_or_else(|| std::process::abort()))
-            .unwrap_or_else(|_| std::process::abort());
+        receive_inventory(&mut handler, completing).unwrap_or_else(|_| std::process::abort());
 
         let inventory = inventories_rx
             .borrow()
@@ -3247,7 +3270,7 @@ mod tests {
             .cloned()
             .unwrap_or_else(|| std::process::abort());
         assert_eq!(inventory.revision, 2);
-        assert_eq!(inventory.models, vec!["model-b".to_owned(), "model-c".to_owned()]);
+        assert_eq!(inventory.models, expected);
     }
 
     #[test]
@@ -3346,7 +3369,7 @@ mod tests {
     #[test]
     fn inventory_frame_keys_keep_distinct_parts_and_provider_instances() {
         let (private_key, _) = generate_signing_key_and_pubkey();
-        let mut frames = signed_frames(&["a".to_owned(), "b".to_owned()], "uid-p", 1, &private_key);
+        let mut frames = signed_frames(&padded_models("model", 7), "uid-p", 1, &private_key);
         let second = frames.pop().unwrap_or_else(|| std::process::abort());
         let first = frames.pop().unwrap_or_else(|| std::process::abort());
         assert!(!first.key().invalidates(&second.key()));

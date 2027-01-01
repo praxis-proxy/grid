@@ -7,12 +7,7 @@
 //! The runtime is **not** thread-safe; run the node from a single task and pass
 //! only [`AccumulatedOutput`] across task boundaries.
 
-use std::{
-    collections::BTreeMap,
-    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
-    num::{NonZeroU32, NonZeroUsize},
-    time::Duration,
-};
+use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 
 use crdt::GridStateSnapshot;
 use rand09::{SeedableRng as _, rngs::SmallRng};
@@ -43,17 +38,7 @@ type GridFoca = foca::Foca<NodeId, foca::BincodeCodec<bincode::config::Configura
 // Public types and constants
 // ---------------------------------------------------------------------------
 
-/// Maximum UDP payload, including optional transport encryption framing.
-pub const MAX_SWIM_PACKET_BYTES: usize = 1_400;
-
-/// Foca payload budget reserving room for transport encryption on every packet.
-const MAX_FOCA_PACKET_BYTES: usize = MAX_SWIM_PACKET_BYTES - crate::crypto::OVERHEAD;
-
-/// Maximum Kubernetes DNS-subdomain length used for a site identity.
-const MAX_SITE_NAME_BYTES: usize = 253;
-
-/// Network-order length prefix foca adds before each custom broadcast.
-const CUSTOM_BROADCAST_LENGTH_PREFIX_BYTES: usize = 2;
+pub use crate::budget::{MAX_SWIM_PACKET_BYTES, state_broadcast_byte_budget};
 
 /// Failure to encode or queue a state broadcast.
 #[derive(Debug, thiserror::Error)]
@@ -85,7 +70,7 @@ pub enum PublishModelInventoryError {
     Queue(#[from] foca::Error),
     /// The frame cannot fit beside the SWIM broadcast header.
     #[error(
-        "model inventory frame is {actual_bytes} bytes, exceeding safe SWIM payload budget of {maximum_bytes} bytes"
+        "signed model inventory frame is {actual_bytes} bytes, exceeding the {maximum_bytes}-byte SWIM payload budget; shorten the origin, grid, provider, or model-name identities"
     )]
     TooLarge {
         /// Encoded frame length.
@@ -93,34 +78,6 @@ pub enum PublishModelInventoryError {
         /// Maximum encoded payload length.
         maximum_bytes: usize,
     },
-}
-
-/// Compute the safe payload budget for a SWIM state broadcast.
-///
-/// `local_id` must be the identity of the publishing node. The calculation
-/// reserves space for that source identity, a worst-case destination identity,
-/// the foca broadcast header, its custom-item length prefix, and encryption.
-/// The same bound applies before and after a runtime key is configured. A payload
-/// within this bound can be emitted even when ordinary piggyback messages lack
-/// enough remaining space.
-///
-/// # Errors
-///
-/// Returns an encode error if the synthetic header cannot be serialized with
-/// the configured foca codec.
-pub fn state_broadcast_byte_budget(local_id: &NodeId) -> Result<usize, bincode::error::EncodeError> {
-    let worst_case_address = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, u16::MAX, u32::MAX, u32::MAX));
-    let worst_case_dst = NodeId::with_generation("x".repeat(MAX_SITE_NAME_BYTES), worst_case_address, u64::MAX);
-    let header = foca::Header {
-        src: local_id.clone(),
-        src_incarnation: u16::MAX,
-        dst: worst_case_dst,
-        message: foca::Message::Broadcast,
-    };
-    let header_length = bincode::serde::encode_to_vec(header, bincode::config::standard())?.len();
-    Ok(MAX_FOCA_PACKET_BYTES
-        .saturating_sub(header_length)
-        .saturating_sub(CUSTOM_BROADCAST_LENGTH_PREFIX_BYTES))
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +592,7 @@ impl SwimNode {
 fn grid_config() -> foca::Config {
     let expected_sites = NonZeroU32::new(3).unwrap_or(NonZeroU32::MIN);
     let mut config = foca::Config::new_wan(expected_sites);
-    config.max_packet_size = NonZeroUsize::new(MAX_FOCA_PACKET_BYTES).unwrap_or(NonZeroUsize::MIN);
+    config.max_packet_size = crate::budget::foca_packet_size();
     config
 }
 
@@ -648,7 +605,10 @@ mod tests {
     use crdt::{Capability, ProviderMetricsSnapshot, ProviderPhase, ProviderState};
 
     use super::*;
-    use crate::state_broadcast::StateBroadcastError;
+    use crate::{
+        model_inventory::{InventoryFrameError, ModelInventoryFrame},
+        state_broadcast::StateBroadcastError,
+    };
 
     // -----------------------------------------------------------------------
     // Test utilities
@@ -1429,24 +1389,49 @@ mod tests {
         let (private_key, _) = generate_signing_key_and_pubkey();
         let inventory = ModelInventory {
             origin_site: "site-a".to_owned(),
-            grid_id: "g".repeat(253),
-            network_id: "n".repeat(253),
-            provider_id: "p".repeat(253),
-            provider_uid: "u".repeat(128),
+            grid_id: "g".repeat(crate::model_inventory::MAX_INVENTORY_ID_BYTES),
+            network_id: "n".repeat(crate::model_inventory::MAX_INVENTORY_ID_BYTES),
+            provider_id: "p".repeat(crate::model_inventory::MAX_INVENTORY_ID_BYTES),
+            provider_uid: "u".repeat(crate::model_inventory::MAX_PROVIDER_UID_BYTES),
             revision: 1,
             expires_at_ms: now_ms().saturating_add(60_000),
             models: vec!["m".repeat(crate::MAX_MODEL_NAME_BYTES)],
         };
-        let frame = inventory
-            .frames()?
-            .pop()
-            .unwrap_or_else(|| std::process::abort())
-            .sign(&inventory.origin_site, &inventory.grid_id, &private_key, now_ms())?;
-        let broadcast = ModelInventoryBroadcast::new(inventory.origin_site, inventory.grid_id, frame);
-        assert!(matches!(
-            node.publish_model_inventory_broadcast(&broadcast),
-            Err(PublishModelInventoryError::TooLarge { .. })
-        ));
+        let Err(refused) = inventory.frames() else {
+            std::process::abort();
+        };
+        assert!(
+            matches!(refused, InventoryFrameError::FrameTooLarge { .. }),
+            "framing must refuse the record before it is signed, got {refused}"
+        );
+        assert!(
+            refused.to_string().contains("SWIM payload budget"),
+            "the refusal must name the budget, got {refused}"
+        );
+
+        let oversized = ModelInventoryFrame {
+            version: crate::MODEL_INVENTORY_FRAME_VERSION,
+            network_id: inventory.network_id.clone(),
+            provider_id: inventory.provider_id.clone(),
+            provider_uid: inventory.provider_uid.clone(),
+            inventory_revision: inventory.revision,
+            expires_at_ms: inventory.expires_at_ms,
+            frame_index: 0,
+            frame_count: 1,
+            inventory_digest: [0; 32],
+            models: inventory.models.clone(),
+            signed_at_ms: None,
+            signature: None,
+        }
+        .sign(&inventory.origin_site, &inventory.grid_id, &private_key, now_ms())?;
+        let broadcast = ModelInventoryBroadcast::new(inventory.origin_site, inventory.grid_id, oversized);
+        assert!(
+            matches!(
+                node.publish_model_inventory_broadcast(&broadcast),
+                Err(PublishModelInventoryError::TooLarge { .. })
+            ),
+            "publication must still refuse an over-budget frame it is handed directly"
+        );
         Ok(())
     }
 
@@ -1463,26 +1448,7 @@ mod tests {
         node_b.enforce_signed_grid("grid-a", "net");
         node_a.pin_origin_for_grid("grid-a", "site-a".to_owned(), vec![public_key.clone()])?;
         node_b.pin_origin_for_grid("grid-a", "site-a".to_owned(), vec![public_key])?;
-        let mut snapshot = provider_snap("site-a", 0.2);
-        for provider in snapshot.providers.values_mut() {
-            provider.models.clear();
-        }
-        let mut state = StateBroadcast::new("site-a".to_owned(), 1, snapshot, None)
-            .with_grid_id(Some("grid-a".to_owned()))
-            .with_provider_uids(vec![crate::ProviderUid {
-                identity: crate::ProviderIdentity {
-                    network: "net".to_owned(),
-                    site: "site-a".to_owned(),
-                    provider: "provider-1".to_owned(),
-                },
-                uid: "uid-a".to_owned(),
-            }])
-            .with_signed_at(Some(now_ms()));
-        state.signature = Some(crate::signing::sign_ecdsa_p256(&private_key, &state.signable_bytes()?)?);
-        node_a.publish_state_broadcast(&state)?;
-        for message in node_a.broadcast().messages {
-            drop(node_b.handle_data(&message.data));
-        }
+        publish_inventory_metadata(&mut node_a, &mut node_b, &private_key)?;
         let expected = ModelInventory {
             origin_site: "site-a".to_owned(),
             grid_id: "grid-a".to_owned(),
@@ -1491,35 +1457,40 @@ mod tests {
             provider_uid: "uid-a".to_owned(),
             revision: 1,
             expires_at_ms: now_ms().saturating_add(60_000),
-            models: vec![
-                "a".repeat(crate::MAX_MODEL_NAME_BYTES),
-                "b".repeat(crate::MAX_MODEL_NAME_BYTES),
-            ],
+            models: (0..12)
+                .map(|index| {
+                    format!(
+                        "{index:03}{}",
+                        "a".repeat(crate::MAX_MODEL_NAME_BYTES.saturating_sub(3))
+                    )
+                })
+                .collect(),
         };
         let mut frames = expected.frames()?;
-        let first =
-            frames
-                .pop()
-                .unwrap_or_else(|| std::process::abort())
-                .sign("site-a", "grid-a", &private_key, now_ms())?;
-        node_a.publish_model_inventory_broadcast(&ModelInventoryBroadcast::new(
-            "site-a".to_owned(),
-            "grid-a".to_owned(),
-            first,
-        ))?;
-        for message in node_a.broadcast().messages {
-            drop(node_b.handle_data(&message.data));
-        }
-        assert!(
-            node_b.model_inventories().is_empty(),
-            "a missing frame cannot produce an inventory"
-        );
+        assert!(frames.len() > 1, "the inventory must span several frames");
+        let missing = frames.pop().unwrap_or_else(|| std::process::abort());
         for frame in frames {
             let signed = frame.sign("site-a", "grid-a", &private_key, now_ms())?;
             let broadcast = ModelInventoryBroadcast::new("site-a".to_owned(), "grid-a".to_owned(), signed);
             assert!(broadcast.encode()?.len() <= state_broadcast_byte_budget(&id_a)?);
             node_a.publish_model_inventory_broadcast(&broadcast)?;
         }
+        for _ in 0..16 {
+            for message in node_a.broadcast().messages {
+                assert!(message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES);
+                drop(node_b.handle_data(&message.data));
+            }
+        }
+        assert!(
+            node_b.model_inventories().is_empty(),
+            "a missing frame cannot produce an inventory"
+        );
+        let signed = missing.sign("site-a", "grid-a", &private_key, now_ms())?;
+        node_a.publish_model_inventory_broadcast(&ModelInventoryBroadcast::new(
+            "site-a".to_owned(),
+            "grid-a".to_owned(),
+            signed,
+        ))?;
         for _ in 0..16 {
             for message in node_a.broadcast().messages {
                 assert!(message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES);
@@ -1550,6 +1521,179 @@ mod tests {
         assert!(
             node_b.model_inventories().is_empty(),
             "changed policy purges old inventory and UID history"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_the_origin_sized_survives_relay_by_a_longer_named_site() -> Result<(), Box<dyn std::error::Error>> {
+        let origin = "site-a";
+        let relay = "a-relay-site-with-a-longer-name-than-the-origin";
+        let far = "f".repeat(crate::budget::MAX_SITE_NAME_BYTES);
+        let id_origin = local_id(origin, 19_260);
+        let id_relay = local_id(relay, 19_261);
+        let id_far = NodeId::new(far, "[::1]:19262".parse().unwrap_or_else(|_| std::process::abort()));
+        let (mut node_origin, _) = make_node(origin, 19_260);
+        let (mut node_relay, _) = make_node(relay, 19_261);
+        let (mut node_far, _) = (SwimNode::new(id_far.clone()), ());
+        establish_membership(&mut node_origin, &mut node_relay, &id_origin, &id_relay);
+        establish_membership(&mut node_relay, &mut node_far, &id_relay, &id_far);
+        let (private_key, public_key) = generate_signing_key_and_pubkey();
+        node_origin.enforce_signed_grid("grid-a", "net");
+        node_relay.enforce_signed_grid("grid-a", "net");
+        node_far.enforce_signed_grid("grid-a", "net");
+        for node in [&mut node_origin, &mut node_relay, &mut node_far] {
+            node.pin_origin_for_grid("grid-a", origin.to_owned(), vec![public_key.clone()])?;
+        }
+        publish_inventory_metadata(&mut node_origin, &mut node_relay, &private_key)?;
+        for _ in 0..4 {
+            for message in node_relay.broadcast().messages {
+                drop(node_far.handle_data(&message.data));
+            }
+        }
+        assert!(
+            !node_far.state_snapshot().providers.is_empty(),
+            "the far site needs the provider metadata a frame is bound to"
+        );
+
+        let expected = ModelInventory {
+            origin_site: origin.to_owned(),
+            grid_id: "grid-a".to_owned(),
+            network_id: "net".to_owned(),
+            provider_id: "provider-1".to_owned(),
+            provider_uid: "uid-a".to_owned(),
+            revision: 1,
+            expires_at_ms: now_ms().saturating_add(60_000),
+            models: (0..200).map(|index| format!("m{index:04}")).collect(),
+        };
+        let frames = expected.frames()?;
+        assert!(frames.len() > 1, "the inventory must span several frames");
+
+        // Each frame travels one hop at a time: the origin broadcasts it, the
+        // relay accepts and re-broadcasts it, and only then does the next frame
+        // follow. A short-named origin packs frames close to its own header
+        // budget, so a frame only reaches the far site if the relay can encode
+        // it beside its own, longer source header.
+        let mut relayed = 0_usize;
+        for frame in frames {
+            let signed = frame.sign(origin, "grid-a", &private_key, now_ms())?;
+            let broadcast = ModelInventoryBroadcast::new(origin.to_owned(), "grid-a".to_owned(), signed);
+            assert!(
+                broadcast.encode()?.len() <= state_broadcast_byte_budget(&id_relay)?,
+                "a frame must fit the budget the relaying site is admitted with"
+            );
+            node_origin.publish_model_inventory_broadcast(&broadcast)?;
+            for _ in 0..2 {
+                for message in node_origin.broadcast().messages {
+                    assert!(
+                        message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES,
+                        "the origin must never hand an over-budget frame to the transport"
+                    );
+                    drop(node_relay.handle_data(&message.data));
+                }
+            }
+            for _ in 0..2 {
+                for message in node_relay.broadcast().messages {
+                    assert!(
+                        message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES,
+                        "a frame the relay cannot fit must never reach the wire"
+                    );
+                    relayed = relayed.saturating_add(1);
+                    drop(node_far.handle_data(&message.data));
+                }
+            }
+        }
+
+        assert!(
+            relayed > 0,
+            "a frame packed for the origin must still leave the relay's queue"
+        );
+        assert_eq!(
+            node_far.model_inventories(),
+            [expected],
+            "the far site must install the whole inventory through the longer-named relay"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_maximum_inventory_crosses_foca_without_stranding_a_frame() -> Result<(), Box<dyn std::error::Error>> {
+        let id_a = local_id("site-a", 19_280);
+        let id_b = local_id("site-b", 19_281);
+        let (mut node_a, _) = make_node("site-a", 19_280);
+        let (mut node_b, _) = make_node("site-b", 19_281);
+        establish_membership(&mut node_a, &mut node_b, &id_a, &id_b);
+        let (private_key, public_key) = generate_signing_key_and_pubkey();
+        node_a.enforce_signed_grid("grid-a", "net");
+        node_b.enforce_signed_grid("grid-a", "net");
+        node_a.pin_origin_for_grid("grid-a", "site-a".to_owned(), vec![public_key.clone()])?;
+        node_b.pin_origin_for_grid("grid-a", "site-a".to_owned(), vec![public_key])?;
+        publish_inventory_metadata(&mut node_a, &mut node_b, &private_key)?;
+
+        let expected = ModelInventory {
+            origin_site: "site-a".to_owned(),
+            grid_id: "grid-a".to_owned(),
+            network_id: "net".to_owned(),
+            provider_id: "provider-1".to_owned(),
+            provider_uid: "uid-a".to_owned(),
+            revision: 1,
+            expires_at_ms: now_ms().saturating_add(600_000),
+            models: (0..crate::MAX_INVENTORY_MODELS)
+                .map(|index| {
+                    let head = format!("{index:03}");
+                    format!(
+                        "{head}{}",
+                        "m".repeat(crate::MAX_MODEL_NAME_BYTES.saturating_sub(head.len()))
+                    )
+                })
+                .collect(),
+        };
+        let frames = expected.frames()?;
+        let budget = state_broadcast_byte_budget(&id_a)?;
+        assert!(
+            frames.len() > 1,
+            "a maximum inventory must span several frames, got {}",
+            frames.len()
+        );
+        for frame in frames.clone() {
+            let signed = frame.sign("site-a", "grid-a", &private_key, now_ms())?;
+            let broadcast = ModelInventoryBroadcast::new("site-a".to_owned(), "grid-a".to_owned(), signed);
+            assert!(
+                broadcast.encode()?.len() <= budget,
+                "every published frame must fit the budget the node admits it with"
+            );
+            node_a.publish_model_inventory_broadcast(&broadcast)?;
+        }
+
+        let mut datagrams = 0_usize;
+        let mut completed = false;
+        for _ in 0..(frames.len().saturating_mul(4).saturating_add(16)) {
+            for message in node_a.broadcast().messages {
+                assert!(
+                    message.data.len() + crate::crypto::OVERHEAD <= MAX_SWIM_PACKET_BYTES,
+                    "an encrypted inventory datagram must fit the SWIM packet budget"
+                );
+                datagrams = datagrams.saturating_add(1);
+                drop(node_b.handle_data(&message.data));
+            }
+            if !node_b.model_inventories().is_empty() {
+                completed = true;
+                break;
+            }
+        }
+        assert!(
+            completed,
+            "a maximum inventory must complete at the receiver instead of stranding frames"
+        );
+        assert!(
+            datagrams >= frames.len(),
+            "every queued frame must reach the wire, sent {datagrams} for {} frames",
+            frames.len()
+        );
+        assert_eq!(
+            node_b.model_inventories(),
+            [expected],
+            "the receiver must hold the complete inventory after the last frame"
         );
         Ok(())
     }
@@ -1919,6 +2063,35 @@ mod tests {
     }
 
     // Test Utilities
+
+    /// Publish the signed provider metadata an inventory frame is bound to.
+    fn publish_inventory_metadata(
+        source: &mut SwimNode,
+        receiver: &mut SwimNode,
+        private_key: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = provider_snap("site-a", 0.2);
+        for provider in snapshot.providers.values_mut() {
+            provider.models.clear();
+        }
+        let mut state = StateBroadcast::new("site-a".to_owned(), 1, snapshot, None)
+            .with_grid_id(Some("grid-a".to_owned()))
+            .with_provider_uids(vec![crate::ProviderUid {
+                identity: crate::ProviderIdentity {
+                    network: "net".to_owned(),
+                    site: "site-a".to_owned(),
+                    provider: "provider-1".to_owned(),
+                },
+                uid: "uid-a".to_owned(),
+            }])
+            .with_signed_at(Some(now_ms()));
+        state.signature = Some(crate::signing::sign_ecdsa_p256(private_key, &state.signable_bytes()?)?);
+        source.publish_state_broadcast(&state)?;
+        for message in source.broadcast().messages {
+            drop(receiver.handle_data(&message.data));
+        }
+        Ok(())
+    }
 
     /// An inventory matching the signed provider test advertisement.
     fn grid_provider_inventory(grid: &str, network: &str) -> ModelInventory {
