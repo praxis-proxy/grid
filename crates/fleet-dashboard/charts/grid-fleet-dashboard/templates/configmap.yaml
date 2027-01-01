@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: fleet-config
+  name: {{ include "fleet-dashboard.fullname" . }}-config
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "fleet-dashboard.labels" . | nindent 4 }}

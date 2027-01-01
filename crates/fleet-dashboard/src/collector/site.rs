@@ -84,15 +84,26 @@ impl SitePoller<'_> {
     /// every query failed; a partial failure is reported per key so one
     /// missing exporter does not hide the rest of the site.
     pub async fn collect(&self, site: &Site, at: OffsetDateTime) -> SiteMetrics {
-        let keys: Vec<&str> = SCALAR_KEYS
+        let mut keys: Vec<&str> = SCALAR_KEYS
             .iter()
             .chain(&["models", "tenants"])
             .copied()
             .filter(|key| self.queries.enabled(key))
             .collect();
         let mut results = self.run(site, at, &keys).await;
+        if vector_of(&results, "gpuUtil").is_empty() && self.queries.enabled("gpuUtilFallback") {
+            keys.push("gpuUtilFallback");
+            results.insert(
+                "gpuUtilFallback".to_owned(),
+                self.one(site, "gpuUtilFallback", at).await,
+            );
+        }
         let failures = self.count_failures(site, &keys, &results);
         let mut metrics = SiteMetrics::default();
+        if keys.is_empty() {
+            "no queries enabled".clone_into(&mut metrics.err);
+            return metrics;
+        }
         if let Some(first) = failures.first() {
             if failures.len() == keys.len() {
                 metrics.err = first.to_string();
@@ -102,7 +113,9 @@ impl SitePoller<'_> {
             tracing::debug!(site = %site.name, failures = failures.len(), "partial query failure");
         }
         metrics.reachable = true;
-        self.fill_gpu_fallback(site, at, &mut results).await;
+        if let Some(Ok(vector)) = results.remove("gpuUtilFallback") {
+            results.insert("gpuUtil".to_owned(), Ok(vector));
+        }
         fill_scalars(&mut metrics, &results);
         metrics.models = models_from(vector_of(&results, "models"));
         metrics.tenants = tenants_from(vector_of(&results, "tenants"));
@@ -142,19 +155,6 @@ impl SitePoller<'_> {
             }
         }
         failures
-    }
-
-    /// Replaces an empty `gpuUtil` with the vLLM KV-cache gauge when DCGM is
-    /// absent and the fallback query is enabled.
-    async fn fill_gpu_fallback(&self, site: &Site, at: OffsetDateTime, results: &mut BTreeMap<String, Outcome>) {
-        if !vector_of(results, "gpuUtil").is_empty() || !self.queries.enabled("gpuUtilFallback") {
-            return;
-        }
-        if let Ok(vector) = self.one(site, "gpuUtilFallback", at).await
-            && !vector.is_empty()
-        {
-            results.insert("gpuUtil".to_owned(), Ok(vector));
-        }
     }
 }
 
@@ -310,6 +310,41 @@ mod tests {
             metrics.tenants, tenants,
             "tenant shares are percentages of their sum, descending"
         );
+    }
+
+    #[tokio::test]
+    async fn a_successful_fallback_establishes_reachability_when_primaries_fail() {
+        let queries = with_tenants();
+        let mut answers = healthy_answers();
+        for answer in answers.values_mut() {
+            *answer = (500, "failed".to_owned());
+        }
+        answers.insert("gpuUtilFallback", (200, one(63.0)));
+        let base = fake_for(&queries, &answers).serve().await;
+        let metrics = collect(&queries, &base).await;
+        assert!(metrics.reachable);
+        assert_eq!(metrics.gpu_util, Some(63.0));
+        assert!(metrics.err.contains("10 of 11 queries failed"));
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_query_can_establish_reachability() {
+        let mut disabled: BTreeMap<_, _> = super::SCALAR_KEYS
+            .into_iter()
+            .chain(["models", "tenants"])
+            .map(|key| (key.to_owned(), String::new()))
+            .collect();
+        let queries = with_tenants().with(&disabled);
+        let base = fake_for(&queries, &BTreeMap::from([("gpuUtilFallback", (200, one(42.0)))]))
+            .serve()
+            .await;
+        let metrics = collect(&queries, &base).await;
+        assert!(metrics.reachable && metrics.err.is_empty());
+        assert_eq!(metrics.gpu_util, Some(42.0));
+        disabled.insert("gpuUtilFallback".to_owned(), String::new());
+        let no_queries = collect(&queries.with(&disabled), &base).await;
+        assert!(!no_queries.reachable);
+        assert!(!no_queries.err.is_empty());
     }
 
     #[tokio::test]
