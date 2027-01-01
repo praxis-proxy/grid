@@ -55,10 +55,7 @@ pub struct RouteSnapshot {
     /// Why each candidate has no score, parallel to `candidates`.
     score_unavailable: Vec<Option<ScoreUnavailable>>,
 
-    /// (site, cluster) pairs within the series cap; over-cap pairs get noop decision counters.
-    admitted_pairs: BTreeSet<SitePair>,
-
-    /// Each candidate's site decision counters, parallel to `candidates`.
+    /// Site/cluster/model counters, activated at publication and parallel to `candidates`.
     pub decisions: Vec<SiteDecisions>,
 
     /// Models answering 503 because every healthy site serving them is past full.
@@ -94,22 +91,18 @@ impl RouteSnapshot {
     ///
     /// The order is whatever the caller supplies (config order). Used before
     /// any signals exist and as the cold-start fallback.
+    /// The control plane activates decision counters when publishing the snapshot.
     pub fn from_static(candidates: Vec<RouteCandidate>, local_site: Arc<str>) -> Self {
         let scores = vec![f64::INFINITY; candidates.len()];
         let score_unavailable = vec![None; candidates.len()];
-        let admitted_pairs: BTreeSet<SitePair> = candidates
-            .iter()
-            .map(|candidate| (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster)))
-            .collect();
         Self {
-            decisions: decisions_for(&candidates, &admitted_pairs),
+            decisions: candidates.iter().map(|_| SiteDecisions::noop()).collect(),
             candidates,
             local_site,
             scores,
             score_unavailable,
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
-            admitted_pairs,
         }
     }
 
@@ -137,14 +130,12 @@ impl RouteSnapshot {
         // Score each candidate once, then sort the pairs: load_of allocates a
         // store key and scans a window, too costly to repeat inside sort_by.
         let mut reset_pairs = BTreeSet::new();
-        let mut admitted_pairs: BTreeSet<SitePair> = BTreeSet::new();
         let mut ranked: Vec<_> = candidates
             .into_iter()
             .map(|candidate| {
                 let local = *candidate.site == *local_site;
                 let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
                 if inputs.learned.series.admit_pair(&key) {
-                    admitted_pairs.insert(key);
                     Self::resolve(candidate, local, inputs, &mut reset_pairs)
                 } else {
                     // Past the cap the pair still routes; only its series are withheld.
@@ -158,7 +149,6 @@ impl RouteSnapshot {
         Self::ranked(
             Self::explore_floor(ranked, inputs.availability.explore_floor),
             local_site,
-            admitted_pairs,
         )
     }
 
@@ -454,13 +444,13 @@ impl RouteSnapshot {
             .into_iter()
             .zip(self.candidates)
             .zip(self.score_unavailable)
-            .map(|((load, candidate), score_unavailable)| {
+            .zip(self.decisions)
+            .map(|(((load, candidate), score_unavailable), decisions)| {
                 let demoted = if demoted(&candidate) { score } else { load };
-                (demoted, candidate, score_unavailable)
+                (demoted, candidate, score_unavailable, decisions)
             })
             .collect();
-        let admitted_pairs = self.admitted_pairs;
-        let mut ordered = Self::ranked(ranked, self.local_site, admitted_pairs);
+        let mut ordered = Self::ranked_with_decisions(ranked, self.local_site);
         ordered.provider_hop_clusters = self.provider_hop_clusters;
         ordered
     }
@@ -475,7 +465,7 @@ impl RouteSnapshot {
     /// to the current withheld count; `grid_route_series_withheld_total` increments
     /// once per distinct key the first time it is withheld.
     #[must_use]
-    pub(crate) fn published(self, gauged: &mut Gauged) -> Self {
+    pub(crate) fn published(mut self, gauged: &mut Gauged) -> Self {
         let Gauged {
             published,
             named,
@@ -560,48 +550,64 @@ impl RouteSnapshot {
             learned.judged_since.remove(gone);
         }
         *published = current;
+        self.decisions = decisions_for(&self.candidates, &learned.series);
         self
     }
 
     /// Sort `ranked` ascending by score, stable among equals, and wrap it.
-    fn ranked(
-        mut ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>)>,
+    fn ranked(ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>)>, local_site: Arc<str>) -> Self {
+        Self::ranked_with_decisions(
+            ranked
+                .into_iter()
+                .map(|(score, candidate, unavailable)| (score, candidate, unavailable, SiteDecisions::noop()))
+                .collect(),
+            local_site,
+        )
+    }
+
+    /// Sort candidates while keeping already admitted counter handles attached to their model.
+    fn ranked_with_decisions(
+        mut ranked: Vec<(f64, RouteCandidate, Option<ScoreUnavailable>, SiteDecisions)>,
         local_site: Arc<str>,
-        admitted_pairs: BTreeSet<SitePair>,
     ) -> Self {
         ranked.sort_by(|(left, ..), (right, ..)| left.total_cmp(right));
         let mut scores = Vec::with_capacity(ranked.len());
         let mut ordered = Vec::with_capacity(ranked.len());
         let mut score_unavailable = Vec::with_capacity(ranked.len());
-        for (score, candidate, unavailable) in ranked {
+        let mut decisions = Vec::with_capacity(ranked.len());
+        for (score, candidate, unavailable, counters) in ranked {
             scores.push(score);
             ordered.push(candidate);
             score_unavailable.push(unavailable);
+            decisions.push(counters);
         }
         Self {
-            decisions: decisions_for(&ordered, &admitted_pairs),
+            decisions,
             candidates: ordered,
             scores,
             score_unavailable,
             local_site,
             shedding: BTreeSet::new(),
             provider_hop_clusters: Arc::default(),
-            admitted_pairs,
         }
     }
 }
 
 /// Decision counters for each of `candidates`, in order.
 ///
-/// Pairs present in `admitted` get real counters; pairs past the series cap get
-/// [`SiteDecisions::noop`] so their `grid_route_decisions_total` series are never registered.
-pub(crate) fn decisions_for(candidates: &[RouteCandidate], admitted: &BTreeSet<SitePair>) -> Vec<SiteDecisions> {
+/// Only pairs and model triples admitted to the shared lifetime budget register counters.
+fn decisions_for(candidates: &[RouteCandidate], admitted: &Series) -> Vec<SiteDecisions> {
     candidates
         .iter()
         .map(|candidate| {
             let key = (Arc::clone(&candidate.site), Arc::clone(&candidate.cluster));
-            if admitted.contains(&key) {
-                SiteDecisions::new(&candidate.site, &candidate.cluster)
+            let model = (
+                Arc::clone(&candidate.site),
+                Arc::clone(&candidate.cluster),
+                Arc::clone(&candidate.name),
+            );
+            if admitted.has_pair(&key) && admitted.has_model(&model) {
+                SiteDecisions::new(candidate)
             } else {
                 SiteDecisions::noop()
             }
@@ -927,7 +933,7 @@ pub(crate) const MAX_SERIES_KEYS: usize = 2 * crate::descriptor::MAX_CANDIDATES;
 pub(crate) struct Series {
     /// Pairs with per-site gauges.
     pairs: BTreeSet<SitePair>,
-    /// Triples with a `grid_route_candidate_info` series.
+    /// Triples admitted for candidate-info gauges and decision counters.
     models: BTreeSet<SiteModel>,
     /// Pairs seen past the cap; used to count each key only on its first withheld refresh.
     withheld_pairs: BTreeSet<SitePair>,
@@ -949,6 +955,11 @@ impl Series {
     /// Whether `key` was handed per-site gauges.
     fn has_pair(&self, key: &SitePair) -> bool {
         self.pairs.contains(key)
+    }
+
+    /// Whether `triple` already owns model-labelled series within the lifetime budget.
+    fn has_model(&self, triple: &SiteModel) -> bool {
+        self.models.contains(triple)
     }
 
     /// Notes `key` as withheld; returns `true` the first time it is seen past the cap.
@@ -2863,48 +2874,173 @@ mod tests {
     }
 
     #[test]
+    fn model_churn_on_an_admitted_pair_stops_registering_decision_counters_at_the_lifetime_cap() {
+        for live in [false, true] {
+            let recorder = Keyed::default();
+            metrics::with_local_recorder(&recorder, || {
+                let mut gauged = Gauged::new();
+                let store = LoadStore::new(Duration::from_secs(60));
+                let candidates = |round: usize| {
+                    validate_candidates(
+                        (0..crate::descriptor::MAX_CANDIDATES)
+                            .map(|index| cand(&format!("model-{round}-{index}"), "east", "pool"))
+                            .collect(),
+                    )
+                    .unwrap_or_else(|_| std::process::abort())
+                };
+                let build = |round, publication: &mut Gauged| {
+                    if live {
+                        RouteSnapshot::from_store(
+                            candidates(round),
+                            Arc::from("hub"),
+                            &mut Inputs {
+                                signals: &store,
+                                now_ms: 1_000,
+                                window_ms: 60_000,
+                                horizon_ms: 60_000,
+                                availability: &AvailabilitySettings::default(),
+                                learned: &mut publication.learned,
+                            },
+                        )
+                    } else {
+                        RouteSnapshot::from_static(candidates(round), Arc::from("hub"))
+                    }
+                    .published(publication)
+                };
+                let series = || {
+                    recorder
+                        .0
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .keys()
+                        .filter(|key| key.starts_with("grid_route_decisions_total{"))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                };
+                let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+                for round in 0..rounds {
+                    drop(build(round, &mut gauged));
+                }
+                let admitted = series();
+                assert_eq!(admitted.len(), 2 * MAX_SERIES_KEYS, "two counters per admitted model");
+                for round in rounds..rounds + 2 {
+                    let late = build(round, &mut gauged);
+                    assert_eq!(
+                        late.candidates.len(),
+                        crate::descriptor::MAX_CANDIDATES,
+                        "over-budget models remain routable"
+                    );
+                    for decisions in &late.decisions {
+                        decisions.record(false);
+                        decisions.record(true);
+                    }
+                    assert!(
+                        series() == admitted,
+                        "live={live}: renamed models cannot exceed the lifetime budget"
+                    );
+                }
+                let returned = build(0, &mut gauged).demote(&BTreeSet::from([Arc::from("pool")]));
+                let decision = returned.decisions.first().unwrap_or_else(|| std::process::abort());
+                decision.record(false);
+                decision.record(true);
+                assert!(series() == admitted, "returning models reuse their original series");
+                assert_eq!(
+                    recorder
+                        .counter("grid_route_decisions_total{site=east,cluster=pool,model=model-0-0,reason=routed}"),
+                    1
+                );
+                assert_eq!(
+                    recorder
+                        .counter("grid_route_decisions_total{site=east,cluster=pool,model=model-0-0,reason=fallback}"),
+                    1
+                );
+            });
+        }
+    }
+
+    #[test]
     fn over_cap_pairs_name_no_decision_counter_series() {
-        let recorder = Keyed::default();
-        metrics::with_local_recorder(&recorder, || {
-            let mut gauged = Gauged::new();
-            let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
-            for round in 0..rounds {
-                drop(RouteSnapshot::from_static(renamed("east", round), Arc::from("hub")).published(&mut gauged));
-            }
-            let store = LoadStore::new(Duration::from_secs(60));
-            let overcap = renamed("east", rounds);
-            let snapshot = RouteSnapshot::from_store(
-                overcap,
-                Arc::from("hub"),
-                &mut Inputs {
-                    signals: &store,
-                    now_ms: 1_000,
-                    window_ms: 60_000,
-                    horizon_ms: 60_000,
-                    availability: &AvailabilitySettings::default(),
-                    learned: &mut gauged.learned,
-                },
-            );
-            assert_eq!(
-                snapshot.candidates.len(),
-                crate::descriptor::MAX_CANDIDATES,
-                "over-cap pairs still route"
-            );
-            let renamed_late = format!("-{rounds}-");
-            let decision_series: Vec<_> = recorder
-                .0
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .keys()
-                .filter(|k| k.starts_with("grid_route_decisions_total{") && k.contains(&renamed_late))
-                .cloned()
-                .collect();
-            assert_eq!(
-                decision_series,
-                Vec::<String>::new(),
-                "over-cap pairs must not register decision counter series"
-            );
-        });
+        for live in [false, true] {
+            let recorder = Keyed::default();
+            metrics::with_local_recorder(&recorder, || {
+                let mut gauged = Gauged::new();
+                let rounds = MAX_SERIES_KEYS / crate::descriptor::MAX_CANDIDATES;
+                for round in 0..rounds {
+                    let tools = validate_candidates(
+                        (0..crate::descriptor::MAX_CANDIDATES)
+                            .map(|index| {
+                                let mut tool = cand(
+                                    &format!("tool-{round}-{index}"),
+                                    "east",
+                                    &format!("pool-{round}-{index}"),
+                                );
+                                tool.kind = CapabilityKind::McpTool;
+                                tool.publishes_load = false;
+                                tool
+                            })
+                            .collect(),
+                    )
+                    .unwrap_or_else(|_| std::process::abort());
+                    drop(RouteSnapshot::from_static(tools, Arc::from("hub")).published(&mut gauged));
+                }
+                assert_eq!(
+                    gauged.learned.series.pairs.len(),
+                    MAX_SERIES_KEYS,
+                    "pair budget is full"
+                );
+                assert!(gauged.learned.series.models.is_empty(), "tools consume no model budget");
+                let store = LoadStore::new(Duration::from_secs(60));
+                let overcap = validate_candidates(vec![cand("late-model", "east", "late-pool")])
+                    .unwrap_or_else(|_| std::process::abort());
+                let snapshot = if live {
+                    RouteSnapshot::from_store(
+                        overcap,
+                        Arc::from("hub"),
+                        &mut Inputs {
+                            signals: &store,
+                            now_ms: 1_000,
+                            window_ms: 60_000,
+                            horizon_ms: 60_000,
+                            availability: &AvailabilitySettings::default(),
+                            learned: &mut gauged.learned,
+                        },
+                    )
+                } else {
+                    RouteSnapshot::from_static(overcap, Arc::from("hub"))
+                }
+                .published(&mut gauged);
+                assert_eq!(snapshot.candidates.len(), 1, "an over-cap pair still routes");
+                assert!(
+                    !gauged
+                        .learned
+                        .series
+                        .has_pair(&(Arc::from("east"), Arc::from("late-pool"))),
+                    "the new pair is not admitted"
+                );
+                assert!(
+                    gauged.learned.series.has_model(&(
+                        Arc::from("east"),
+                        Arc::from("late-pool"),
+                        Arc::from("late-model"),
+                    )),
+                    "the inference model is admitted independently of its over-cap pair"
+                );
+                for decisions in &snapshot.decisions {
+                    decisions.record(false);
+                    decisions.record(true);
+                }
+                let decisions_registered = recorder
+                    .0
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .keys()
+                    .any(|key| key.starts_with("grid_route_decisions_total{"));
+                assert!(
+                    !decisions_registered,
+                    "live={live}: an admitted model on an over-cap pair must not register decision counters"
+                );
+            });
+        }
     }
 
     /// The series `from_store` publishes for one measured candidate at west, given `learned`.
