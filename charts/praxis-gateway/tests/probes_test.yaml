@@ -193,6 +193,15 @@ tests:
       - exists:
           path: spec.template.spec.containers[?(@.name == "praxis")].livenessProbe
 
+  - it: rejects a startup probe without a handler
+    set:
+      health:
+        startup:
+          periodSeconds: 5
+    asserts:
+      - failedTemplate:
+          errorPattern: "health.startup requires a handler: tcpSocket, httpGet, exec, or grpc"
+
   - it: runs the configured admin probe command for an image without curl or wget
     set:
       health:
@@ -262,6 +271,22 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "health.readiness must not probe Praxis /ready while the gateway forwards to backends"
+
+  - it: refuses a /ready startup probe when praxisConfig.byo.inline defines clusters
+    set:
+      praxisConfig.byo.inline: |
+        admin:
+          metrics_address: "127.0.0.1:9901"
+        listeners:
+          - name: default
+            address: "0.0.0.0:8080"
+        clusters:
+          - name: a
+            endpoints: ["10.0.0.1:80"]
+      health.startup.exec.command: [wget, -q, -O, /dev/null, "http://127.0.0.1:9901/ready"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "health.startup must not probe Praxis /ready while the gateway forwards to backends"
 
   - it: refuses a /ready probe when gridServing is on
     set:
