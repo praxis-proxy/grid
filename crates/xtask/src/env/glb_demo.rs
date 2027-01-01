@@ -12,6 +12,8 @@ use std::{
 };
 
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use tempfile::NamedTempFile;
 
 use super::{
     DemoMode, GlbDemoModeOptions, GlbDemoOptions, IngressMode, certs,
@@ -176,6 +178,18 @@ struct DemoOutcome {
     external_provider: Option<ExternalProviderProof>,
     /// Concise failure detail when the run did not complete successfully.
     error: Option<String>,
+}
+
+/// GLB Forge config and the run-scoped pinned manifest it consumes.
+struct MaterializedConfig {
+    /// Run-specific Forge config path.
+    path: PathBuf,
+    /// Pinned `MetalLB` manifest URL from the source topology.
+    metallb_url: String,
+    /// Pinned SHA-256 from the source topology.
+    metallb_sha256: String,
+    /// Run-specific verified manifest destination.
+    metallb_manifest: PathBuf,
 }
 
 // ---------------------------------------------------------------------------
@@ -397,9 +411,16 @@ fn prepare_setup(
     let root = super::demo_root(forge_config);
     eprintln!("Forge config: {}", forge_config.display());
     eprintln!("Demo root:    {}", root.display());
-    let resolved_config = materialize_config(forge_config, ingress_mode, external_provider.as_ref(), run_id)?;
+    let materialized = materialize_config(forge_config, ingress_mode, external_provider.as_ref(), run_id)?;
+    let resolved_config = materialized.path;
     let forge_state_dir = super::forge_config::state_dir_for_config(&resolved_config)?;
     fs::create_dir_all(&forge_state_dir)?;
+    eprintln!("Fetching pinned MetalLB manifest with transient-error retries");
+    fetch_pinned_manifest(
+        &materialized.metallb_url,
+        &materialized.metallb_sha256,
+        &materialized.metallb_manifest,
+    )?;
     eprintln!("Forge state:  {}", forge_state_dir.display());
     Ok(SetupContext {
         demo_root: root,
@@ -3156,17 +3177,136 @@ fn materialize_config(
     ingress_mode: IngressMode,
     external_provider: Option<&ExternalProviderDescriptor>,
     run_id: &str,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<MaterializedConfig, Box<dyn std::error::Error>> {
     let content = fs::read_to_string(source)?;
     let parent = source.parent().unwrap_or_else(|| Path::new("."));
     let output = parent.join(format!(".forge.resolved-{run_id}.yaml"));
     let state_dir = super::forge_config::state_dir_for_config(&output)?;
     let mut config: serde_yaml::Value =
         serde_yaml::from_str(&render_config(&content, ingress_mode, external_provider)?)?;
+    let run_name = output
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or("resolved Forge config must have a UTF-8 file stem")?;
+    let manifest_path = PathBuf::from(".forge").join(run_name).join("metallb-native.yaml");
+    let (metallb_url, metallb_sha256) = rewrite_metallb_url_step(&mut config, &manifest_path.to_string_lossy())?;
     super::forge_config::rewrite_exec_runtime_paths(&mut config, &state_dir);
     let rendered = serde_yaml::to_string(&config)?;
     fs::write(&output, rendered)?;
-    Ok(output)
+    Ok(MaterializedConfig {
+        path: output,
+        metallb_url,
+        metallb_sha256,
+        metallb_manifest: state_dir.join("metallb-native.yaml"),
+    })
+}
+
+/// Replace the source topology's pinned URL step with its run-local downloaded manifest.
+fn rewrite_metallb_url_step(
+    config: &mut serde_yaml::Value,
+    manifest_path: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let stacks = config
+        .get_mut("spec")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(|spec| spec.get_mut(yaml_key("stacks")))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or("Forge config has no spec.stacks mapping")?;
+    let metallb = stacks
+        .get_mut(yaml_key("metallb"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or("Forge config has no metallb stack")?;
+    let steps = metallb
+        .get_mut(yaml_key("steps"))
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .ok_or("Forge metallb stack has no steps sequence")?;
+    let fetch = steps.first().ok_or("Forge metallb stack has no manifest step")?;
+    let fetch = fetch
+        .as_mapping()
+        .ok_or("Forge metallb manifest step must be a mapping")?;
+    if fetch.get(yaml_key("type")).and_then(serde_yaml::Value::as_str) != Some("url") {
+        return Err("Forge metallb first step must be the pinned URL fetch".into());
+    }
+    let url = fetch
+        .get(yaml_key("url"))
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or("Forge metallb URL step has no URL")?
+        .to_owned();
+    let sha256 = fetch
+        .get(yaml_key("sha256"))
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or("Forge metallb URL step has no SHA-256")?
+        .to_owned();
+
+    let mut manifest = serde_yaml::Mapping::new();
+    manifest.insert(yaml_key("type"), serde_yaml::Value::String("manifest".to_owned()));
+    manifest.insert(yaml_key("path"), serde_yaml::Value::String(manifest_path.to_owned()));
+    let Some(fetch_step) = steps.first_mut() else {
+        return Err("Forge metallb stack lost its manifest step".into());
+    };
+    *fetch_step = serde_yaml::Value::Mapping(manifest);
+    Ok((url, sha256))
+}
+
+/// Download a pinned manifest with curl's transient HTTP/transport retries, then atomically publish it.
+fn fetch_pinned_manifest(
+    url: &str,
+    expected_sha256: &str,
+    destination: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MAX_MANIFEST_BYTES: u64 = 1_048_576;
+
+    let parent = destination
+        .parent()
+        .ok_or("MetalLB manifest destination has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let temporary = NamedTempFile::new_in(parent)?;
+    let output = Command::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--noproxy",
+            "127.0.0.1,::1,localhost",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "15",
+            "--retry",
+            "3",
+            "--retry-max-time",
+            "20",
+            "--retry-connrefused",
+            "--max-filesize",
+            "1048576",
+            "--output",
+        ])
+        .arg(temporary.path())
+        .arg(url)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "curl failed fetching pinned MetalLB manifest after retries (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+
+    let content = fs::read(temporary.path())?;
+    if u64::try_from(content.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
+        return Err(format!("downloaded MetalLB manifest exceeds {MAX_MANIFEST_BYTES} bytes").into());
+    }
+    let actual_sha256 = hex::encode(Sha256::digest(&content));
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "downloaded MetalLB manifest SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+        )
+        .into());
+    }
+    temporary.persist(destination)?;
+    Ok(())
 }
 
 /// Render image overrides and optional provider integration into one Forge configuration.
@@ -3630,11 +3770,213 @@ mod setup_tests {
         reason = "tests"
     )]
     mod inner {
+        use std::{
+            io::{Read as _, Write as _},
+            net::{TcpListener, TcpStream},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            thread::{self, JoinHandle},
+        };
+
         use super::*;
 
         /// Repository root from the xtask crate directory.
         fn workspace_root() -> PathBuf {
             crate::workspace_root().to_path_buf()
+        }
+
+        /// Local HTTP responder used to exercise curl's retry behavior without network access.
+        struct HttpResponder {
+            url: String,
+            requests: Arc<AtomicUsize>,
+            stop: Arc<AtomicBool>,
+            worker: Option<JoinHandle<()>>,
+        }
+
+        impl Drop for HttpResponder {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(worker) = self.worker.take() {
+                    drop(worker.join());
+                }
+            }
+        }
+
+        /// Start a small local HTTP responder with one status per request.
+        fn http_responder(statuses: Vec<u16>, body: Vec<u8>) -> Result<HttpResponder, Box<dyn std::error::Error>> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let address = listener.local_addr()?;
+            let requests = Arc::new(AtomicUsize::new(0));
+            let requests_for_worker = Arc::clone(&requests);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_worker = Arc::clone(&stop);
+            let worker = thread::spawn(move || {
+                while !stop_for_worker.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let request_index = requests_for_worker.fetch_add(1, Ordering::Relaxed);
+                            let status = statuses.get(request_index).copied().unwrap_or(599);
+                            if serve_http_response(stream, status, &body).is_err() {
+                                break;
+                            }
+                        },
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::park_timeout(Duration::from_millis(10));
+                        },
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(HttpResponder {
+                url: format!("http://{address}/metallb.yaml"),
+                requests,
+                stop,
+                worker: Some(worker),
+            })
+        }
+
+        /// Read one HTTP request and return its selected response.
+        fn serve_http_response(mut stream: TcpStream, status: u16, body: &[u8]) -> std::io::Result<()> {
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while request.len() < 8192 {
+                let read = stream.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let (reason, response_body) = match status {
+                200 => ("OK", body),
+                404 => ("Not Found", b"not found".as_slice()),
+                503 => ("Service Unavailable", b"".as_slice()),
+                _ => ("Unknown", b"unexpected status".as_slice()),
+            };
+            let response_header = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 0\r\n\r\n",
+                response_body.len()
+            );
+            stream.write_all(response_header.as_bytes())?;
+            stream.write_all(response_body)
+        }
+
+        #[test]
+        fn metallb_url_step_becomes_a_run_scoped_local_manifest() -> Result<(), Box<dyn std::error::Error>> {
+            let source = workspace_root().join("tests/e2e/topologies/grid-glb-demo/forge.yaml");
+            let mut config: serde_yaml::Value = serde_yaml::from_slice(&fs::read(source)?)?;
+            let path = ".forge/.forge.resolved-test/metallb-native.yaml";
+            let (url, sha256) = rewrite_metallb_url_step(&mut config, path)?;
+            assert_eq!(
+                url,
+                "https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml"
+            );
+            assert_eq!(
+                sha256,
+                "951065e85692aa106f1bb5d5a487d9306154923a794ab1d82122881cbaf588e4"
+            );
+            let steps = config
+                .get("spec")
+                .and_then(|value| value.get("stacks"))
+                .and_then(|value| value.get("metallb"))
+                .and_then(|value| value.get("steps"))
+                .and_then(serde_yaml::Value::as_sequence)
+                .ok_or("rendered metallb stack must have steps")?;
+            assert_eq!(
+                steps.len(),
+                3,
+                "the download replacement preserves the rest of the stack"
+            );
+            assert_eq!(
+                steps[0].get("type").and_then(serde_yaml::Value::as_str),
+                Some("manifest")
+            );
+            assert_eq!(steps[0].get("path").and_then(serde_yaml::Value::as_str), Some(path));
+            assert_eq!(steps[1].get("type").and_then(serde_yaml::Value::as_str), Some("wait"));
+            assert_eq!(
+                steps[2].get("type").and_then(serde_yaml::Value::as_str),
+                Some("metallb-auto-pool")
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn metallb_fetch_retries_one_http_503_and_publishes_verified_manifest() -> Result<(), Box<dyn std::error::Error>>
+        {
+            let content = b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: retry-fixture\n";
+            let responder = http_responder(vec![503, 200], content.to_vec())?;
+            let directory = tempfile::tempdir()?;
+            let destination = directory.path().join("metallb-native.yaml");
+            let checksum = hex::encode(Sha256::digest(content));
+            fetch_pinned_manifest(&responder.url, &checksum, &destination)?;
+            assert_eq!(responder.requests.load(Ordering::Relaxed), 2);
+            assert_eq!(fs::read(destination)?, content);
+            Ok(())
+        }
+
+        #[test]
+        fn metallb_fetch_surfaces_permanent_http_failure_without_publishing_file()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let responder = http_responder(vec![404], Vec::new())?;
+            let directory = tempfile::tempdir()?;
+            let destination = directory.path().join("metallb-native.yaml");
+            let error = fetch_pinned_manifest(&responder.url, &"0".repeat(64), &destination)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("404"), "the final curl HTTP error must be preserved");
+            assert_eq!(responder.requests.load(Ordering::Relaxed), 1);
+            assert!(
+                !destination.exists(),
+                "failed downloads must not create the manifest applied by Forge"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn metallb_fetch_surfaces_transient_error_after_retry_budget_without_publishing_file()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let responder = http_responder(vec![503, 503, 503, 503], Vec::new())?;
+            let directory = tempfile::tempdir()?;
+            let destination = directory.path().join("metallb-native.yaml");
+            let error = fetch_pinned_manifest(&responder.url, &"0".repeat(64), &destination)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("503"),
+                "the exhausted retry error must retain the HTTP status"
+            );
+            assert_eq!(
+                responder.requests.load(Ordering::Relaxed),
+                4,
+                "three retries follow the initial request"
+            );
+            assert!(
+                !destination.exists(),
+                "exhausted downloads must not create the manifest applied by Forge"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn metallb_fetch_rejects_checksum_mismatch_without_publishing_file() -> Result<(), Box<dyn std::error::Error>> {
+            let responder = http_responder(vec![200], b"changed manifest".to_vec())?;
+            let directory = tempfile::tempdir()?;
+            let destination = directory.path().join("metallb-native.yaml");
+            let error = fetch_pinned_manifest(&responder.url, &"0".repeat(64), &destination)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("SHA-256 mismatch"));
+            assert!(
+                !destination.exists(),
+                "a bad checksum must never be passed to the manifest step"
+            );
+            Ok(())
         }
 
         #[test]
