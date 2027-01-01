@@ -3264,7 +3264,47 @@ fn config_enrolls(config: &crate::operator_config::Snapshot) -> bool {
     config.site_seen
 }
 
-/// Create a self-signed CA and site certificate when neither Secret exists.
+/// Incomplete self-signing operation on an operator-created CA.
+const PENDING_SITE: &str = "grid.praxis.fast/pending-self-signed-site";
+
+/// Bind recovery to this network instance, its Secret references, site and CA.
+fn pending_site(network: &GridNetwork, site: &str, ca: &Secret) -> Option<String> {
+    let uid = network.metadata.uid.as_deref().filter(|uid| !uid.is_empty())?;
+    let tls = &network.spec.tls;
+    let ca_ref = tls.ca_secret_ref.as_ref()?;
+    let site_ref = tls.site_secret_ref.as_ref()?;
+    let fingerprint = certs::canonical_fingerprint(secret_pem(ca, "ca.crt")?).ok()?;
+    Some(format!(
+        "{uid}/{}/{}/{}/{}/{site}/{fingerprint}",
+        ca_ref.namespace, ca_ref.name, site_ref.namespace, site_ref.name
+    ))
+}
+
+/// Borrow a PEM field without copying secret data.
+fn secret_pem<'secret>(secret: &'secret Secret, key: &str) -> Option<&'secret str> {
+    std::str::from_utf8(&secret.data.as_ref()?.get(key)?.0).ok()
+}
+
+/// Retire the marker after either writer creates the site identity. A concurrent
+/// change to the CA invalidates this patch.
+async fn complete_self_signing(api: &Api<Secret>, ca: &Secret) -> Result<(), OperatorError> {
+    if ca
+        .metadata
+        .annotations
+        .as_ref()
+        .is_none_or(|annotations| !annotations.contains_key(PENDING_SITE))
+    {
+        return Ok(());
+    }
+    let (Some(name), Some(version)) = (&ca.metadata.name, &ca.metadata.resource_version) else {
+        return Ok(());
+    };
+    let patch = json!({"metadata":{"resourceVersion":version,"annotations":{(PENDING_SITE):null}}});
+    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
+    Ok(())
+}
+
+/// Create a new CA and site identity or finish this network's interrupted pair.
 ///
 /// Generates both together so the CA is available for signing the site
 /// certificate. Never replaces an existing CA: one that enrollment or bootstrap
@@ -3294,10 +3334,25 @@ async fn ensure_tls_secrets(
     let ca_api: Api<Secret> = Api::namespaced(client.clone(), &ca_ref.namespace);
     let site_api: Api<Secret> = Api::namespaced(client.clone(), &site_ref.namespace);
 
-    let ca_exists = ca_api.get_opt(&ca_ref.name).await?.is_some();
+    let existing = ca_api.get_opt(&ca_ref.name).await?;
     let site_exists = site_api.get_opt(&site_ref.name).await?.is_some();
 
-    let mut action = tls_secrets_action(ca_exists, site_exists);
+    let site_name = issued_site_name(network, this_site);
+    let mut action = tls_secrets_action(existing.is_some(), site_exists);
+    if let (Some(ca), Some(site)) = (&existing, &site_name)
+        && let Some(marker) = ca
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(PENDING_SITE))
+        && pending_site(network, site, ca).as_ref() == Some(marker)
+    {
+        if site_exists {
+            complete_self_signing(&ca_api, ca).await?;
+        } else {
+            action = TlsSecrets::Create;
+        }
+    }
     if action == TlsSecrets::Create {
         let created = network.metadata.creation_timestamp.as_ref().map(|at| at.0.as_second());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -3327,7 +3382,7 @@ async fn ensure_tls_secrets(
         return Ok(None);
     }
 
-    let Some(site_name) = issued_site_name(network, this_site) else {
+    let Some(site_name) = site_name else {
         // The network name is a Kubernetes object name, which may carry dots and run to 253
         // characters, so it is not always a site name. Self-signing is a convenience; refusing
         // it leaves the site to enroll rather than failing every later step in this reconcile.
@@ -3337,26 +3392,33 @@ async fn ensure_tls_secrets(
         );
         return Ok(None);
     };
-    let ca = certs::generate_ca("grid-ca")?;
+    let (ca, checkpoint) = if let Some(ca) = existing {
+        let key = secret_pem(&ca, "ca.key")
+            .ok_or_else(|| OperatorError::InvalidResource("pending grid CA has no usable key".to_owned()))?;
+        let certificate = secret_pem(&ca, "ca.crt")
+            .ok_or_else(|| OperatorError::InvalidResource("pending grid CA has no usable certificate".to_owned()))?;
+        (certs::load_ca("grid-ca", key, certificate)?, ca)
+    } else {
+        let ca = certs::generate_ca("grid-ca")?;
+        let mut secret = secret::build(&ca_ref.name, &ca_ref.namespace, secret::ca_secret_data(&ca));
+        if let Some(marker) = pending_site(network, &site_name, &secret) {
+            secret.metadata.annotations = Some(BTreeMap::from([(PENDING_SITE.to_owned(), marker)]));
+        }
+        let Some(created) = create_secret(&ca_api, secret).await? else {
+            tracing::debug!(ca = %ca_ref.name, "another writer created the grid CA");
+            return Ok(None);
+        };
+        (ca, created)
+    };
     let site_cert = certs::generate_site_cert(&ca, &site_name)?;
-
-    // Another writer, such as enrollment, stored its CA first: it is the grid's, and a
-    // site identity from this one would not chain to it.
-    if !create_secret(
-        &ca_api,
-        secret::build(&ca_ref.name, &ca_ref.namespace, secret::ca_secret_data(&ca)),
-    )
-    .await?
-    {
-        tracing::debug!(ca = %ca_ref.name, "another writer created the grid CA; not self-signing a site identity");
-        return Ok(None);
-    }
     let site = secret::build(
         &site_ref.name,
         &site_ref.namespace,
         secret::site_cert_secret_data(&site_cert),
     );
-    if create_secret(&site_api, site).await? {
+    let created = create_secret(&site_api, site).await?.is_some();
+    complete_self_signing(&ca_api, &checkpoint).await?;
+    if created {
         info!(ca = %ca_ref.name, site = %site_ref.name, "created a self-signed grid CA and site identity");
     } else {
         tracing::warn!(
@@ -3369,12 +3431,11 @@ async fn ensure_tls_secrets(
     Ok(None)
 }
 
-/// Create `secret`, returning whether this call created it: a Secret another writer
-/// created first is never overwritten.
-async fn create_secret(api: &Api<Secret>, secret: Secret) -> Result<bool, OperatorError> {
+/// Return the created Secret or `None` when a competing writer won.
+async fn create_secret(api: &Api<Secret>, secret: Secret) -> Result<Option<Secret>, OperatorError> {
     match api.create(&kube::api::PostParams::default(), &secret).await {
-        Ok(_) => Ok(true),
-        Err(kube::Error::Api(response)) if response.code == 409 => Ok(false),
+        Ok(created) => Ok(Some(created)),
+        Err(kube::Error::Api(response)) if response.code == 409 => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -10425,6 +10486,62 @@ mod tests {
             config_enrolls(&deleted),
             "a config deleted after it named this site still holds off"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_original_network_can_finish_an_interrupted_self_signed_pair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CA_PATH: &str = "/api/v1/namespaces/grid-system/secrets/grid-ca";
+        const SITE_PATH: &str = "/api/v1/namespaces/grid-system/secrets/site-tls";
+        let mut network: GridNetwork = serde_json::from_value(json!({
+            "apiVersion":"grid.praxis.fast/v1alpha1","kind":"GridNetwork",
+            "metadata":{"name":"grid","uid":"original","creationTimestamp":"2020-01-01T00:00:00Z"},
+            "spec":{"tls":{"caSecretRef":{"name":"grid-ca","namespace":"grid-system"},"siteSecretRef":{"name":"site-tls","namespace":"grid-system"}}}
+        }))?;
+        let initial = status_harness::FakeApi::new();
+        Box::pin(ensure_tls_secrets(
+            &network,
+            &initial.client("grid-system"),
+            Some("east"),
+            false,
+        ))
+        .await?;
+        let checkpoint = initial
+            .writes()
+            .into_iter()
+            .find(|write| {
+                write.method == "POST"
+                    && write.body.pointer("/metadata/name").and_then(Value::as_str) == Some("grid-ca")
+            })
+            .ok_or("CA write missing")?
+            .body;
+        let original: Secret = serde_json::from_value(checkpoint.clone())?;
+        let api = status_harness::FakeApi::new();
+        api.put(CA_PATH, checkpoint.clone());
+        let client = api.client("grid-system");
+        network.metadata.uid = Some("other".to_owned());
+        Box::pin(ensure_tls_secrets(&network, &client, Some("east"), false)).await?;
+        network.metadata.uid = Some("original".to_owned());
+        Box::pin(ensure_tls_secrets(&network, &client, Some("east"), true)).await?;
+        Box::pin(ensure_tls_secrets(&network, &client, Some("west"), false)).await?;
+        assert!(api.writes().is_empty());
+        Box::pin(ensure_tls_secrets(&network, &client, Some("east"), false)).await?;
+        let ca: Secret = serde_json::from_value(api.get(CA_PATH).ok_or("CA missing")?)?;
+        let leaf: Secret = serde_json::from_value(api.get(SITE_PATH).ok_or("site missing")?)?;
+        assert!(ca.data == original.data);
+        certs::verify_issued_by(
+            secret_pem(&ca, "ca.crt").ok_or("certificate missing")?,
+            secret_pem(&leaf, "tls.crt").ok_or("leaf missing")?,
+        )?;
+        api.remove(SITE_PATH);
+        Box::pin(ensure_tls_secrets(&network, &client, Some("east"), false)).await?;
+        assert!(api.get(SITE_PATH).is_none());
+        api.put(CA_PATH, checkpoint);
+        api.win_create_race(SITE_PATH,json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"site-tls","namespace":"grid-system","uid":"winner"}}));
+        Box::pin(ensure_tls_secrets(&network, &client, Some("east"), false)).await?;
+        let winner = api.get(SITE_PATH).ok_or("winner missing")?;
+        assert_eq!(winner.pointer("/metadata/uid").and_then(Value::as_str), Some("winner"));
+        Ok(())
     }
 
     /// What `ensure_tls_secrets` writes, after a restart that lost the config, beside a

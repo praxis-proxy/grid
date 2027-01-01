@@ -904,7 +904,7 @@ fn foreign_manager(meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Object
 enum ServingCert {
     /// No Secret by that name.
     Absent,
-    /// The Secret exists without a UTF-8 `tls.crt` or without a `tls.key`.
+    /// The Secret lacks a usable serving certificate and matching private key.
     Unusable,
     /// The Secret's `tls.crt` PEM.
     Pem(String),
@@ -924,15 +924,16 @@ async fn load_serving_cert(
     Ok((serving_cert(secret.data.as_ref()), foreign))
 }
 
-/// Classify Secret data: usable only with a UTF-8 `tls.crt` and a non-empty `tls.key`.
+/// Keep a serving leaf only when its private key matches.
 fn serving_cert(data: Option<&std::collections::BTreeMap<String, k8s_openapi::ByteString>>) -> ServingCert {
-    let has_key = data
-        .and_then(|data| data.get("tls.key"))
-        .is_some_and(|key| !key.0.is_empty());
-    data.and_then(|data| data.get("tls.crt"))
-        .and_then(|cert| String::from_utf8(cert.0.clone()).ok())
-        .filter(|_| has_key)
-        .map_or(ServingCert::Unusable, ServingCert::Pem)
+    let value = |key: &str| data?.get(key).map(|item| item.0.as_slice());
+    let certificate = value("tls.crt");
+    if !pair_matches(value("tls.key"), certificate) {
+        return ServingCert::Unusable;
+    }
+    certificate
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map_or(ServingCert::Unusable, |pem| ServingCert::Pem(pem.to_owned()))
 }
 
 /// Common name on the enrollment serving certificate.
@@ -1588,11 +1589,26 @@ mod tests {
     #[test]
     fn serving_cert_needs_both_halves() {
         let bytes = |text: &str| k8s_openapi::ByteString(text.as_bytes().to_vec());
-        let pair = BTreeMap::from([
-            ("tls.crt".to_owned(), bytes("cert")),
-            ("tls.key".to_owned(), bytes("key")),
-        ]);
-        assert!(matches!(serving_cert(Some(&pair)), ServingCert::Pem(pem) if pem == "cert"));
+        let requested = names(&["enroll.grid.svc"]);
+        let leaf = certs::generate_dns_only_cert(&CA, SERVING_COMMON_NAME, &requested).expect("serving leaf");
+        let different =
+            certs::generate_dns_only_cert(&CA, SERVING_COMMON_NAME, &requested).expect("different serving leaf");
+        let pair = |key: &str| {
+            BTreeMap::from([
+                ("tls.crt".to_owned(), bytes(&leaf.cert_pem)),
+                ("tls.key".to_owned(), bytes(key)),
+            ])
+        };
+        assert!(!needs_issue(
+            false,
+            &serving_cert(Some(&pair(&leaf.key_pem))),
+            &requested
+        ));
+        for invalid in ["invalid", "", different.key_pem.as_str()] {
+            let current = serving_cert(Some(&pair(invalid)));
+            assert!(matches!(current, ServingCert::Unusable));
+            assert!(needs_issue(false, &current, &requested));
+        }
         for data in [
             BTreeMap::from([("tls.crt".to_owned(), bytes("cert"))]),
             BTreeMap::from([("tls.crt".to_owned(), bytes("cert")), ("tls.key".to_owned(), bytes(""))]),
