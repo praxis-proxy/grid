@@ -367,11 +367,17 @@ impl ReadinessStore {
 
     /// Record a scrape's latency counters and return the latency series it publishes.
     #[expect(clippy::significant_drop_tightening, reason = "the guard covers one whole update")]
-    pub(crate) fn record_latency(&self, key: &str, observations: &[Observation], now: Instant) -> Vec<Observation> {
+    pub(crate) fn record_latency(
+        &self,
+        key: &str,
+        observations: &[Observation],
+        ready_names: &[&str],
+        now: Instant,
+    ) -> Vec<Observation> {
         // Built before locking, so the store is held only to append it.
         let snapshot = crate::latency::Snapshot::of(observations);
         // The counters carry no pool label, so an EPP serving several pools proves nothing.
-        let attributable = !serves_several_pools(observations);
+        let attributable = !serves_several_pools(observations, ready_names);
         let mut probes = self.probes();
         let probe = probes.entry(key.to_owned()).or_default();
         // Progress is only as recent as the scrape it is measured from: a delta against a
@@ -756,8 +762,9 @@ pub(crate) fn in_flight(
     observations: &[Observation],
     ready: Option<f64>,
     pool: Option<&str>,
+    ready_names: &[&str],
 ) -> Option<(f64, InFlightSource)> {
-    let counted = (!serves_several_pools(observations))
+    let counted = (!serves_several_pools(observations, ready_names))
         .then(|| epp_count(observations))
         .flatten();
     // No fresh endpoint means the averages are frozen at their last value: unknown, not idle.
@@ -803,16 +810,22 @@ fn epp_count(observations: &[Observation]) -> Option<f64> {
 
 /// Whether the EPP reports more than one pool or namespace, so its unlabeled per-endpoint
 /// count cannot be attributed to one pool.
-fn serves_several_pools(observations: &[Observation]) -> bool {
-    let distinct = |metrics: &[&str], label: &str| {
-        observations
-            .iter()
-            .filter(|o| metrics.contains(&o.metric.as_str()))
-            .filter_map(|o| o.labels.get(label))
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-    };
-    distinct(&DEFAULT_READY_ENDPOINTS, "name") > 1 || distinct(&[EPP_IN_FLIGHT], "namespace") > 1
+fn serves_several_pools(observations: &[Observation], ready_names: &[&str]) -> bool {
+    fn distinct<Label: PartialEq>(mut labels: impl Iterator<Item = Label>) -> bool {
+        labels.next().is_some_and(|first| labels.any(|other| other != first))
+    }
+    // Kubernetes pool names are namespace-scoped. Two readiness rows can therefore
+    // prove separate pools even when only one namespace has active in-flight series.
+    let ready = observations
+        .iter()
+        .filter(|o| ready_names.contains(&o.metric.as_str()) || DEFAULT_READY_ENDPOINTS.contains(&o.metric.as_str()));
+    let namespaces = observations
+        .iter()
+        .filter(|o| o.metric == EPP_IN_FLIGHT)
+        .filter_map(|o| o.labels.get("namespace"));
+    distinct(ready.clone().filter_map(|o| o.labels.get("name")))
+        || distinct(ready.filter_map(|o| o.labels.get("namespace")))
+        || distinct(namespaces)
 }
 
 /// Requests the EPP's flow control holds for `pool`, 0 when it exports none.
@@ -1033,7 +1046,7 @@ mod tests {
     /// Record `observations` as the signals loop does, and return the verdict.
     fn scrape_at(store: &ReadinessStore, observations: &[Observation], now: Instant) -> Option<Reason> {
         let ready = ready_endpoints(observations, &DEFAULT_READY_ENDPOINTS, Some("qwen3"));
-        store.record_latency("p", observations, now);
+        store.record_latency("p", observations, &DEFAULT_READY_ENDPOINTS, now);
         store.record_success("p", ready, None, observations.to_vec(), now);
         reason(store, now)
     }
@@ -1406,24 +1419,24 @@ mod tests {
         ];
         let mut observations = vec![counted("a", "ns", "p", 7.0), counted("b", "ns", "p", 5.0)];
         assert_eq!(
-            in_flight(&observations, Some(2.0), None),
+            in_flight(&observations, Some(2.0), None, &DEFAULT_READY_ENDPOINTS),
             Some((12.0, InFlightSource::Epp)),
             "the EPP's count alone"
         );
         observations.extend(averages.clone());
         assert_eq!(
-            in_flight(&observations, Some(1.0), Some("qwen3")),
+            in_flight(&observations, Some(1.0), Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             Some((12.0, InFlightSource::Epp)),
             "12 counted is above (6 + 1.5) x 1"
         );
         let restarted = [vec![counted("a", "ns", "p", 0.0)], averages.to_vec()].concat();
         assert_eq!(
-            in_flight(&restarted, Some(2.0), Some("qwen3")),
+            in_flight(&restarted, Some(2.0), Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             Some((15.0, InFlightSource::EngineAverages)),
             "an EPP restart reading 0 is floored by (6 + 1.5) x 2"
         );
         assert_eq!(
-            in_flight(&averages, Some(2.0), Some("qwen3")),
+            in_flight(&averages, Some(2.0), Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             Some((15.0, InFlightSource::EngineAverages)),
             "the averages alone"
         );
@@ -1437,7 +1450,7 @@ mod tests {
             counted("b", "ns", "first", 2.0),
         ];
         assert_eq!(
-            in_flight(&observations, None, None),
+            in_flight(&observations, None, None, &DEFAULT_READY_ENDPOINTS),
             Some((6.0, InFlightSource::Epp)),
             "4 + 2, not 9"
         );
@@ -1447,7 +1460,7 @@ mod tests {
     fn in_flight_adds_requests_flow_control_holds_for_the_pool() {
         let observations = [counted("a", "ns", "p", 3.0), queued("qwen3", 4.0), queued("other", 9.0)];
         assert_eq!(
-            in_flight(&observations, None, Some("qwen3")),
+            in_flight(&observations, None, Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             Some((7.0, InFlightSource::Epp)),
             "3 dispatched plus 4 held for qwen3, not other's 9"
         );
@@ -1463,9 +1476,24 @@ mod tests {
             sample("llm_d_epp_average_queue_size", "qwen3", 1.0),
         ];
         assert_eq!(
-            in_flight(&observations, Some(2.0), Some("qwen3")),
+            in_flight(&observations, Some(2.0), Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             Some((8.0, InFlightSource::EngineAverages)),
             "the unlabeled count covers both pools, so (3 + 1) x 2 for qwen3"
+        );
+    }
+
+    #[test]
+    fn pool_attribution_uses_inflight_namespaces_when_readiness_only_names_one_pool() {
+        let samples = [
+            counted("a", "ns-a", "producer", 50.0),
+            counted("b", "ns-b", "producer", 50.0),
+            sample("custom_ready", "qwen3", 2.0),
+            sample("llm_d_epp_average_running_requests", "qwen3", 3.0),
+            sample("llm_d_epp_average_queue_size", "qwen3", 1.0),
+        ];
+        assert_eq!(
+            in_flight(&samples, Some(2.0), Some("qwen3"), &["custom_ready"]),
+            Some((8.0, InFlightSource::EngineAverages))
         );
     }
 
@@ -1475,19 +1503,23 @@ mod tests {
             sample("llm_d_epp_average_running_requests", "qwen3", 6.0),
             sample("llm_d_epp_average_queue_size", "qwen3", 1.5),
         ];
-        assert_eq!(in_flight(&averages, None, None), None, "no endpoint count, no estimate");
         assert_eq!(
-            in_flight(&averages, Some(0.0), Some("qwen3")),
+            in_flight(&averages, None, None, &DEFAULT_READY_ENDPOINTS),
+            None,
+            "no endpoint count, no estimate"
+        );
+        assert_eq!(
+            in_flight(&averages, Some(0.0), Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             None,
             "no fresh endpoint behind frozen averages"
         );
         assert_eq!(
-            in_flight(&averages[..1], Some(2.0), None),
+            in_flight(&averages[..1], Some(2.0), None, &DEFAULT_READY_ENDPOINTS),
             None,
             "a missing average is not zero"
         );
         assert_eq!(
-            in_flight(&[queued("qwen3", 4.0)], None, Some("qwen3")),
+            in_flight(&[queued("qwen3", 4.0)], None, Some("qwen3"), &DEFAULT_READY_ENDPOINTS),
             None,
             "a queue alone is no count"
         );
@@ -1518,26 +1550,26 @@ mod tests {
             obs
         };
         // One pool: a baseline, then a window with 100 requests in it publishes.
-        store.record_latency("one", &counters(10.0, 1), start);
+        store.record_latency("one", &counters(10.0, 1), &DEFAULT_READY_ENDPOINTS, start);
         assert!(
             !store
-                .record_latency("one", &counters(110.0, 1), start + STEP)
+                .record_latency("one", &counters(110.0, 1), &DEFAULT_READY_ENDPOINTS, start + STEP)
                 .is_empty(),
             "a single-pool EPP publishes its ratio"
         );
         // Two pools, same counters: the request totals carry no pool label, so the figure
         // belongs to no single provider and nothing is published.
-        store.record_latency("two", &counters(10.0, 2), start);
+        store.record_latency("two", &counters(10.0, 2), &DEFAULT_READY_ENDPOINTS, start);
         assert!(
             store
-                .record_latency("two", &counters(110.0, 2), start + STEP)
+                .record_latency("two", &counters(110.0, 2), &DEFAULT_READY_ENDPOINTS, start + STEP)
                 .is_empty(),
             "a figure summed across pools is not this provider's latency"
         );
         // History was kept while unattributable, so one pool again publishes at once.
         assert!(
             !store
-                .record_latency("two", &counters(210.0, 1), start + STEP * 2)
+                .record_latency("two", &counters(210.0, 1), &DEFAULT_READY_ENDPOINTS, start + STEP * 2)
                 .is_empty(),
             "the baseline survived, so the next single-pool scrape publishes"
         );
@@ -1578,8 +1610,8 @@ mod tests {
         // Inside the window, an answering engine proves pods exist whatever the collector does.
         let answering = ReadinessStore::default();
         assert_eq!(answering.thawed("p", Some(2.0), true, start), Some(2.0));
-        answering.record_latency("p", &saturated(2.0, 100.0), start);
-        answering.record_latency("p", &saturated(2.0, 140.0), start + STEP);
+        answering.record_latency("p", &saturated(2.0, 100.0), &DEFAULT_READY_ENDPOINTS, start);
+        answering.record_latency("p", &saturated(2.0, 140.0), &DEFAULT_READY_ENDPOINTS, start + STEP);
         assert_eq!(
             answering.thawed("p", Some(2.0), false, start + STEP),
             Some(2.0),
