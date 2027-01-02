@@ -7616,17 +7616,17 @@ fn terminate_trust_process_group(child: &mut Child, label: &str) -> Result<(), S
         child
             .try_wait()
             .map_err(|error| format!("wait for {label} while reaping descendants: {error}"))?;
-        if !trust_process_group_exists(child)? {
-            break;
+        if trust_process_group_stopped(child)? {
+            return Ok(());
         }
         std::thread::park_timeout(Duration::from_millis(25));
     }
-    if trust_process_group_exists(child)? {
-        return Err(format!(
-            "{label} process group {process_id} remained after TERM and KILL"
-        ));
+    if trust_process_group_stopped(child)? {
+        return Ok(());
     }
-    Ok(())
+    Err(format!(
+        "{label} process group {process_id} remained after TERM and KILL"
+    ))
 }
 
 /// Signal the process group whose ID is the direct child's process ID.
@@ -7646,6 +7646,70 @@ fn trust_process_group_exists(child: &Child) -> Result<bool, String> {
         Err(Errno::SRCH) => Ok(false),
         Err(error) => Err(format!("check trust-patch process group {}: {error}", child.id())),
     }
+}
+
+/// Check that the group is gone or that its remaining Linux members have all exited.
+#[cfg(unix)]
+fn trust_process_group_stopped(child: &Child) -> Result<bool, String> {
+    if !trust_process_group_exists(child)? {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_process_group_zombie_only(Pid::from_child(child))
+            .map_err(|error| format!("inspect trust-patch process group {}: {error}", child.id()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(false)
+}
+
+/// Verify that a Linux group contains zombies and no live processes.
+#[cfg(target_os = "linux")]
+fn linux_process_group_zombie_only(group: Pid) -> std::io::Result<bool> {
+    let mut found_zombie = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .is_none()
+        {
+            continue;
+        }
+        let Some((process_group, zombie)) = linux_process_group_and_zombie(&entry.path().join("stat"))? else {
+            continue;
+        };
+        if process_group == group.as_raw_pid() {
+            if !zombie {
+                return Ok(false);
+            }
+            found_zombie = true;
+        }
+    }
+    Ok(found_zombie)
+}
+
+/// Read a Linux process group and whether all threads of the process have exited.
+#[cfg(target_os = "linux")]
+fn linux_process_group_and_zombie(stat_path: &std::path::Path) -> std::io::Result<Option<(i32, bool)>> {
+    let bytes = match std::fs::read(stat_path) {
+        Ok(bytes) => bytes,
+        Err(error) if matches!(Errno::from_io_error(&error), Some(Errno::NOENT | Errno::SRCH)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let invalid_stat = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid /proc process stat");
+    let stat = String::from_utf8_lossy(&bytes);
+    let (_, fields) = stat.rsplit_once(") ").ok_or_else(invalid_stat)?;
+    let mut fields = fields.split_ascii_whitespace();
+    let state = fields.next().ok_or_else(invalid_stat)?;
+    // /proc/PID/stat fields 5 (pgrp) and 20 (num_threads) follow state at field 3.
+    let group = fields
+        .nth(1)
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(invalid_stat)?;
+    let threads = fields.nth(14).ok_or_else(invalid_stat)?;
+    Ok(Some((group, matches!(state, "Z" | "X") && threads == "1")))
 }
 
 /// Process groups cannot be inspected on non-Unix platforms.
@@ -8378,6 +8442,29 @@ mod identity_trust_patch_tests {
         Ok(())
     }
 
+    /// Check a real zombie while its parent deliberately delays reaping it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zombie_only_process_group_counts_as_stopped() -> Result<(), String> {
+        use std::os::unix::process::CommandExt as _;
+
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+        let mut child = Command::new("true")
+            .process_group(0)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let pid = super::Pid::from_child(&child);
+        let exited = waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT);
+        let exists = super::trust_process_group_exists(&child);
+        let stopped = super::trust_process_group_stopped(&child);
+        child.wait().map_err(|error| error.to_string())?;
+        assert!(exited.is_ok_and(|status| status.is_some()));
+        assert_eq!(exists, Ok(true), "the zombie should keep the group visible");
+        assert_eq!(stopped, Ok(true), "the zombie should count as stopped");
+        Ok(())
+    }
+
     #[test]
     fn request_timeout_is_positive_and_expires_with_the_deadline() {
         let request_timeout = kubectl_request_timeout(Instant::now() + Duration::from_secs(1));
@@ -8466,7 +8553,13 @@ mod identity_trust_patch_tests {
             .parse()
             .map_err(|error| format!("parse descendant PID: {error}"))?;
         let pid = Pid::from_raw(pid).ok_or_else(|| "descendant PID was zero".to_owned())?;
-        assert_eq!(test_kill_process(pid), Err(Errno::SRCH), "descendant survived cleanup");
+        let gone = test_kill_process(pid) == Err(Errno::SRCH);
+        #[cfg(target_os = "linux")]
+        let gone = gone
+            || super::linux_process_group_and_zombie(std::path::Path::new(&format!("/proc/{pid}/stat")))
+                .map_err(|error| error.to_string())?
+                .is_none_or(|(_, zombie)| zombie);
+        assert!(gone, "descendant {pid} survived cleanup");
         Ok(outcome)
     }
 }
