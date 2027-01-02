@@ -2808,7 +2808,7 @@ fn authorize_discovered_sites(certs_dir: &Path) -> Result<(), Box<dyn std::error
             let canonical_fp = certs::site_certificate_fingerprint_in_dir(remote, certs_dir)?;
             operator::wait_for_expected_site_certificate(&context, &site_name, &canonical_fp, TRUST_TIMEOUT)?;
             let server_name = format!("{remote}.grid.internal");
-            operator::patch_gridsite_identity_trust(&context, &site_name, &canonical_fp, &server_name)?;
+            operator::patch_gridsite_identity_trust(&context, &site_name, &canonical_fp, &server_name, TRUST_TIMEOUT)?;
             operator::wait_for_gridsite_phase(&context, &site_name, "Active", TRUST_TIMEOUT)?;
         }
     }
